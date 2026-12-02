@@ -108,12 +108,23 @@ pub struct GucSession {
     pub status: GucDiagnostics,
 }
 
-/// Read non-destructive GuC status and WOPCM diagnostics from BAR0.
-pub fn read_diagnostics(bar0: &MmioRegion) -> GucDiagnostics {
+/// Read raw GuC status and WOPCM registers (caller holds GT Forcewake).
+fn read_diagnostics_raw(bar0: &MmioRegion) -> GucDiagnostics {
     let raw_status = bar0.read32(GUC_STATUS);
     let wopcm_size = bar0.read32(GUC_WOPCM_SIZE);
     let wopcm_offset = bar0.read32(DMA_GUC_WOPCM_OFFSET);
     GucDiagnostics::decode(raw_status, wopcm_size, wopcm_offset)
+}
+
+/// Read non-destructive GuC status and WOPCM diagnostics from BAR0.
+/// Acquires GT Forcewake temporarily so GT registers do not read back as zero.
+pub fn read_diagnostics(bar0: &MmioRegion) -> GucDiagnostics {
+    let fw_ok = forcewake::acquire(bar0, ForcewakeDomain::Gt, 100_000).is_ok();
+    let diag = read_diagnostics_raw(bar0);
+    if fw_ok {
+        let _ = forcewake::release(bar0, ForcewakeDomain::Gt, 100_000);
+    }
+    diag
 }
 
 /// Bring up Intel Battlemage GuC using a locally staged CSS firmware image.
@@ -179,9 +190,9 @@ pub fn boot_guc(
         return Err(GucBootError::DmaTimeout);
     }
 
-    let mut last_diag = read_diagnostics(bar0);
+    let mut last_diag = read_diagnostics_raw(bar0);
     for _ in 0..max_polls {
-        last_diag = read_diagnostics(bar0);
+        last_diag = read_diagnostics_raw(bar0);
         if last_diag.is_ready() {
             let _ = writeln!(
                 log,

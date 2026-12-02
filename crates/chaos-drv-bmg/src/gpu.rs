@@ -19,8 +19,9 @@ pub const GGTT_OFFSET: usize = 0x0080_0000;
 
 /// Xe2 architecture version reported in `GMD_ID[31:22]`.
 pub const XE2_ARCH: u16 = 20;
-/// Xe2-HPG (discrete Battlemage) release ID reported in `GMD_ID[21:14]`.
-pub const XE2_HPG_RELEASE: u8 = 1;
+/// Xe2-HPG release IDs reported in `GMD_ID[21:14]`: `1` = BMG-G21, `2` = BMG-G31 (Arc Pro B70).
+pub const XE2_HPG_G21_RELEASE: u8 = 1;
+pub const XE2_HPG_G31_RELEASE: u8 = 2;
 
 /// Decoded Intel `GMD_ID` (`0x0D8C`) silicon IP version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +46,10 @@ impl GmdId {
         }
     }
 
-    /// True when silicon identifies as discrete Xe2-HPG (Battlemage `20.01`).
+    /// True when silicon identifies as discrete Xe2-HPG (Battlemage `20.01` G21 or `20.02` G31).
     pub fn is_xe2_hpg(&self) -> bool {
-        self.arch == XE2_ARCH && self.release == XE2_HPG_RELEASE
+        self.arch == XE2_ARCH
+            && (self.release == XE2_HPG_G21_RELEASE || self.release == XE2_HPG_G31_RELEASE)
     }
 }
 
@@ -148,11 +150,14 @@ mod tests {
 
     #[test]
     fn decode_xe2_hpg_gmd_id_and_b70_vram() {
-        // Xe2-HPG 20.01 step B0 (0x04)
-        let raw = (20u32 << 22) | (1u32 << 14) | 0x04;
-        let id = GmdId::decode(raw);
-        assert!(id.is_xe2_hpg());
-        assert_eq!((id.arch, id.release, id.step), (20, 1, 4));
+        // Xe2-HPG 20.01 (BMG-G21) and 20.02 (BMG-G31 Arc Pro B70, verified live: 0x05008000)
+        let g21 = GmdId::decode((20u32 << 22) | (1u32 << 14) | 0x04);
+        assert!(g21.is_xe2_hpg());
+        assert_eq!((g21.arch, g21.release, g21.step), (20, 1, 4));
+
+        let g31 = GmdId::decode(0x0500_8000);
+        assert!(g31.is_xe2_hpg());
+        assert_eq!((g31.arch, g31.release, g31.step), (20, 2, 0));
 
         // Xe2-LPG (Lunar Lake) 20.04 should not report as discrete Xe2-HPG
         let lnl = GmdId::decode((20u32 << 22) | (4u32 << 14));
