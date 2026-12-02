@@ -1,0 +1,153 @@
+#![no_std]
+
+//! # chaOS
+//!
+//! Modular bare-metal Ring-0 Rust unikernel OS with compile-time Cargo feature
+//! selection. Applications implement [`Module`] and invoke [`entry!`], pulling
+//! in only the OS subsystems they enable (`serial`, `acpi`, `pci`, `dma`,
+//! `esp-fs`, `ivshmem`, `ipv6`, `virtio-pmem`, `gpu-gb202`).
+
+#[cfg(feature = "acpi")]
+pub mod acpi;
+pub mod boot;
+#[cfg(feature = "esp-fs")]
+pub mod esp_fs;
+#[cfg(feature = "ipv6")]
+pub mod ipv6;
+#[cfg(feature = "virtio-pmem")]
+pub mod pmem;
+pub mod serial;
+
+#[cfg(feature = "dma")]
+pub use chaos_dma as dma;
+#[cfg(feature = "gpu-gb202")]
+pub use chaos_drv_gb202 as gb202;
+#[cfg(feature = "ivshmem")]
+pub use chaos_ipc as ipc;
+#[cfg(feature = "pci")]
+pub use chaos_pci as pci;
+pub use r_efi;
+
+/// Compile-time feature flags active in this `chaOS` build.
+pub mod features {
+    pub const SERIAL: bool = cfg!(feature = "serial");
+    pub const ACPI: bool = cfg!(feature = "acpi");
+    pub const PCI: bool = cfg!(feature = "pci");
+    pub const DMA: bool = cfg!(feature = "dma");
+    pub const ESP_FS: bool = cfg!(feature = "esp-fs");
+    pub const IVSHMEM: bool = cfg!(feature = "ivshmem");
+    pub const IPV6: bool = cfg!(feature = "ipv6");
+    pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
+    pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
+
+    /// Printable summary of compiled-in features shown at boot.
+    pub struct Summary;
+
+    impl core::fmt::Display for Summary {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let yn = |b: bool| if b { "on" } else { "off" };
+            write!(
+                f,
+                "serial={} acpi={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={}",
+                yn(SERIAL),
+                yn(ACPI),
+                yn(PCI),
+                yn(DMA),
+                yn(ESP_FS),
+                yn(IVSHMEM),
+                yn(IPV6),
+                yn(VIRTIO_PMEM),
+                yn(GPU_GB202),
+            )
+        }
+    }
+}
+
+/// Hardware and memory handles constructed by `chaOS` and handed to [`Module::run`].
+pub struct BootContext {
+    pub mmap_entries: usize,
+    #[cfg(feature = "pci")]
+    pub ecam: Option<chaos_pci::Ecam>,
+    #[cfg(feature = "dma")]
+    pub dma: chaos_dma::DmaAllocator,
+    #[cfg(feature = "esp-fs")]
+    pub(crate) staged_files: esp_fs::StagedFileTable,
+    #[cfg(feature = "ivshmem")]
+    pub ivshmem: Option<&'static chaos_ipc::ShmLayout>,
+    #[cfg(feature = "ipv6")]
+    pub net_dev: Option<ipv6::NetDevice>,
+    #[cfg(feature = "virtio-pmem")]
+    pub pmem_dev: Option<pmem::PmemDevice>,
+}
+
+impl BootContext {
+    /// Return a `core::fmt::Write` sink backed by COM1 (or a no-op if `serial` is off).
+    pub fn log_writer(&self) -> serial::LogWriter {
+        serial::LogWriter
+    }
+
+    /// Retrieve a file staged from the UEFI ESP before `ExitBootServices()`.
+    #[cfg(feature = "esp-fs")]
+    pub fn staged_file(&self, path: &str) -> Option<&[u8]> {
+        self.staged_files.get(path)
+    }
+
+    #[cfg(feature = "esp-fs")]
+    pub fn staged_file_count(&self) -> usize {
+        self.staged_files.count()
+    }
+}
+
+/// Trait implemented by every application unikernel module running on `chaOS`.
+pub trait Module {
+    /// Short module name displayed in the boot banner.
+    const NAME: &'static str;
+    /// Module version string.
+    const VERSION: &'static str = "0.1.0";
+    /// Optional UEFI ESP paths (`\EFI\...`) staged into RAM before `ExitBootServices()`.
+    const STAGED_FILES: &'static [&'static str] = &[];
+
+    /// Main Ring-0 entry point executed after `chaOS` initializes enabled features.
+    fn run(ctx: &mut BootContext) -> !;
+}
+
+/// Halt the CPU cleanly with interrupts disabled.
+pub fn halt() -> ! {
+    boot::halt_forever()
+}
+
+/// Bind a [`Module`] implementation as the UEFI `BOOTX64.EFI` entry point.
+#[macro_export]
+macro_rules! entry {
+    ($module_ty:ty) => {
+        #[cfg(target_os = "uefi")]
+        #[panic_handler]
+        fn __chaos_panic(info: &core::panic::PanicInfo) -> ! {
+            $crate::kprintln!("[chaOS PANIC] {}", info);
+            $crate::halt()
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "efiapi" fn efi_main(
+            image_handle: $crate::r_efi::efi::Handle,
+            system_table: *mut $crate::r_efi::efi::SystemTable,
+        ) -> $crate::r_efi::efi::Status {
+            $crate::boot::start::<$module_ty>(image_handle, system_table)
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::features;
+
+    extern crate alloc;
+    use alloc::format;
+
+    #[test]
+    fn feature_summary_reflects_compile_flags() {
+        let s = format!("{}", features::Summary);
+        assert!(s.contains(if features::IPV6 { "ipv6=on" } else { "ipv6=off" }));
+        assert!(s.contains(if features::GPU_GB202 { "gb202=on" } else { "gb202=off" }));
+    }
+}

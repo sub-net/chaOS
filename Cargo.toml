@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chaos-ipc",
+    "crates/chaos-pci",
+    "crates/chaos-dma",
+    "crates/chaos-drv-gb202",
+    "crates/chaos",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+chaos-ipc = { path = "crates/chaos-ipc" }
+chaos-pci = { path = "crates/chaos-pci" }
+chaos-dma = { path = "crates/chaos-dma" }
+chaos-drv-gb202 = { path = "crates/chaos-drv-gb202" }
+r-efi = "7.2"

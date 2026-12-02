@@ -1,0 +1,34 @@
+[package]
+name = "chaos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS: modular Ring-0 Rust unikernel OS with compile-time feature selection"
+
+[features]
+default = ["serial", "acpi"]
+# COM1 (0x3F8) 16550 UART serial logging
+serial = []
+# ACPI RSDP -> XSDT/RSDT -> MCFG discovery
+acpi = []
+# PCIe ECAM enumeration, 64-bit BAR probing, and MMIO regions
+pci = ["dep:chaos-pci"]
+# Physical DMA bump allocator harvested from UEFI conventional memory
+dma = ["dep:chaos-dma"]
+# Pre-ExitBootServices UEFI ESP file staging
+esp-fs = []
+# QEMU ivshmem-plain discovery and lock-free SPSC shared-memory IPC
+ivshmem = ["pci", "dep:chaos-ipc"]
+# IPv6-first networking stack hook (virtio-net probe, opt-in)
+ipv6 = ["pci"]
+# virtio-pmem zero-copy host file mapping hook (opt-in)
+virtio-pmem = ["pci"]
+# NVIDIA Blackwell (GB202) GPU driver (FSP COT + GSP-RM MSGQ + logs)
+gpu-gb202 = ["pci", "dma", "dep:chaos-drv-gb202"]
+
+[dependencies]
+chaos-dma = { workspace = true, optional = true }
+chaos-drv-gb202 = { workspace = true, optional = true }
+chaos-ipc = { workspace = true, optional = true }
+chaos-pci = { workspace = true, optional = true }
+r-efi.workspace = true

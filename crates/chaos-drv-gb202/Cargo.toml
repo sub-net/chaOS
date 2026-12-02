@@ -1,0 +1,10 @@
+[package]
+name = "chaos-drv-gb202"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room MIT no_std NVIDIA Blackwell (GB202) driver module for chaOS"
+
+[dependencies]
+chaos-dma.workspace = true
+chaos-pci.workspace = true

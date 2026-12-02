@@ -1,0 +1,8 @@
+[package]
+name = "chaos-dma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std physical DMA allocator and Radix-3 page-table builder for chaOS"
+
+[dependencies]

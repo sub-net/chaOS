@@ -1,0 +1,286 @@
+//! PCIe Enhanced Configuration Access Mechanism (ECAM) scanner and BAR prober.
+
+/// PCI vendor ID for NVIDIA Corporation.
+pub const PCI_VENDOR_NVIDIA: u16 = 0x10DE;
+/// PCI vendor ID for Red Hat / Qumranet (QEMU virtual devices).
+pub const PCI_VENDOR_REDHAT: u16 = 0x1AF4;
+/// PCI device ID for QEMU `ivshmem-plain` / `ivshmem-doorbell`.
+pub const PCI_DEVICE_IVSHMEM: u16 = 0x1110;
+/// PCI device IDs for `virtio-net` (transitional `0x1000`, modern `0x1041`).
+pub const PCI_DEVICE_VIRTIO_NET_LEGACY: u16 = 0x1000;
+pub const PCI_DEVICE_VIRTIO_NET_MODERN: u16 = 0x1041;
+/// PCI device ID for `virtio-pmem` (modern `0x105B`).
+pub const PCI_DEVICE_VIRTIO_PMEM: u16 = 0x105B;
+
+/// Known Blackwell GB202 PCI device IDs.
+pub const PCI_DEVICE_RTX_5090: u16 = 0x2B85;
+pub const PCI_DEVICE_RTX_PRO_6000_WS: u16 = 0x2BB1;
+pub const PCI_DEVICE_RTX_PRO_6000_WS_ALT: u16 = 0x2BB2;
+pub const PCI_DEVICE_RTX_PRO_6000D_MAXQ: u16 = 0x2BB4;
+pub const PCI_DEVICE_RTX_PRO_6000_SERVER: u16 = 0x2BB5;
+
+const PCI_COMMAND_OFFSET: u16 = 0x04;
+const PCI_COMMAND_IO_SPACE: u16 = 1 << 0;
+const PCI_COMMAND_MEM_SPACE: u16 = 1 << 1;
+const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciAddr {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciDevice {
+    pub addr: PciAddr,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub header_type: u8,
+}
+
+impl PciDevice {
+    pub fn is_nvidia_gpu(&self) -> bool {
+        // Class 0x03 = Display Controller (0x00 VGA, 0x02 3D controller)
+        self.vendor_id == PCI_VENDOR_NVIDIA && self.class_code == 0x03
+    }
+
+    pub fn is_ivshmem(&self) -> bool {
+        self.vendor_id == PCI_VENDOR_REDHAT && self.device_id == PCI_DEVICE_IVSHMEM
+    }
+
+    pub fn is_virtio_net(&self) -> bool {
+        self.vendor_id == PCI_VENDOR_REDHAT
+            && (self.device_id == PCI_DEVICE_VIRTIO_NET_LEGACY
+                || self.device_id == PCI_DEVICE_VIRTIO_NET_MODERN)
+    }
+
+    pub fn is_virtio_pmem(&self) -> bool {
+        self.vendor_id == PCI_VENDOR_REDHAT && self.device_id == PCI_DEVICE_VIRTIO_PMEM
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciBar {
+    pub index: u8,
+    pub addr: u64,
+    pub size: u64,
+    pub is_64bit: bool,
+    pub prefetchable: bool,
+    pub is_io: bool,
+}
+
+/// ACPI MCFG ECAM segment window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ecam {
+    pub base: u64,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+impl Ecam {
+    /// Create an ECAM accessor for an identity-mapped PCIe configuration window.
+    ///
+    /// # Safety
+    /// Caller must ensure `base` covers buses `start_bus..=end_bus` (each bus is
+    /// 1 MiB) and is identity-mapped as MMIO memory.
+    pub const unsafe fn new(base: u64, start_bus: u8, end_bus: u8) -> Self {
+        Self {
+            base,
+            start_bus,
+            end_bus,
+        }
+    }
+
+    #[inline]
+    fn reg_ptr(&self, addr: PciAddr, offset: u16) -> usize {
+        debug_assert!(addr.bus >= self.start_bus && addr.bus <= self.end_bus);
+        debug_assert!(addr.dev < 32 && addr.func < 8 && offset < 4096);
+        let rel_bus = (addr.bus - self.start_bus) as u64;
+        let off = (rel_bus << 20)
+            | ((addr.dev as u64) << 15)
+            | ((addr.func as u64) << 12)
+            | (offset as u64);
+        (self.base + off) as usize
+    }
+
+    pub fn read32(&self, addr: PciAddr, offset: u16) -> u32 {
+        assert!(offset.is_multiple_of(4));
+        unsafe { core::ptr::read_volatile(self.reg_ptr(addr, offset) as *const u32) }
+    }
+
+    pub fn write32(&self, addr: PciAddr, offset: u16, val: u32) {
+        assert!(offset.is_multiple_of(4));
+        unsafe { core::ptr::write_volatile(self.reg_ptr(addr, offset) as *mut u32, val) }
+    }
+
+    pub fn read16(&self, addr: PciAddr, offset: u16) -> u16 {
+        assert!(offset.is_multiple_of(2));
+        unsafe { core::ptr::read_volatile(self.reg_ptr(addr, offset) as *const u16) }
+    }
+
+    pub fn write16(&self, addr: PciAddr, offset: u16, val: u16) {
+        assert!(offset.is_multiple_of(2));
+        unsafe { core::ptr::write_volatile(self.reg_ptr(addr, offset) as *mut u16, val) }
+    }
+
+    pub fn read_device(&self, addr: PciAddr) -> Option<PciDevice> {
+        let id = self.read32(addr, 0x00);
+        let vendor_id = (id & 0xFFFF) as u16;
+        if vendor_id == 0xFFFF || vendor_id == 0x0000 {
+            return None;
+        }
+        let device_id = (id >> 16) as u16;
+        let class_rev = self.read32(addr, 0x08);
+        let prog_if = ((class_rev >> 8) & 0xFF) as u8;
+        let subclass = ((class_rev >> 16) & 0xFF) as u8;
+        let class_code = ((class_rev >> 24) & 0xFF) as u8;
+        let hdr = self.read32(addr, 0x0C);
+        let header_type = ((hdr >> 16) & 0xFF) as u8;
+
+        Some(PciDevice {
+            addr,
+            vendor_id,
+            device_id,
+            class_code,
+            subclass,
+            prog_if,
+            header_type,
+        })
+    }
+
+    /// Enumerate every populated PCIe function in this ECAM window.
+    pub fn for_each_device(&self, mut f: impl FnMut(PciDevice)) {
+        for bus in self.start_bus..=self.end_bus {
+            for dev in 0..32u8 {
+                let addr0 = PciAddr { bus, dev, func: 0 };
+                let Some(dev0) = self.read_device(addr0) else {
+                    continue;
+                };
+                let is_multifunc = (dev0.header_type & 0x80) != 0;
+                f(dev0);
+                if is_multifunc {
+                    for func in 1..8u8 {
+                        let addr = PciAddr { bus, dev, func };
+                        if let Some(d) = self.read_device(addr) {
+                            f(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enable PCI Memory Space decode and Bus Mastering for DMA/MMIO access.
+    pub fn enable_mmio_and_bus_master(&self, addr: PciAddr) {
+        let cmd = self.read16(addr, PCI_COMMAND_OFFSET);
+        self.write16(
+            addr,
+            PCI_COMMAND_OFFSET,
+            cmd | PCI_COMMAND_MEM_SPACE | PCI_COMMAND_BUS_MASTER,
+        );
+    }
+
+    /// Probe a Type-0 PCI BAR (index `0..6`) for its physical base address and
+    /// exact byte size.
+    ///
+    /// Temporarily disables Memory and I/O decode on the device while sizing,
+    /// then restores both the BAR and Command register.
+    pub fn probe_bar(&self, addr: PciAddr, index: u8) -> Option<PciBar> {
+        if index >= 6 {
+            return None;
+        }
+        let reg = 0x10 + (index as u16) * 4;
+        let orig_cmd = self.read16(addr, PCI_COMMAND_OFFSET);
+        let orig_low = self.read32(addr, reg);
+
+        let is_io = (orig_low & 0x1) != 0;
+        if is_io {
+            let base = (orig_low & !0x3) as u64;
+            if base == 0 {
+                return None;
+            }
+            self.write16(
+                addr,
+                PCI_COMMAND_OFFSET,
+                orig_cmd & !(PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEM_SPACE),
+            );
+            self.write32(addr, reg, 0xFFFF_FFFF);
+            let mask = (self.read32(addr, reg) & !0x3) as u64;
+            self.write32(addr, reg, orig_low);
+            self.write16(addr, PCI_COMMAND_OFFSET, orig_cmd);
+            let size = if mask == 0 {
+                0
+            } else {
+                (!(mask | 0xFFFF_FFFF_0000_0000)).wrapping_add(1) & 0xFFFF_FFFF
+            };
+            return Some(PciBar {
+                index,
+                addr: base,
+                size,
+                is_64bit: false,
+                prefetchable: false,
+                is_io: true,
+            });
+        }
+
+        let bar_type = (orig_low >> 1) & 0x3;
+        let is_64bit = bar_type == 0x2;
+        let prefetchable = (orig_low & 0x8) != 0;
+
+        if is_64bit && index >= 5 {
+            return None;
+        }
+
+        let orig_high = if is_64bit {
+            self.read32(addr, reg + 4)
+        } else {
+            0
+        };
+        let base = ((orig_high as u64) << 32) | ((orig_low & !0xF) as u64);
+
+        // Disable decode while sizing BAR.
+        self.write16(
+            addr,
+            PCI_COMMAND_OFFSET,
+            orig_cmd & !(PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEM_SPACE),
+        );
+
+        self.write32(addr, reg, 0xFFFF_FFFF);
+        let mask_low = self.read32(addr, reg) & !0xF;
+        let mask_high = if is_64bit {
+            self.write32(addr, reg + 4, 0xFFFF_FFFF);
+            self.read32(addr, reg + 4)
+        } else {
+            0xFFFF_FFFF
+        };
+
+        // Restore original BAR and Command register.
+        self.write32(addr, reg, orig_low);
+        if is_64bit {
+            self.write32(addr, reg + 4, orig_high);
+        }
+        self.write16(addr, PCI_COMMAND_OFFSET, orig_cmd);
+
+        let full_mask = ((mask_high as u64) << 32) | (mask_low as u64);
+        if full_mask == 0 || (base == 0 && full_mask == 0xFFFF_FFFF_0000_0000) {
+            return None;
+        }
+        let size = (!full_mask).wrapping_add(1);
+        if size == 0 {
+            return None;
+        }
+
+        Some(PciBar {
+            index,
+            addr: base,
+            size,
+            is_64bit,
+            prefetchable,
+            is_io: false,
+        })
+    }
+}

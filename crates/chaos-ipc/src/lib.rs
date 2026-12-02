@@ -1,0 +1,392 @@
+#![no_std]
+
+//! Lock-free SPSC shared-memory IPC layout shared between the bare-metal
+//! `unikernel` (Ring 0) and the Linux `host-proxy` over QEMU `ivshmem-plain`.
+
+use core::cell::UnsafeCell;
+use core::mem::{align_of, size_of};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// ASCII `"CHAOSIPC"` in big-endian byte order.
+pub const SHM_MAGIC: u64 = 0x4348_414F_5349_5043;
+pub const SHM_VERSION: u32 = 1;
+
+/// Number of 64-byte message slots per SPSC ring (must be a power of two).
+pub const RING_CAPACITY: usize = 1024;
+const RING_MASK: u32 = (RING_CAPACITY as u32) - 1;
+
+/// Minimum backing region size required for `ShmLayout` (1 MiB).
+pub const MIN_SHM_SIZE: usize = 1024 * 1024;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestState {
+    Offline = 0,
+    Booting = 1,
+    Ready = 2,
+    Faulted = 3,
+}
+
+impl GuestState {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Booting,
+            2 => Self::Ready,
+            3 => Self::Faulted,
+            _ => Self::Offline,
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostState {
+    Offline = 0,
+    Ready = 1,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GspState {
+    Skipped = 0,
+    Booting = 1,
+    Ready = 2,
+    Failed = 3,
+}
+
+impl GspState {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Booting,
+            2 => Self::Ready,
+            3 => Self::Failed,
+            _ => Self::Skipped,
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsgType {
+    Invalid = 0,
+    Ping = 1,
+    Pong = 2,
+    InfoRequest = 3,
+    InfoResponse = 4,
+    PromptToken = 10,
+    OutputToken = 11,
+    EndOfStream = 12,
+    Shutdown = 0xFF,
+}
+
+impl MsgType {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Ping,
+            2 => Self::Pong,
+            3 => Self::InfoRequest,
+            4 => Self::InfoResponse,
+            10 => Self::PromptToken,
+            11 => Self::OutputToken,
+            12 => Self::EndOfStream,
+            0xFF => Self::Shutdown,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// Fixed 64-byte (one cache line) IPC message envelope.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Message {
+    pub msg_type: u32,
+    pub flags: u32,
+    pub seq: u64,
+    pub payload: [u8; 48],
+}
+
+impl Message {
+    pub const ZERO: Self = Self {
+        msg_type: 0,
+        flags: 0,
+        seq: 0,
+        payload: [0; 48],
+    };
+
+    pub fn new(msg_type: MsgType, seq: u64, payload: &[u8]) -> Self {
+        let mut msg = Self::ZERO;
+        msg.msg_type = msg_type as u32;
+        msg.seq = seq;
+        let len = payload.len().min(msg.payload.len());
+        msg.flags = len as u32;
+        msg.payload[..len].copy_from_slice(&payload[..len]);
+        msg
+    }
+
+    pub fn kind(&self) -> MsgType {
+        MsgType::from_u32(self.msg_type)
+    }
+
+    pub fn payload_slice(&self) -> &[u8] {
+        let len = (self.flags as usize).min(self.payload.len());
+        &self.payload[..len]
+    }
+}
+
+/// Page-aligned control header placed at offset 0 of the `ivshmem` region.
+#[repr(C, align(4096))]
+pub struct ShmHeader {
+    pub magic: AtomicU64,
+    pub version: AtomicU32,
+    pub guest_state: AtomicU32,
+    pub host_state: AtomicU32,
+    pub guest_boot_count: AtomicU32,
+    pub gpu_vendor_id: AtomicU32,
+    pub gpu_device_id: AtomicU32,
+    pub gpu_pmc_boot_0: AtomicU32,
+    pub gpu_pmc_boot_42: AtomicU32,
+    pub gpu_bar0_addr: AtomicU64,
+    pub gpu_bar1_addr: AtomicU64,
+    pub gpu_bar1_size: AtomicU64,
+    pub gpu_vram_bytes: AtomicU64,
+    pub ring_capacity: AtomicU32,
+    pub gsp_state: AtomicU32,
+    pub dma_pool_mib: AtomicU32,
+    pub _pad: [u32; 3],
+}
+
+#[repr(C, align(64))]
+struct CacheLineU32 {
+    val: AtomicU32,
+    _pad: [u8; 60],
+}
+
+/// Lock-free single-producer / single-consumer ring buffer of 64-byte messages.
+///
+/// Producer owns `head`, consumer owns `tail`. Each index sits on its own
+/// 64-byte cache line to avoid false sharing across VM exits or host cores.
+#[repr(C, align(64))]
+pub struct SpscRing {
+    head: CacheLineU32,
+    tail: CacheLineU32,
+    slots: [UnsafeCell<Message>; RING_CAPACITY],
+}
+
+impl SpscRing {
+    pub fn reset(&self) {
+        self.head.val.store(0, Ordering::Relaxed);
+        self.tail.val.store(0, Ordering::Release);
+    }
+
+    /// Push one message into the ring. Returns `Err(msg)` if full.
+    pub fn try_push(&self, msg: Message) -> Result<(), Message> {
+        let head = self.head.val.load(Ordering::Relaxed);
+        let tail = self.tail.val.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= RING_CAPACITY as u32 {
+            return Err(msg);
+        }
+        let idx = (head & RING_MASK) as usize;
+        // SAFETY: Producer exclusively owns slots in `[head, tail + RING_CAPACITY)`.
+        unsafe {
+            core::ptr::write_volatile(self.slots[idx].get(), msg);
+        }
+        self.head.val.store(head.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Pop one message from the ring. Returns `None` if empty.
+    pub fn try_pop(&self) -> Option<Message> {
+        let tail = self.tail.val.load(Ordering::Relaxed);
+        let head = self.head.val.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = (tail & RING_MASK) as usize;
+        // SAFETY: Consumer exclusively reads slots in `[tail, head)`.
+        let msg = unsafe { core::ptr::read_volatile(self.slots[idx].get()) };
+        self.tail.val.store(tail.wrapping_add(1), Ordering::Release);
+        Some(msg)
+    }
+
+    pub fn len(&self) -> u32 {
+        let head = self.head.val.load(Ordering::Acquire);
+        let tail = self.tail.val.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Complete shared-memory IPC layout mapped at the base of `ivshmem-plain` BAR2.
+#[repr(C, align(4096))]
+pub struct ShmLayout {
+    pub header: ShmHeader,
+    /// Host -> Guest command ring.
+    pub h2g: SpscRing,
+    /// Guest -> Host response ring.
+    pub g2h: SpscRing,
+}
+
+const _: () = {
+    assert!(size_of::<Message>() == 64);
+    assert!(align_of::<Message>() == 64);
+    assert!(size_of::<ShmHeader>() == 4096);
+    assert!(size_of::<ShmLayout>() <= MIN_SHM_SIZE);
+    assert!(RING_CAPACITY.is_power_of_two());
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShmError {
+    NullPointer,
+    Unaligned,
+    TooSmall,
+}
+
+/// Validate a raw shared-memory base pointer and length, returning a reference
+/// to the `ShmLayout` header and SPSC rings.
+///
+/// # Safety
+/// Caller must ensure `base..base+len` points to valid, live shared memory
+/// mapped for the returned lifetime `'a`.
+pub unsafe fn map_layout<'a>(base: *mut u8, len: usize) -> Result<&'a ShmLayout, ShmError> {
+    if base.is_null() {
+        return Err(ShmError::NullPointer);
+    }
+    if !(base as usize).is_multiple_of(align_of::<ShmLayout>()) {
+        return Err(ShmError::Unaligned);
+    }
+    if len < size_of::<ShmLayout>() {
+        return Err(ShmError::TooSmall);
+    }
+    Ok(unsafe { &*(base as *const ShmLayout) })
+}
+
+impl ShmLayout {
+    /// Initialize header and rings from the guest side on boot.
+    pub fn init_guest(&self) {
+        self.h2g.reset();
+        self.g2h.reset();
+        self.header.version.store(SHM_VERSION, Ordering::Relaxed);
+        self.header
+            .ring_capacity
+            .store(RING_CAPACITY as u32, Ordering::Relaxed);
+        self.header
+            .guest_boot_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.header
+            .guest_state
+            .store(GuestState::Booting as u32, Ordering::Relaxed);
+        // Publish magic last with Release so host sees initialized rings and fields.
+        self.header.magic.store(SHM_MAGIC, Ordering::Release);
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.header.magic.load(Ordering::Acquire) == SHM_MAGIC
+            && self.header.version.load(Ordering::Relaxed) == SHM_VERSION
+    }
+
+    pub fn set_guest_state(&self, state: GuestState) {
+        self.header
+            .guest_state
+            .store(state as u32, Ordering::Release);
+    }
+
+    pub fn guest_state(&self) -> GuestState {
+        GuestState::from_u32(self.header.guest_state.load(Ordering::Acquire))
+    }
+
+    pub fn record_gpu_info(
+        &self,
+        vendor_id: u16,
+        device_id: u16,
+        pmc_boot_0: u32,
+        pmc_boot_42: u32,
+        bar0_addr: u64,
+        bar1_addr: u64,
+        bar1_size: u64,
+    ) {
+        self.header
+            .gpu_vendor_id
+            .store(vendor_id as u32, Ordering::Relaxed);
+        self.header
+            .gpu_device_id
+            .store(device_id as u32, Ordering::Relaxed);
+        self.header
+            .gpu_pmc_boot_0
+            .store(pmc_boot_0, Ordering::Relaxed);
+        self.header
+            .gpu_pmc_boot_42
+            .store(pmc_boot_42, Ordering::Relaxed);
+        self.header
+            .gpu_bar0_addr
+            .store(bar0_addr, Ordering::Relaxed);
+        self.header
+            .gpu_bar1_addr
+            .store(bar1_addr, Ordering::Relaxed);
+        self.header
+            .gpu_bar1_size
+            .store(bar1_size, Ordering::Release);
+    }
+
+    pub fn record_dma_pool_mib(&self, mib: u32) {
+        self.header.dma_pool_mib.store(mib, Ordering::Release);
+    }
+
+    pub fn record_gsp_state(&self, state: GspState, vram_bytes: u64) {
+        self.header
+            .gpu_vram_bytes
+            .store(vram_bytes, Ordering::Relaxed);
+        self.header
+            .gsp_state
+            .store(state as u32, Ordering::Release);
+    }
+
+    pub fn gsp_state(&self) -> GspState {
+        GspState::from_u32(self.header.gsp_state.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern crate alloc;
+    use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+
+    #[test]
+    fn ring_full_empty_and_wraparound() {
+        let layout = Layout::from_size_align(size_of::<ShmLayout>(), align_of::<ShmLayout>()).unwrap();
+        let ptr = unsafe { alloc_zeroed(layout) };
+        let shm = unsafe { map_layout(ptr, size_of::<ShmLayout>()).unwrap() };
+        shm.init_guest();
+        assert!(shm.is_initialized());
+
+        // Fill to exact capacity, verify backpressure, drain half, wrap around.
+        for i in 0..RING_CAPACITY as u64 {
+            let m = Message::new(MsgType::Ping, i, b"ping");
+            assert!(shm.h2g.try_push(m).is_ok());
+        }
+        assert!(shm.h2g.try_push(Message::new(MsgType::Ping, 9999, b"x")).is_err());
+
+        for i in 0..(RING_CAPACITY / 2) as u64 {
+            let m = shm.h2g.try_pop().unwrap();
+            assert_eq!(m.seq, i);
+            assert_eq!(m.payload_slice(), b"ping");
+        }
+        for i in 0..(RING_CAPACITY / 2) as u64 {
+            let m = Message::new(MsgType::Pong, 10_000 + i, b"pong");
+            assert!(shm.h2g.try_push(m).is_ok());
+        }
+        for i in (RING_CAPACITY / 2) as u64..RING_CAPACITY as u64 {
+            assert_eq!(shm.h2g.try_pop().unwrap().seq, i);
+        }
+        for i in 0..(RING_CAPACITY / 2) as u64 {
+            assert_eq!(shm.h2g.try_pop().unwrap().seq, 10_000 + i);
+        }
+        assert!(shm.h2g.try_pop().is_none());
+
+        unsafe { dealloc(ptr, layout) };
+    }
+}
