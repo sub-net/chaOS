@@ -135,6 +135,18 @@ impl VirtioNetDriver {
     pub fn has_rx_ready(&self) -> bool {
         self.rx.queue.has_used()
     }
+
+    /// Return `true` when the RX virtqueue is wired to a PCI MSI-X wakeup vector.
+    #[inline]
+    pub fn rx_irq_capable(&self) -> bool {
+        self.rx.queue.irq_capable()
+    }
+
+    /// Enable (`true`) or suppress (`false`) RX virtqueue MSI-X wakeups.
+    #[inline]
+    pub fn set_rx_irq(&mut self, enable: bool) {
+        self.rx.queue.set_interrupts(enable);
+    }
 }
 
 pub struct VirtioRxToken<'a> {
@@ -309,6 +321,26 @@ impl NetStack {
         self.driver.has_rx_ready()
     }
 
+    /// Return `true` when the RX virtqueue is wired to a PCI MSI-X wakeup vector.
+    #[inline]
+    pub fn rx_irq_capable(&self) -> bool {
+        self.driver.rx_irq_capable()
+    }
+
+    /// Enable (`true`) or suppress (`false`) RX virtqueue MSI-X wakeups.
+    #[inline]
+    pub fn set_rx_irq(&mut self, enable: bool) {
+        self.driver.set_rx_irq(enable);
+    }
+
+    /// Return microseconds until the next `smoltcp` protocol timer fires, or `None` if idle.
+    #[inline]
+    pub fn poll_delay_us(&mut self, sockets: &SocketSet<'_>) -> Option<u64> {
+        self.iface
+            .poll_delay(Self::now(), sockets)
+            .map(|d| d.total_micros())
+    }
+
     /// Poll RX/TX virtqueues and advance all TCP/UDP/ICMPv6/NDP timers in `sockets`.
     pub fn poll(&mut self, sockets: &mut SocketSet<'_>) -> PollResult {
         self.iface.poll(Self::now(), &mut self.driver, sockets)
@@ -338,7 +370,7 @@ pub fn eui64_link_local(mac: [u8; 6]) -> Ipv6Address {
 
 /// Probe and initialize `virtio-net-pci` with RX/TX split virtqueues and a `smoltcp` IPv6 interface.
 pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Option<NetStack> {
-    let transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
+    let mut transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
     let device_cfg = transport.device_cfg?;
     if device_cfg.len() < 6 {
         crate::kprintln!("[ipv6] virtio-net DEVICE_CFG too small");
@@ -347,6 +379,7 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
 
     let accepted =
         transport.negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
+    let msix_ok = transport.enable_msix(ecam, pci.addr);
 
     let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
     if (accepted & VIRTIO_NET_F_MAC) != 0 {
@@ -364,8 +397,9 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
     };
     let slot_size = slot_size_for_mtu(ip_mtu);
 
-    let rx_q = transport.setup_queue(0, QUEUE_SIZE as u16, dma)?;
-    let tx_q = transport.setup_queue(1, QUEUE_SIZE as u16, dma)?;
+    let rx_q = transport.setup_queue_with_msix(0, QUEUE_SIZE as u16, msix_ok.then_some(0), dma)?;
+    let tx_q = transport.setup_queue_with_msix(1, QUEUE_SIZE as u16, None, dma)?;
+    let rx_irq = rx_q.irq_capable();
     let rx_slots = rx_q.size();
     let tx_slots = tx_q.size().min(QUEUE_SIZE as u16);
 
@@ -416,7 +450,7 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
     });
 
     crate::kprintln!(
-        "[ipv6] virtio-net {:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} slot={}B ll={} rx={} tx={} (smoltcp ready)",
+        "[ipv6] virtio-net {:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} slot={}B ll={} rx={} tx={} msix={} (smoltcp ready)",
         pci.addr.bus,
         pci.addr.dev,
         pci.addr.func,
@@ -431,6 +465,7 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         link_local,
         rx_slots,
         tx_slots,
+        if rx_irq { "on" } else { "off" },
     );
 
     Some(NetStack {

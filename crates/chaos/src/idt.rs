@@ -16,6 +16,8 @@ const KERNEL_DS: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 const IDT_ENTRIES: usize = 256;
 const EXCEPTION_VECTORS: usize = 32;
+/// IDT vector reserved for PCI MSI-X device wakeups (e.g. `virtio-net` RX IRQ).
+pub const VECTOR_DEVICE_IRQ: u8 = 0xEE;
 const VECTOR_LAPIC_TIMER: u8 = 0xEF;
 const VECTOR_SPURIOUS: u8 = 0xFF;
 const DF_IST_INDEX: u8 = 1;
@@ -24,6 +26,7 @@ const DF_STACK_SIZE: usize = 16 * 1024;
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
 const LAPIC_GLOBAL_ENABLE: u64 = 1 << 11;
 const LAPIC_X2APIC_ENABLE: u64 = 1 << 10;
+const LAPIC_REG_ID: u32 = 0x020;
 const LAPIC_REG_EOI: u32 = 0x0B0;
 const LAPIC_REG_SVR: u32 = 0x0F0;
 const LAPIC_REG_LVT_TIMER: u32 = 0x320;
@@ -36,8 +39,10 @@ const LAPIC_DIV_BY_16: u32 = 0x03;
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LAPIC_X2APIC: AtomicBool = AtomicBool::new(false);
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+static LAPIC_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 static LAPIC_TICKS_PER_US: AtomicU64 = AtomicU64::new(0);
 static LAPIC_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+static IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C, align(16))]
 struct AlignedStack([u8; DF_STACK_SIZE]);
@@ -232,6 +237,11 @@ pub unsafe fn init() -> IdtInfo {
         for vec in EXCEPTION_VECTORS..IDT_ENTRIES {
             (*idt_ptr)[vec] = IdtEntry::interrupt_gate(spurious_addr, KERNEL_CS, 0);
         }
+        (*idt_ptr)[VECTOR_DEVICE_IRQ as usize] = IdtEntry::interrupt_gate(
+            __chaos_irq_device as *const () as usize as u64,
+            KERNEL_CS,
+            0,
+        );
         (*idt_ptr)[VECTOR_LAPIC_TIMER as usize] = IdtEntry::interrupt_gate(
             __chaos_irq_lapic_timer as *const () as usize as u64,
             KERNEL_CS,
@@ -408,6 +418,9 @@ pub unsafe fn init_lapic_timer(now_ns_fn: fn() -> u64) -> Option<LapicTimerInfo>
     unsafe {
         // Software-enable LAPIC with spurious vector 0xFF.
         lapic_write(LAPIC_REG_SVR, 0x100 | (VECTOR_SPURIOUS as u32));
+        let raw_id = lapic_read(LAPIC_REG_ID);
+        let apic_id = if x2apic { raw_id } else { raw_id >> 24 };
+        LAPIC_ID.store(apic_id, Ordering::Release);
         lapic_write(LAPIC_REG_TIMER_DIV, LAPIC_DIV_BY_16);
         lapic_write(
             LAPIC_REG_LVT_TIMER,
@@ -468,15 +481,35 @@ pub fn idle_wait_us(us: u64) -> bool {
     true
 }
 
+/// BSP Local APIC ID once the LAPIC has been initialized, or `None` if unavailable.
+pub fn lapic_id() -> Option<u32> {
+    let id = LAPIC_ID.load(Ordering::Acquire);
+    (id != u32::MAX).then_some(id)
+}
+
 /// Total LAPIC timer idle wakeups served since boot.
 pub fn lapic_wakeups() -> u64 {
     LAPIC_WAKEUPS.load(Ordering::Relaxed)
+}
+
+/// Total PCI MSI-X device wakeups (`VECTOR_DEVICE_IRQ`) served since boot.
+pub fn irq_wakeups() -> u64 {
+    IRQ_WAKEUPS.load(Ordering::Relaxed)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 extern "sysv64" fn chaos_lapic_timer_irq() {
     LAPIC_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        lapic_write(LAPIC_REG_EOI, 0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+extern "sysv64" fn chaos_device_irq() {
+    IRQ_WAKEUPS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         lapic_write(LAPIC_REG_EOI, 0);
     }
@@ -618,6 +651,7 @@ unsafe extern "C" {
     fn __chaos_isr_29();
     fn __chaos_isr_30();
     fn __chaos_isr_31();
+    fn __chaos_irq_device();
     fn __chaos_irq_lapic_timer();
     fn __chaos_irq_spurious();
 }
@@ -729,6 +763,34 @@ global_asm!(
     "    cli",
     "    hlt",
     "    jmp 1b",
+    ".globl __chaos_irq_device",
+    "__chaos_irq_device:",
+    "    push rax",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push rbp",
+    "    mov rbp, rsp",
+    "    and rsp, -16",
+    "    cld",
+    "    call {device_eoi}",
+    "    mov rsp, rbp",
+    "    pop rbp",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    iretq",
     ".globl __chaos_irq_lapic_timer",
     "__chaos_irq_lapic_timer:",
     "    push rax",
@@ -761,6 +823,7 @@ global_asm!(
     "__chaos_irq_spurious:",
     "    iretq",
     dispatch = sym chaos_exception_dispatch,
+    device_eoi = sym chaos_device_irq,
     lapic_eoi = sym chaos_lapic_timer_irq,
 );
 

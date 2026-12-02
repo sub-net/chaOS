@@ -6,10 +6,13 @@ use core::sync::atomic::{Ordering, fence};
 
 use chaos_pci::{Ecam, MmioRegion, PciAddr, PciBar};
 
+const PCI_COMMAND_OFFSET: u16 = 0x04;
+const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const PCI_STATUS_OFFSET: u16 = 0x06;
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
 const PCI_CAP_PTR_OFFSET: u16 = 0x34;
 const PCI_CAP_ID_VNDR: u8 = 0x09;
+const PCI_CAP_ID_MSIX: u8 = 0x11;
 
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
@@ -20,14 +23,18 @@ const COMMON_DEV_FEAT_SEL: usize = 0x00;
 const COMMON_DEV_FEAT: usize = 0x04;
 const COMMON_DRV_FEAT_SEL: usize = 0x08;
 const COMMON_DRV_FEAT: usize = 0x0C;
+const COMMON_MSIX_CONFIG: usize = 0x10;
 const COMMON_STATUS: usize = 0x14;
 const COMMON_Q_SELECT: usize = 0x16;
 const COMMON_Q_SIZE: usize = 0x18;
+const COMMON_Q_MSIX_VECTOR: usize = 0x1A;
 const COMMON_Q_ENABLE: usize = 0x1C;
 const COMMON_Q_NOTIFY_OFF: usize = 0x1E;
 const COMMON_Q_DESC: usize = 0x20;
 const COMMON_Q_DRIVER: usize = 0x28;
 const COMMON_Q_DEVICE: usize = 0x30;
+
+const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 
 // VirtIO status bits
 const STATUS_ACKNOWLEDGE: u8 = 1;
@@ -50,6 +57,8 @@ pub struct VirtioPciTransport {
     pub notify_len: usize,
     pub notify_off_multiplier: u32,
     pub device_cfg: Option<MmioRegion>,
+    msix_cap: Option<(u16, usize)>,
+    msix_enabled: bool,
 }
 
 impl VirtioPciTransport {
@@ -68,6 +77,7 @@ impl VirtioPciTransport {
         let mut common: Option<MmioRegion> = None;
         let mut notify: Option<(usize, usize, u32)> = None;
         let mut device_cfg: Option<MmioRegion> = None;
+        let mut msix_cap: Option<(u16, usize)> = None;
 
         let mut cap_ptr = (ecam.read8(addr, PCI_CAP_PTR_OFFSET) & !0x3) as u16;
         for _ in 0..64 {
@@ -113,6 +123,27 @@ impl VirtioPciTransport {
                         }
                     }
                 }
+            } else if cap_id == PCI_CAP_ID_MSIX && msix_cap.is_none() {
+                let table_bir_off = ecam.read32(addr, cap_ptr + 4);
+                let bar_idx = (table_bir_off & 0x7) as u8;
+                let offset = (table_bir_off & !0x7) as usize;
+                if (bar_idx as usize) < 6 {
+                    if !probed[bar_idx as usize] {
+                        bars[bar_idx as usize] = ecam.probe_bar(addr, bar_idx);
+                        probed[bar_idx as usize] = true;
+                    }
+                    if let Some(bar) = bars[bar_idx as usize]
+                        && !bar.is_io
+                        && bar.addr != 0
+                        && (offset as u64).saturating_add(16) <= bar.size
+                    {
+                        #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+                        unsafe {
+                            let _ = crate::paging::ensure_identity_mapped(bar.addr, bar.size);
+                        }
+                        msix_cap = Some((cap_ptr, (bar.addr as usize).saturating_add(offset)));
+                    }
+                }
             }
 
             if next == 0 || next == cap_ptr {
@@ -130,7 +161,62 @@ impl VirtioPciTransport {
             notify_len,
             notify_off_multiplier,
             device_cfg,
+            msix_cap,
+            msix_enabled: false,
         })
+    }
+
+    /// Enable PCI MSI-X on this VirtIO device and route Table Entry 0 to the BSP LAPIC
+    /// wake vector (`idt::VECTOR_DEVICE_IRQ`).
+    ///
+    /// Must be called *after* [`Self::negotiate_features`] (which resets the VirtIO device)
+    /// and *before* [`Self::setup_queue_with_msix`].
+    pub fn enable_msix(&mut self, ecam: &Ecam, addr: PciAddr) -> bool {
+        #[cfg(feature = "idt")]
+        {
+            let Some(apic_id) = crate::idt::lapic_id() else {
+                return false;
+            };
+            if apic_id > 0xFF {
+                return false;
+            }
+            let Some((cap_ptr, table_base)) = self.msix_cap else {
+                return false;
+            };
+
+            // Mask legacy INTx while using MSI-X.
+            let cmd = ecam.read16(addr, PCI_COMMAND_OFFSET);
+            ecam.write16(addr, PCI_COMMAND_OFFSET, cmd | PCI_COMMAND_INTX_DISABLE);
+
+            // Enable MSI-X with Function Mask held while programming Table Entry 0.
+            let ctrl = ecam.read16(addr, cap_ptr + 2);
+            ecam.write16(addr, cap_ptr + 2, ctrl | (1 << 15) | (1 << 14));
+
+            // Entry 0: physical fixed edge-triggered delivery to BSP LAPIC.
+            let msg_addr_lo = 0xFEE0_0000u32 | ((apic_id & 0xFF) << 12);
+            let msg_data = crate::idt::VECTOR_DEVICE_IRQ as u32;
+            unsafe {
+                core::ptr::write_volatile(table_base as *mut u32, msg_addr_lo);
+                core::ptr::write_volatile((table_base + 4) as *mut u32, 0u32);
+                core::ptr::write_volatile((table_base + 8) as *mut u32, msg_data);
+                core::ptr::write_volatile((table_base + 12) as *mut u32, 0u32);
+            }
+            fence(Ordering::SeqCst);
+
+            // Clear Function Mask, keeping MSI-X Enable set.
+            ecam.write16(addr, cap_ptr + 2, (ctrl | (1 << 15)) & !(1 << 14));
+
+            // Suppress device-config change IRQs; only queues bound to entry 0 interrupt.
+            self.common
+                .write16(COMMON_MSIX_CONFIG, VIRTIO_MSI_NO_VECTOR);
+            self.msix_enabled = true;
+            true
+        }
+        #[cfg(not(feature = "idt"))]
+        {
+            let _ = (ecam, addr);
+            false
+        }
     }
 
     /// Reset device, negotiate `wanted_features | VIRTIO_F_VERSION_1`, and leave in `FEATURES_OK`.
@@ -189,6 +275,17 @@ impl VirtioPciTransport {
         desired_size: u16,
         dma: &mut chaos_dma::DmaAllocator,
     ) -> Option<SplitVirtqueue> {
+        self.setup_queue_with_msix(queue_idx, desired_size, None, dma)
+    }
+
+    #[cfg(feature = "dma")]
+    pub fn setup_queue_with_msix(
+        &self,
+        queue_idx: u16,
+        desired_size: u16,
+        msix_entry: Option<u16>,
+        dma: &mut chaos_dma::DmaAllocator,
+    ) -> Option<SplitVirtqueue> {
         self.common.write16(COMMON_Q_SELECT, queue_idx);
         let max_size = self.common.read16(COMMON_Q_SIZE);
         if max_size == 0 {
@@ -208,7 +305,8 @@ impl VirtioPciTransport {
         let avail_buf = dma.alloc_zeroed(avail_bytes, 4096).ok()?;
         let used_buf = dma.alloc_zeroed(used_bytes, 4096).ok()?;
 
-        // Suppress device interrupts since chaOS runs polled with IRQs disabled.
+        // Suppress device interrupts by default (hot-path polling); callers arm
+        // interrupts via `SplitVirtqueue::set_interrupts(true)` right before `hlt`.
         unsafe {
             core::ptr::write_volatile(avail_buf.ptr as *mut u16, VIRTQ_AVAIL_F_NO_INTERRUPT);
         }
@@ -216,6 +314,14 @@ impl VirtioPciTransport {
         self.common.write64(COMMON_Q_DESC, desc_buf.phys);
         self.common.write64(COMMON_Q_DRIVER, avail_buf.phys);
         self.common.write64(COMMON_Q_DEVICE, used_buf.phys);
+
+        let irq_capable = if self.msix_enabled {
+            let vector = msix_entry.unwrap_or(VIRTIO_MSI_NO_VECTOR);
+            self.common.write16(COMMON_Q_MSIX_VECTOR, vector);
+            msix_entry.is_some() && self.common.read16(COMMON_Q_MSIX_VECTOR) == vector
+        } else {
+            false
+        };
 
         let notify_off = self.common.read16(COMMON_Q_NOTIFY_OFF) as usize;
         let byte_off = notify_off.saturating_mul(self.notify_off_multiplier as usize);
@@ -235,6 +341,7 @@ impl VirtioPciTransport {
             notify_addr,
             avail_idx: 0,
             last_used_idx: 0,
+            irq_capable,
         })
     }
 }
@@ -266,12 +373,36 @@ pub struct SplitVirtqueue {
     notify_addr: usize,
     avail_idx: u16,
     last_used_idx: u16,
+    irq_capable: bool,
 }
 
 #[cfg(feature = "dma")]
 impl SplitVirtqueue {
     pub fn size(&self) -> u16 {
         self.size
+    }
+
+    /// Return `true` when this queue is bound to an active PCI MSI-X vector.
+    #[inline]
+    pub fn irq_capable(&self) -> bool {
+        self.irq_capable
+    }
+
+    /// Enable or suppress VirtIO device interrupts for this queue (`avail.flags`).
+    ///
+    /// Issues a full `SeqCst` memory fence so callers checking [`Self::has_used`]
+    /// immediately after `set_interrupts(true)` cannot suffer a lost wakeup before `hlt`.
+    #[inline]
+    pub fn set_interrupts(&mut self, enable: bool) {
+        let flags = if enable {
+            0u16
+        } else {
+            VIRTQ_AVAIL_F_NO_INTERRUPT
+        };
+        unsafe {
+            core::ptr::write_volatile(self.avail_ptr as *mut u16, flags);
+        }
+        fence(Ordering::SeqCst);
     }
 
     /// Populate descriptor `desc_idx` and push it to the driver available ring.

@@ -281,6 +281,18 @@ impl L2Fabric {
         self.rx.queue.has_used()
     }
 
+    /// Return `true` when the RX virtqueue is wired to a PCI MSI-X wakeup vector.
+    #[inline]
+    pub fn rx_irq_capable(&self) -> bool {
+        self.rx.queue.irq_capable()
+    }
+
+    /// Enable (`true`) or suppress (`false`) RX virtqueue MSI-X wakeups.
+    #[inline]
+    pub fn set_rx_irq(&mut self, enable: bool) {
+        self.rx.queue.set_interrupts(enable);
+    }
+
     /// Transmit one `chaOS` raw L2 fabric frame (`0x88B5`) to `dst_mac`.
     /// Returns the assigned monotonic sequence number on success.
     pub fn send(
@@ -361,7 +373,7 @@ impl L2Fabric {
 
 /// Probe and initialize a `virtio-net-pci` NIC in pure raw Layer-2 fabric mode.
 pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Option<L2Fabric> {
-    let transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
+    let mut transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
     let device_cfg = transport.device_cfg?;
     if device_cfg.len() < 6 {
         crate::kprintln!("[l2]   virtio-net DEVICE_CFG too small");
@@ -370,6 +382,7 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
 
     let accepted =
         transport.negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
+    let msix_ok = transport.enable_msix(ecam, pci.addr);
 
     let mut mac = [0x52, 0x54, 0x00, 0x88, 0xB5, 0x01];
     if (accepted & VIRTIO_NET_F_MAC) != 0 {
@@ -386,8 +399,9 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
     };
     let slot_size = slot_size_for_mtu(ip_mtu);
 
-    let rx_q = transport.setup_queue(0, QUEUE_SIZE as u16, dma)?;
-    let tx_q = transport.setup_queue(1, QUEUE_SIZE as u16, dma)?;
+    let rx_q = transport.setup_queue_with_msix(0, QUEUE_SIZE as u16, msix_ok.then_some(0), dma)?;
+    let tx_q = transport.setup_queue_with_msix(1, QUEUE_SIZE as u16, None, dma)?;
+    let rx_irq = rx_q.irq_capable();
     let rx_slots = rx_q.size().min(QUEUE_SIZE as u16);
     let tx_slots = tx_q.size().min(QUEUE_SIZE as u16);
 
@@ -432,7 +446,7 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
     };
 
     crate::kprintln!(
-        "[l2]   virtio-net {:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} ethertype={:#06x} max_payload={}B (raw L2 fabric ready)",
+        "[l2]   virtio-net {:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} ethertype={:#06x} max_payload={}B msix={} (raw L2 fabric ready)",
         pci.addr.bus,
         pci.addr.dev,
         pci.addr.func,
@@ -445,6 +459,7 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
         ip_mtu,
         ETHERTYPE_CHAOS_FABRIC,
         fabric.max_payload_len(),
+        if rx_irq { "on" } else { "off" },
     );
     Some(fabric)
 }
