@@ -88,7 +88,7 @@ impl BootContext {
 
     /// Retrieve a file staged from the UEFI ESP before `ExitBootServices()`.
     #[cfg(feature = "esp-fs")]
-    pub fn staged_file(&self, path: &str) -> Option<&[u8]> {
+    pub fn staged_file(&self, path: &str) -> Option<&'static [u8]> {
         self.staged_files.get(path)
     }
 

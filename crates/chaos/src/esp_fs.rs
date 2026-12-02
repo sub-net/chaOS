@@ -20,7 +20,7 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &'static [u8] {
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
@@ -38,7 +38,7 @@ impl StagedFileTable {
         }
     }
 
-    pub fn get(&self, path: &str) -> Option<&[u8]> {
+    pub fn get(&self, path: &str) -> Option<&'static [u8]> {
         for slot in self.entries.iter().take(self.count) {
             if let Some(f) = slot {
                 if f.path == path {
