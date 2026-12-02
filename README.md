@@ -69,7 +69,7 @@ RUSTFLAGS="-C link-arg=-Tcrates/chaos/pvh.ld -C relocation-model=static -C code-
     --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6"
 ```
 
-On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,flags=+invtsc`, disable the NIC option ROM (`rombar=0`), and launch via `args: -kernel /path/to/chaos.elf -initrd /path/to/payload.bin -append "..."`.
+On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,flags=+invtsc`, and launch via `args: -kernel /path/to/chaos.elf -initrd /path/to/payload.bin -append "..."`.
 
 ## Workspace Crates
 
