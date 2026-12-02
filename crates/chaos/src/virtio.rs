@@ -163,7 +163,8 @@ impl VirtioPciTransport {
         self.common.write32(COMMON_DRV_FEAT_SEL, 0);
         self.common.write32(COMMON_DRV_FEAT, accepted as u32);
         self.common.write32(COMMON_DRV_FEAT_SEL, 1);
-        self.common.write32(COMMON_DRV_FEAT, (accepted >> 32) as u32);
+        self.common
+            .write32(COMMON_DRV_FEAT, (accepted >> 32) as u32);
 
         // 4. Set FEATURES_OK and verify
         let st = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
@@ -310,6 +311,13 @@ impl SplitVirtqueue {
         unsafe {
             core::ptr::write_volatile(self.notify_addr as *mut u16, self.queue_idx);
         }
+    }
+
+    /// Check whether the device has written at least one unconsumed used-ring entry.
+    #[inline]
+    pub fn has_used(&self) -> bool {
+        let used_idx = unsafe { core::ptr::read_volatile(self.used_ptr.add(2) as *const u16) };
+        used_idx != self.last_used_idx
     }
 
     /// Pop the next completed descriptor `(desc_idx, bytes_written)` from the device used ring.

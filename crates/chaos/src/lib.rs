@@ -39,7 +39,12 @@ pub mod serial;
 pub mod smp;
 #[cfg(feature = "time")]
 pub mod time;
-#[cfg(any(feature = "ipv6", feature = "l2-fabric", feature = "virtio-pmem", all(feature = "rng", feature = "pci", feature = "dma")))]
+#[cfg(any(
+    feature = "ipv6",
+    feature = "l2-fabric",
+    feature = "virtio-pmem",
+    all(feature = "rng", feature = "pci", feature = "dma")
+))]
 pub mod virtio;
 
 #[cfg(feature = "dma")]
@@ -180,6 +185,23 @@ pub fn halt() -> ! {
     boot::halt_forever()
 }
 
+/// Sleep the CPU in Ring-0 `hlt` for up to `us` microseconds via the Local APIC one-shot timer.
+///
+/// Falls back to `core::hint::spin_loop()` when `idt` or the LAPIC timer is unavailable.
+#[inline]
+pub fn idle_us(us: u64) -> bool {
+    #[cfg(feature = "idt")]
+    {
+        idt::idle_wait_us(us)
+    }
+    #[cfg(not(feature = "idt"))]
+    {
+        let _ = us;
+        core::hint::spin_loop();
+        false
+    }
+}
+
 /// Bind a [`Module`] implementation as either UEFI (`BOOTX64.EFI`) or direct PVH (`-kernel chaos.elf`).
 #[macro_export]
 macro_rules! entry {
@@ -219,15 +241,39 @@ mod tests {
     fn feature_summary_reflects_compile_flags() {
         let s = format!("{}", features::Summary);
         assert!(s.contains(if features::PVH { "pvh=on" } else { "pvh=off" }));
-        assert!(s.contains(if features::ALLOC { "alloc=on" } else { "alloc=off" }));
-        assert!(s.contains(if features::TIME { "time=on" } else { "time=off" }));
+        assert!(s.contains(if features::ALLOC {
+            "alloc=on"
+        } else {
+            "alloc=off"
+        }));
+        assert!(s.contains(if features::TIME {
+            "time=on"
+        } else {
+            "time=off"
+        }));
         assert!(s.contains(if features::RNG { "rng=on" } else { "rng=off" }));
         assert!(s.contains(if features::IDT { "idt=on" } else { "idt=off" }));
-        assert!(s.contains(if features::NVDIMM { "nvdimm=on" } else { "nvdimm=off" }));
+        assert!(s.contains(if features::NVDIMM {
+            "nvdimm=on"
+        } else {
+            "nvdimm=off"
+        }));
         assert!(s.contains(if features::SMP { "smp=on" } else { "smp=off" }));
-        assert!(s.contains(if features::IPV6 { "ipv6=on" } else { "ipv6=off" }));
+        assert!(s.contains(if features::IPV6 {
+            "ipv6=on"
+        } else {
+            "ipv6=off"
+        }));
         assert!(s.contains(if features::UDP { "udp=on" } else { "udp=off" }));
-        assert!(s.contains(if features::GPU_GB202 { "gb202=on" } else { "gb202=off" }));
-        assert!(s.contains(if features::GPU_BMG { "bmg=on" } else { "bmg=off" }));
+        assert!(s.contains(if features::GPU_GB202 {
+            "gb202=on"
+        } else {
+            "gb202=off"
+        }));
+        assert!(s.contains(if features::GPU_BMG {
+            "bmg=on"
+        } else {
+            "bmg=off"
+        }));
     }
 }

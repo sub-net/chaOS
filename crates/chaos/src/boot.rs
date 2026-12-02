@@ -61,7 +61,11 @@ unsafe fn exit_boot_services(
 
         let status = unsafe { exit_bs(image_handle, map_key) };
         if status == efi::Status::SUCCESS {
-            let desc_count = if desc_size > 0 { map_size / desc_size } else { 0 };
+            let desc_count = if desc_size > 0 {
+                map_size / desc_size
+            } else {
+                0
+            };
             #[cfg(any(feature = "alloc", feature = "dma"))]
             let (ram_base, ram_len) = unsafe {
                 find_largest_conventional_region(buf_ptr as *const u8, desc_count, desc_size)
@@ -420,6 +424,15 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
             info.tsc_hz,
             info.source.label(),
         );
+        #[cfg(feature = "idt")]
+        if let Some(apic) = unsafe { crate::idt::init_lapic_timer(crate::time::now_ns) } {
+            kprintln!(
+                "[apic] LAPIC one-shot timer ready (mode={}, base={:#010x}, ticks/us={})",
+                if apic.x2apic { "x2apic" } else { "xapic" },
+                apic.base_addr,
+                apic.ticks_per_us,
+            );
+        }
         info
     };
 
@@ -494,9 +507,8 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
                         bar2.is_64bit,
                         bar2.prefetchable
                     );
-                    match unsafe {
-                        chaos_ipc::map_layout(bar2.addr as *mut u8, bar2.size as usize)
-                    } {
+                    match unsafe { chaos_ipc::map_layout(bar2.addr as *mut u8, bar2.size as usize) }
+                    {
                         Ok(layout) => ivshmem = Some(layout),
                         Err(err) => kprintln!("[ipc]  map_layout failed: {:?}", err),
                     }

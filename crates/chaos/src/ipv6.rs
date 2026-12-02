@@ -97,12 +97,16 @@ impl TxRing {
         &mut self.pool.as_mut_slice()[start..start + self.slot_size]
     }
 
+    fn push_free(&mut self, id: u16) {
+        if self.free_count < self.free_stack.len() {
+            self.free_stack[self.free_count] = id;
+            self.free_count += 1;
+        }
+    }
+
     fn reclaim(&mut self) {
         while let Some((id, _len)) = self.queue.poll_used() {
-            if self.free_count < self.free_stack.len() {
-                self.free_stack[self.free_count] = id;
-                self.free_count += 1;
-            }
+            self.push_free(id);
         }
     }
 
@@ -125,17 +129,35 @@ pub struct VirtioNetDriver {
     tx: TxRing,
 }
 
+impl VirtioNetDriver {
+    /// Return `true` when at least one completed RX frame is waiting in the virtqueue.
+    #[inline]
+    pub fn has_rx_ready(&self) -> bool {
+        self.rx.queue.has_used()
+    }
+}
+
 pub struct VirtioRxToken<'a> {
     rx: &'a mut RxRing,
     desc_idx: u16,
     frame_len: usize,
+    consumed: bool,
+}
+
+impl Drop for VirtioRxToken<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.rx.recycle(self.desc_idx);
+        }
+    }
 }
 
 impl RxToken for VirtioRxToken<'_> {
-    fn consume<R, F>(self, f: F) -> R
+    fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
+        self.consumed = true;
         let max_len = self.rx.slot_size;
         let result = {
             let buf = self.rx.slot_slice_mut(self.desc_idx);
@@ -150,13 +172,23 @@ impl RxToken for VirtioRxToken<'_> {
 pub struct VirtioTxToken<'a> {
     tx: &'a mut TxRing,
     desc_idx: u16,
+    consumed: bool,
+}
+
+impl Drop for VirtioTxToken<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.tx.push_free(self.desc_idx);
+        }
+    }
 }
 
 impl TxToken for VirtioTxToken<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
+    fn consume<R, F>(mut self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
+        self.consumed = true;
         let clamped = len.min(self.tx.slot_size - VIRTIO_NET_HDR_LEN);
         let result = {
             let buf = self.tx.slot_slice_mut(self.desc_idx);
@@ -195,16 +227,17 @@ impl Device for VirtioNetDriver {
                         rx: &mut self.rx,
                         desc_idx: rx_idx,
                         frame_len,
+                        consumed: false,
                     },
                     VirtioTxToken {
                         tx: &mut self.tx,
                         desc_idx: tx_idx,
+                        consumed: false,
                     },
                 ))
             }
             None => {
-                self.tx.free_stack[self.tx.free_count] = tx_idx;
-                self.tx.free_count += 1;
+                self.tx.push_free(tx_idx);
                 None
             }
         }
@@ -215,6 +248,7 @@ impl Device for VirtioNetDriver {
         Some(VirtioTxToken {
             tx: &mut self.tx,
             desc_idx: tx_idx,
+            consumed: false,
         })
     }
 
@@ -269,6 +303,12 @@ impl NetStack {
         let _ = self.iface.routes_mut().add_default_ipv6_route(gateway);
     }
 
+    /// Return `true` when at least one completed RX frame is waiting in the virtqueue.
+    #[inline]
+    pub fn has_rx_ready(&self) -> bool {
+        self.driver.has_rx_ready()
+    }
+
     /// Poll RX/TX virtqueues and advance all TCP/UDP/ICMPv6/NDP timers in `sockets`.
     pub fn poll(&mut self, sockets: &mut SocketSet<'_>) -> PollResult {
         self.iface.poll(Self::now(), &mut self.driver, sockets)
@@ -297,11 +337,7 @@ pub fn eui64_link_local(mac: [u8; 6]) -> Ipv6Address {
 }
 
 /// Probe and initialize `virtio-net-pci` with RX/TX split virtqueues and a `smoltcp` IPv6 interface.
-pub fn init_virtio_net(
-    ecam: &Ecam,
-    pci: PciDevice,
-    dma: &mut DmaAllocator,
-) -> Option<NetStack> {
+pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Option<NetStack> {
     let transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
     let device_cfg = transport.device_cfg?;
     if device_cfg.len() < 6 {
@@ -309,8 +345,8 @@ pub fn init_virtio_net(
         return None;
     }
 
-    let accepted = transport
-        .negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
+    let accepted =
+        transport.negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
 
     let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
     if (accepted & VIRTIO_NET_F_MAC) != 0 {
@@ -333,8 +369,12 @@ pub fn init_virtio_net(
     let rx_slots = rx_q.size();
     let tx_slots = tx_q.size().min(QUEUE_SIZE as u16);
 
-    let rx_pool = dma.alloc_zeroed((rx_slots as usize) * slot_size, 4096).ok()?;
-    let tx_pool = dma.alloc_zeroed((tx_slots as usize) * slot_size, 4096).ok()?;
+    let rx_pool = dma
+        .alloc_zeroed((rx_slots as usize) * slot_size, 4096)
+        .ok()?;
+    let tx_pool = dma
+        .alloc_zeroed((tx_slots as usize) * slot_size, 4096)
+        .ok()?;
 
     let mut free_stack = [0u16; QUEUE_SIZE];
     for i in 0..(tx_slots as usize) {

@@ -7,7 +7,7 @@
 
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::kprintln;
 
@@ -16,10 +16,28 @@ const KERNEL_DS: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 const IDT_ENTRIES: usize = 256;
 const EXCEPTION_VECTORS: usize = 32;
+const VECTOR_LAPIC_TIMER: u8 = 0xEF;
+const VECTOR_SPURIOUS: u8 = 0xFF;
 const DF_IST_INDEX: u8 = 1;
 const DF_STACK_SIZE: usize = 16 * 1024;
 
+const IA32_APIC_BASE_MSR: u32 = 0x1B;
+const LAPIC_GLOBAL_ENABLE: u64 = 1 << 11;
+const LAPIC_X2APIC_ENABLE: u64 = 1 << 10;
+const LAPIC_REG_EOI: u32 = 0x0B0;
+const LAPIC_REG_SVR: u32 = 0x0F0;
+const LAPIC_REG_LVT_TIMER: u32 = 0x320;
+const LAPIC_REG_TIMER_INIT: u32 = 0x380;
+const LAPIC_REG_TIMER_CUR: u32 = 0x390;
+const LAPIC_REG_TIMER_DIV: u32 = 0x3E0;
+const LAPIC_LVT_MASKED: u32 = 1 << 16;
+const LAPIC_DIV_BY_16: u32 = 0x03;
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static LAPIC_X2APIC: AtomicBool = AtomicBool::new(false);
+static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+static LAPIC_TICKS_PER_US: AtomicU64 = AtomicU64::new(0);
+static LAPIC_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C, align(16))]
 struct AlignedStack([u8; DF_STACK_SIZE]);
@@ -210,6 +228,19 @@ pub unsafe fn init() -> IdtInfo {
             let ist = if vec == 8 { DF_IST_INDEX } else { 0 };
             (*idt_ptr)[vec] = IdtEntry::interrupt_gate(*stub as usize as u64, KERNEL_CS, ist);
         }
+        let spurious_addr = __chaos_irq_spurious as *const () as usize as u64;
+        for vec in EXCEPTION_VECTORS..IDT_ENTRIES {
+            (*idt_ptr)[vec] = IdtEntry::interrupt_gate(spurious_addr, KERNEL_CS, 0);
+        }
+        (*idt_ptr)[VECTOR_LAPIC_TIMER as usize] = IdtEntry::interrupt_gate(
+            __chaos_irq_lapic_timer as *const () as usize as u64,
+            KERNEL_CS,
+            0,
+        );
+
+        // Remap legacy 8259 PIC out of exception vectors 0..31 and mask all IRQ lines
+        // so enabling interrupts during `hlt` idle can only wake on LAPIC vectors.
+        remap_and_mask_legacy_pic();
 
         let gdtr = DescriptorTablePointer {
             limit: (size_of::<GdtTable>() - 1) as u16,
@@ -252,8 +283,202 @@ pub unsafe fn init() -> IdtInfo {
             idt_base: idt_ptr as u64,
             gdt_base: gdt_ptr as u64,
             df_ist1_top,
-            vectors_installed: EXCEPTION_VECTORS,
+            vectors_installed: IDT_ENTRIES,
         }
+    }
+}
+
+/// Calibrated Local APIC timer metadata used for low-CPU `hlt` idle waits.
+#[derive(Debug, Clone, Copy)]
+pub struct LapicTimerInfo {
+    pub base_addr: u64,
+    pub x2apic: bool,
+    pub ticks_per_us: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn outb(port: u16, val: u8) {
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn remap_and_mask_legacy_pic() {
+    unsafe {
+        // Mask first, then remap Master -> 0x20 and Slave -> 0x28, then leave fully masked.
+        outb(0x21, 0xFF);
+        outb(0xA1, 0xFF);
+        outb(0x20, 0x11);
+        outb(0xA0, 0x11);
+        outb(0x21, 0x20);
+        outb(0xA1, 0x28);
+        outb(0x21, 0x04);
+        outb(0xA1, 0x02);
+        outb(0x21, 0x01);
+        outb(0xA1, 0x01);
+        outb(0x21, 0xFF);
+        outb(0xA1, 0xFF);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn wrmsr(msr: u32, val: u64) {
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn lapic_read(reg: u32) -> u32 {
+    if LAPIC_X2APIC.load(Ordering::Relaxed) {
+        unsafe { rdmsr(0x800 + (reg >> 4)) as u32 }
+    } else {
+        let base = LAPIC_BASE.load(Ordering::Relaxed);
+        unsafe { core::ptr::read_volatile((base + reg as u64) as *const u32) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn lapic_write(reg: u32, val: u32) {
+    if LAPIC_X2APIC.load(Ordering::Relaxed) {
+        unsafe { wrmsr(0x800 + (reg >> 4), val as u64) };
+    } else {
+        let base = LAPIC_BASE.load(Ordering::Relaxed);
+        unsafe { core::ptr::write_volatile((base + reg as u64) as *mut u32, val) };
+    }
+}
+
+/// Enable the Local APIC and calibrate its one-shot timer against `now_ns_fn`.
+///
+/// Must be called after [`init`] and after the monotonic clock is calibrated.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn init_lapic_timer(now_ns_fn: fn() -> u64) -> Option<LapicTimerInfo> {
+    if !INSTALLED.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let msr = unsafe { rdmsr(IA32_APIC_BASE_MSR) };
+    if (msr & LAPIC_GLOBAL_ENABLE) == 0 {
+        return None;
+    }
+    let x2apic = (msr & LAPIC_X2APIC_ENABLE) != 0;
+    let base_addr = msr & 0xFFFF_FFFF_FFFF_F000;
+    if !x2apic && base_addr == 0 {
+        return None;
+    }
+
+    #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+    if !x2apic {
+        let _ = unsafe { crate::paging::ensure_identity_mapped(base_addr, 4096) };
+    }
+
+    LAPIC_X2APIC.store(x2apic, Ordering::Release);
+    LAPIC_BASE.store(base_addr, Ordering::Release);
+
+    unsafe {
+        // Software-enable LAPIC with spurious vector 0xFF.
+        lapic_write(LAPIC_REG_SVR, 0x100 | (VECTOR_SPURIOUS as u32));
+        lapic_write(LAPIC_REG_TIMER_DIV, LAPIC_DIV_BY_16);
+        lapic_write(
+            LAPIC_REG_LVT_TIMER,
+            LAPIC_LVT_MASKED | (VECTOR_LAPIC_TIMER as u32),
+        );
+
+        // Measure LAPIC timer ticks over a 5 ms monotonic-clock window.
+        let t0 = now_ns_fn();
+        lapic_write(LAPIC_REG_TIMER_INIT, u32::MAX);
+        let target_ns = t0.saturating_add(5_000_000);
+        while now_ns_fn() < target_ns {
+            core::hint::spin_loop();
+        }
+        let cur = lapic_read(LAPIC_REG_TIMER_CUR);
+        let elapsed_ns = now_ns_fn().saturating_sub(t0).max(1);
+        lapic_write(LAPIC_REG_TIMER_INIT, 0);
+
+        let elapsed_ticks = u32::MAX.saturating_sub(cur) as u64;
+        if elapsed_ticks == 0 {
+            return None;
+        }
+        let ticks_per_us = ((elapsed_ticks as u128 * 1_000) / (elapsed_ns as u128)).max(1) as u64;
+        LAPIC_TICKS_PER_US.store(ticks_per_us, Ordering::Release);
+
+        Some(LapicTimerInfo {
+            base_addr,
+            x2apic,
+            ticks_per_us,
+        })
+    }
+}
+
+/// Sleep the current CPU with `hlt` for up to `us` microseconds via a LAPIC one-shot IRQ.
+///
+/// Returns `true` if `hlt` was entered, or `false` (falling back to `spin_loop`) if the
+/// LAPIC timer is not calibrated.
+#[cfg(target_arch = "x86_64")]
+pub fn idle_wait_us(us: u64) -> bool {
+    let ticks_per_us = LAPIC_TICKS_PER_US.load(Ordering::Relaxed);
+    if ticks_per_us == 0 || us == 0 || !INSTALLED.load(Ordering::Relaxed) {
+        core::hint::spin_loop();
+        return false;
+    }
+
+    let ticks = us.saturating_mul(ticks_per_us).clamp(1, u32::MAX as u64) as u32;
+    unsafe {
+        lapic_write(LAPIC_REG_TIMER_DIV, LAPIC_DIV_BY_16);
+        lapic_write(LAPIC_REG_LVT_TIMER, VECTOR_LAPIC_TIMER as u32);
+        lapic_write(LAPIC_REG_TIMER_INIT, ticks);
+        // `sti` interrupt shadow guarantees `hlt` starts before any pending IRQ fires.
+        asm!("sti", "hlt", "cli", options(nomem, nostack));
+        lapic_write(
+            LAPIC_REG_LVT_TIMER,
+            LAPIC_LVT_MASKED | (VECTOR_LAPIC_TIMER as u32),
+        );
+        lapic_write(LAPIC_REG_TIMER_INIT, 0);
+    }
+    true
+}
+
+/// Total LAPIC timer idle wakeups served since boot.
+pub fn lapic_wakeups() -> u64 {
+    LAPIC_WAKEUPS.load(Ordering::Relaxed)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+extern "sysv64" fn chaos_lapic_timer_irq() {
+    LAPIC_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        lapic_write(LAPIC_REG_EOI, 0);
     }
 }
 
@@ -292,7 +517,11 @@ extern "sysv64" fn chaos_exception_dispatch(frame: &ExceptionFrame) -> ! {
             let e = frame.error_code;
             kprintln!(
                 "  #PF FLAGS : {} {} {} {} {}",
-                if (e & 1) != 0 { "PRESENT" } else { "NOT_PRESENT" },
+                if (e & 1) != 0 {
+                    "PRESENT"
+                } else {
+                    "NOT_PRESENT"
+                },
                 if (e & 2) != 0 { "WRITE" } else { "READ" },
                 if (e & 4) != 0 { "USER" } else { "SUPERVISOR" },
                 if (e & 8) != 0 { "RSVD" } else { "" },
@@ -389,6 +618,8 @@ unsafe extern "C" {
     fn __chaos_isr_29();
     fn __chaos_isr_30();
     fn __chaos_isr_31();
+    fn __chaos_irq_lapic_timer();
+    fn __chaos_irq_spurious();
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -498,7 +729,39 @@ global_asm!(
     "    cli",
     "    hlt",
     "    jmp 1b",
+    ".globl __chaos_irq_lapic_timer",
+    "__chaos_irq_lapic_timer:",
+    "    push rax",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push rbp",
+    "    mov rbp, rsp",
+    "    and rsp, -16",
+    "    cld",
+    "    call {lapic_eoi}",
+    "    mov rsp, rbp",
+    "    pop rbp",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    iretq",
+    ".globl __chaos_irq_spurious",
+    "__chaos_irq_spurious:",
+    "    iretq",
     dispatch = sym chaos_exception_dispatch,
+    lapic_eoi = sym chaos_lapic_timer_irq,
 );
 
 #[cfg(test)]

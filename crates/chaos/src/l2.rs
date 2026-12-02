@@ -275,6 +275,12 @@ impl L2Fabric {
         self.rx_dropped
     }
 
+    /// Return `true` when at least one completed RX frame is waiting in the virtqueue.
+    #[inline]
+    pub fn has_rx_ready(&self) -> bool {
+        self.rx.queue.has_used()
+    }
+
     /// Transmit one `chaOS` raw L2 fabric frame (`0x88B5`) to `dst_mac`.
     /// Returns the assigned monotonic sequence number on success.
     pub fn send(
@@ -362,8 +368,8 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
         return None;
     }
 
-    let accepted = transport
-        .negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
+    let accepted =
+        transport.negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
 
     let mut mac = [0x52, 0x54, 0x00, 0x88, 0xB5, 0x01];
     if (accepted & VIRTIO_NET_F_MAC) != 0 {
@@ -385,8 +391,12 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
     let rx_slots = rx_q.size().min(QUEUE_SIZE as u16);
     let tx_slots = tx_q.size().min(QUEUE_SIZE as u16);
 
-    let rx_pool = dma.alloc_zeroed((rx_slots as usize) * slot_size, 4096).ok()?;
-    let tx_pool = dma.alloc_zeroed((tx_slots as usize) * slot_size, 4096).ok()?;
+    let rx_pool = dma
+        .alloc_zeroed((rx_slots as usize) * slot_size, 4096)
+        .ok()?;
+    let tx_pool = dma
+        .alloc_zeroed((tx_slots as usize) * slot_size, 4096)
+        .ok()?;
 
     let mut rx = RxRing {
         queue: rx_q,
