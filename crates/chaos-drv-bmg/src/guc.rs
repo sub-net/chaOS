@@ -1,6 +1,7 @@
-//! Clean-room Intel Battlemage (Xe2-HPG) GuC WOPCM, DMA upload, and CTB ring scaffold.
+//! Clean-room Intel Battlemage (Xe2-HPG) GGTT, GuC WOPCM, DMA upload, and CTB ring scaffold.
 //!
-//! Register offsets follow Intel's MIT-licensed Linux `drm/xe` `xe_guc_regs.h`.
+//! Register offsets and DMA transfer flags follow Intel's MIT-licensed Linux `drm/xe`
+//! (`xe_guc_regs.h`, `xe_uc_fw.c`, `xe_ggtt.c`).
 
 use core::fmt::Write;
 
@@ -9,6 +10,7 @@ use chaos_pci::MmioRegion;
 
 use crate::firmware::UcCssView;
 use crate::forcewake::{self, ForcewakeDomain, ForcewakeError};
+use crate::gpu::GGTT_OFFSET;
 
 /// GuC operational status register (`GUC_STATUS`).
 pub const GUC_STATUS: usize = 0x0000_C000;
@@ -18,7 +20,7 @@ pub const GUC_WOPCM_SIZE: usize = 0x0000_C050;
 pub const GUC_SHIM_CONTROL: usize = 0x0000_C064;
 /// RSA signature scratch registers (`UOS_RSA_SCRATCH_0`, 64 dwords = 256 bytes).
 pub const UOS_RSA_SCRATCH_0: usize = 0x0000_C200;
-/// GuC DMA source physical address low/high (`DMA_ADDR_0_LOW` / `DMA_ADDR_0_HIGH`).
+/// GuC DMA source GGTT address low/high (`DMA_ADDR_0_LOW` / `DMA_ADDR_0_HIGH`).
 pub const DMA_ADDR_0_LOW: usize = 0x0000_C300;
 pub const DMA_ADDR_0_HIGH: usize = 0x0000_C304;
 /// GuC DMA destination WOPCM offset low/high (`DMA_ADDR_1_LOW` / `DMA_ADDR_1_HIGH`).
@@ -31,14 +33,36 @@ pub const DMA_CTRL: usize = 0x0000_C314;
 /// GuC WOPCM base offset (`DMA_GUC_WOPCM_OFFSET`).
 pub const DMA_GUC_WOPCM_OFFSET: usize = 0x0000_C340;
 
+/// `DMA_ADDR_1_HIGH` target address space selector for WOPCM (`7 << 16`).
+pub const DMA_ADDRESS_SPACE_WOPCM: u32 = 7 << 16;
+/// `DMA_ADDR_1_HIGH` target address space selector for GGTT (`8 << 16`).
+pub const DMA_ADDRESS_SPACE_GTT: u32 = 8 << 16;
+/// `DMA_CTRL` bit 0: start transfer.
+pub const START_DMA: u32 = 1 << 0;
+/// `DMA_CTRL` bit 4: copy uOS microcode to WOPCM.
+pub const UOS_MOVE: u32 = 1 << 4;
+/// Masked register write enabling both `UOS_MOVE` and `START_DMA` (`0x0011_0011`).
+pub const DMA_CTRL_UOS_START: u32 = masked_bit_enable(UOS_MOVE | START_DMA);
+
 /// `GUC_STATUS` microkernel status value indicating GuC reached READY.
 pub const GS_UKERNEL_READY: u8 = 0x0F;
-/// `DMA_CTRL` start + UOS microkernel DMA transfer bits.
-const DMA_CTRL_START: u32 = 1 << 0;
-const DMA_CTRL_UOS_COPY: u32 = (1 << 16) | DMA_CTRL_START;
-/// Default 2 MiB WOPCM partition for GuC on discrete Xe2-HPG.
+/// GGTT PTE valid/present bit (`XE_PAGE_PRESENT`).
+pub const GGTT_PTE_PRESENT: u64 = 1 << 0;
+/// Default GGTT virtual offset used for staging GuC firmware (1 MiB).
+const GUC_FW_GGTT_OFFSET: u64 = 0x0010_0000;
+/// Default 2 MiB WOPCM partition if unlocked.
 const DEFAULT_GUC_WOPCM_SIZE: u32 = 2 * 1024 * 1024;
 const DEFAULT_GUC_WOPCM_OFFSET: u32 = 0x0008_0000;
+
+/// Encode a standard Intel masked MMIO register enable (`(bits << 16) | bits`).
+pub const fn masked_bit_enable(bits: u32) -> u32 {
+    (bits << 16) | bits
+}
+
+/// Encode a 64-bit Xe2 GGTT page-table entry mapping a 4 KiB system-memory page.
+pub const fn ggtt_sysmem_pte(phys_page: u64) -> u64 {
+    (phys_page & !0xFFF) | GGTT_PTE_PRESENT
+}
 
 /// Decoded snapshot of `GUC_STATUS` (`0xC000`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +117,7 @@ impl CtbDesc {
 pub enum GucBootError {
     Forcewake(ForcewakeError),
     Dma(DmaError),
+    Bar0MissingGgtt,
     DmaTimeout,
     ReadyTimeout(GucDiagnostics),
 }
@@ -101,6 +126,7 @@ pub enum GucBootError {
 #[derive(Debug, Clone, Copy)]
 pub struct GucSession {
     pub fw_dma_phys: u64,
+    pub fw_ggtt_offset: u64,
     pub fw_bytes: usize,
     pub ctb_h2g_phys: u64,
     pub ctb_g2h_phys: u64,
@@ -127,6 +153,28 @@ pub fn read_diagnostics(bar0: &MmioRegion) -> GucDiagnostics {
     diag
 }
 
+/// Map a contiguous physical system-memory buffer into the 8 MiB GGTT aperture in BAR0.
+fn ggtt_map_sysmem(
+    bar0: &MmioRegion,
+    ggtt_offset: u64,
+    phys_base: u64,
+    byte_len: usize,
+) -> Result<(), GucBootError> {
+    let pages = byte_len.div_ceil(PAGE_SIZE);
+    let first_pte_idx = (ggtt_offset as usize) / PAGE_SIZE;
+    let last_pte_end = GGTT_OFFSET + (first_pte_idx + pages) * 8;
+    if last_pte_end > bar0.len() {
+        return Err(GucBootError::Bar0MissingGgtt);
+    }
+    for i in 0..pages {
+        let pte = ggtt_sysmem_pte(phys_base + (i * PAGE_SIZE) as u64);
+        bar0.write64(GGTT_OFFSET + (first_pte_idx + i) * 8, pte);
+    }
+    // Posting read from MMIO to flush posted PCIe writes to GGTT before starting DMA.
+    let _ = bar0.read32(GUC_STATUS);
+    Ok(())
+}
+
 /// Bring up Intel Battlemage GuC using a locally staged CSS firmware image.
 pub fn boot_guc(
     bar0: &MmioRegion,
@@ -151,8 +199,15 @@ pub fn boot_guc(
     let fw_buf = dma
         .alloc_copy(fw.raw, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
-    let ctb_h2g = dma.alloc_zeroed(PAGE_SIZE * 2, PAGE_SIZE).map_err(GucBootError::Dma)?;
-    let ctb_g2h = dma.alloc_zeroed(PAGE_SIZE * 2, PAGE_SIZE).map_err(GucBootError::Dma)?;
+    let ctb_h2g = dma
+        .alloc_zeroed(PAGE_SIZE * 2, PAGE_SIZE)
+        .map_err(GucBootError::Dma)?;
+    let ctb_g2h = dma
+        .alloc_zeroed(PAGE_SIZE * 2, PAGE_SIZE)
+        .map_err(GucBootError::Dma)?;
+
+    // Map the firmware buffer into GGTT so GuC DMA engine can fetch it.
+    ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys, fw.raw.len())?;
 
     // Upload RSA signature (up to 64 dwords = 256 bytes) to UOS_RSA_SCRATCH.
     let sig = fw.rsa_signature();
@@ -161,7 +216,7 @@ pub fn boot_guc(
         bar0.write32(UOS_RSA_SCRATCH_0 + idx * 4, word);
     }
 
-    // Program WOPCM partition if unlocked (zero).
+    // Program WOPCM partition only if not already locked by firmware/BIOS.
     if (bar0.read32(GUC_WOPCM_SIZE) & 1) == 0 {
         bar0.write32(GUC_WOPCM_SIZE, DEFAULT_GUC_WOPCM_SIZE | 1);
     }
@@ -169,17 +224,17 @@ pub fn boot_guc(
         bar0.write32(DMA_GUC_WOPCM_OFFSET, DEFAULT_GUC_WOPCM_OFFSET | 1);
     }
 
-    // Trigger GuC DMA transfer of the firmware image into WOPCM.
-    bar0.write32(DMA_ADDR_0_LOW, fw_buf.phys as u32);
-    bar0.write32(DMA_ADDR_0_HIGH, (fw_buf.phys >> 32) as u32);
+    // Program GuC DMA source (GGTT) -> destination (WOPCM) and start uOS copy.
+    bar0.write32(DMA_ADDR_0_LOW, GUC_FW_GGTT_OFFSET as u32);
+    bar0.write32(DMA_ADDR_0_HIGH, (GUC_FW_GGTT_OFFSET >> 32) as u32);
     bar0.write32(DMA_ADDR_1_LOW, 0);
-    bar0.write32(DMA_ADDR_1_HIGH, 0);
+    bar0.write32(DMA_ADDR_1_HIGH, DMA_ADDRESS_SPACE_WOPCM);
     bar0.write32(DMA_COPY_SIZE, fw.raw.len() as u32);
-    bar0.write32(DMA_CTRL, DMA_CTRL_UOS_COPY);
+    bar0.write32(DMA_CTRL, DMA_CTRL_UOS_START);
 
     let mut dma_done = false;
     for _ in 0..max_polls {
-        if (bar0.read32(DMA_CTRL) & DMA_CTRL_START) == 0 {
+        if (bar0.read32(DMA_CTRL) & START_DMA) == 0 {
             dma_done = true;
             break;
         }
@@ -201,6 +256,7 @@ pub fn boot_guc(
             );
             return Ok(GucSession {
                 fw_dma_phys: fw_buf.phys,
+                fw_ggtt_offset: GUC_FW_GGTT_OFFSET,
                 fw_bytes: fw.raw.len(),
                 ctb_h2g_phys: ctb_h2g.phys,
                 ctb_g2h_phys: ctb_g2h.phys,
@@ -220,13 +276,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_guc_status_ready_and_ctb_layout() {
+    fn decode_guc_status_ready_dma_ctrl_and_ggtt_pte() {
         assert_eq!(core::mem::size_of::<CtbDesc>(), 64);
         assert_eq!(core::mem::align_of::<CtbDesc>(), 64);
+        assert_eq!(DMA_CTRL_UOS_START, 0x0011_0011);
+        assert_eq!(DMA_ADDRESS_SPACE_WOPCM, 0x0007_0000);
+        assert_eq!(ggtt_sysmem_pte(0x0178_1000), 0x0178_1001);
 
         // ukernel=0xF (READY), bootrom=0x58, auth=1
         let raw = (1u32 << 30) | (0x0Fu32 << 12) | (0x58u32 << 1);
-        let d = GucDiagnostics::decode(raw, DEFAULT_GUC_WOPCM_SIZE | 1, DEFAULT_GUC_WOPCM_OFFSET | 1);
+        let d = GucDiagnostics::decode(
+            raw,
+            DEFAULT_GUC_WOPCM_SIZE | 1,
+            DEFAULT_GUC_WOPCM_OFFSET | 1,
+        );
         assert!(d.is_ready());
         assert!(d.authenticated);
         assert_eq!(d.bootrom_status, 0x58);

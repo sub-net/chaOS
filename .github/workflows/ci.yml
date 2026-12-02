@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-qemu-proof:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + x86_64-unknown-uefi
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi
+
+      - name: Run host workspace unit tests
+        run: cargo test --workspace --all-features --locked
+
+      - name: Check UEFI feature combinations
+        run: |
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-gb202"
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-bmg"
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,virtio-pmem,ipv6,udp"
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --all-features
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+
+      - name: Run live QEMU + OVMF proof (idt, nvdimm, smp)
+        run: ./scripts/qemu-proof.sh
+
+      - name: Run live QEMU + OVMF proof (alloc, time, rng, virtio-pmem, nvdimm, ipv6 MTU 9000)
+        run: CHAOS_MTU=9000 ./scripts/qemu-blobd-proof.sh
