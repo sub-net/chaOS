@@ -2,6 +2,8 @@
 
 /// PCI vendor ID for NVIDIA Corporation.
 pub const PCI_VENDOR_NVIDIA: u16 = 0x10DE;
+/// PCI vendor ID for Intel Corporation.
+pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 /// PCI vendor ID for Red Hat / Qumranet (QEMU virtual devices).
 pub const PCI_VENDOR_REDHAT: u16 = 0x1AF4;
 /// PCI device ID for QEMU `ivshmem-plain` / `ivshmem-doorbell`.
@@ -21,6 +23,16 @@ pub const PCI_DEVICE_RTX_PRO_6000_WS: u16 = 0x2BB1;
 pub const PCI_DEVICE_RTX_PRO_6000_WS_ALT: u16 = 0x2BB2;
 pub const PCI_DEVICE_RTX_PRO_6000D_MAXQ: u16 = 0x2BB4;
 pub const PCI_DEVICE_RTX_PRO_6000_SERVER: u16 = 0x2BB5;
+
+/// Known Intel Arc Battlemage (Xe2-HPG: BMG-G21 / BMG-G31) PCI device IDs.
+pub const PCI_DEVICE_ARC_B580: u16 = 0xE20B;
+pub const PCI_DEVICE_ARC_B570: u16 = 0xE20C;
+pub const PCI_DEVICE_ARC_PRO_B60: u16 = 0xE211;
+pub const PCI_DEVICE_ARC_PRO_B50: u16 = 0xE212;
+pub const PCI_DEVICE_BMG_G31_0: u16 = 0xE220;
+pub const PCI_DEVICE_BMG_G31_1: u16 = 0xE221;
+pub const PCI_DEVICE_BMG_G31_2: u16 = 0xE222;
+pub const PCI_DEVICE_ARC_PRO_B70: u16 = 0xE223;
 
 const PCI_COMMAND_OFFSET: u16 = 0x04;
 const PCI_COMMAND_IO_SPACE: u16 = 1 << 0;
@@ -49,6 +61,25 @@ impl PciDevice {
     pub fn is_nvidia_gpu(&self) -> bool {
         // Class 0x03 = Display Controller (0x00 VGA, 0x02 3D controller)
         self.vendor_id == PCI_VENDOR_NVIDIA && self.class_code == 0x03
+    }
+
+    pub fn is_intel_gpu(&self) -> bool {
+        self.vendor_id == PCI_VENDOR_INTEL && self.class_code == 0x03
+    }
+
+    pub fn is_battlemage_gpu(&self) -> bool {
+        self.is_intel_gpu()
+            && matches!(
+                self.device_id,
+                PCI_DEVICE_ARC_B580
+                    | PCI_DEVICE_ARC_B570
+                    | PCI_DEVICE_ARC_PRO_B60
+                    | PCI_DEVICE_ARC_PRO_B50
+                    | PCI_DEVICE_BMG_G31_0
+                    | PCI_DEVICE_BMG_G31_1
+                    | PCI_DEVICE_BMG_G31_2
+                    | PCI_DEVICE_ARC_PRO_B70
+            )
     }
 
     pub fn is_ivshmem(&self) -> bool {

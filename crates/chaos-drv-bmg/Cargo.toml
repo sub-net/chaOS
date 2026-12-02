@@ -1,0 +1,10 @@
+[package]
+name = "chaos-drv-bmg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room MIT bare-metal Intel Arc Battlemage (Xe2-HPG / BMG-G31) driver for chaOS"
+
+[dependencies]
+chaos-dma.workspace = true
+chaos-pci.workspace = true

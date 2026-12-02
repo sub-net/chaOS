@@ -23,6 +23,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 | `ipv6` | no | VirtIO-net 1.0 RX/TX virtqueues over `chaos-dma` + `smoltcp` IPv6 (EUI-64 link-local, static CIDR / NDP / SLAAC, plain TCP) |
 | `virtio-pmem` | no | `virtio-pmem` zero-copy mapped `&'static [u8]` host aperture driver |
 | `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, LIBOS logs) |
+| `gpu-bmg` | no | Clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (`chaos-drv-bmg`: `GMD_ID`, Forcewake, GuC WOPCM/DMA, CTB) |
 
 ## Write a Module
 

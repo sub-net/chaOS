@@ -40,6 +40,8 @@ pub mod virtio;
 
 #[cfg(feature = "dma")]
 pub use chaos_dma as dma;
+#[cfg(feature = "gpu-bmg")]
+pub use chaos_drv_bmg as bmg;
 #[cfg(feature = "gpu-gb202")]
 pub use chaos_drv_gb202 as gb202;
 #[cfg(feature = "ivshmem")]
@@ -65,6 +67,7 @@ pub mod features {
     pub const IPV6: bool = cfg!(feature = "ipv6");
     pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
     pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
+    pub const GPU_BMG: bool = cfg!(feature = "gpu-bmg");
 
     /// Printable summary of compiled-in features shown at boot.
     pub struct Summary;
@@ -74,7 +77,7 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={}",
+                "serial={} acpi={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
                 yn(ALLOC),
@@ -90,6 +93,7 @@ pub mod features {
                 yn(IPV6),
                 yn(VIRTIO_PMEM),
                 yn(GPU_GB202),
+                yn(GPU_BMG),
             )
         }
     }
@@ -199,5 +203,6 @@ mod tests {
         assert!(s.contains(if features::SMP { "smp=on" } else { "smp=off" }));
         assert!(s.contains(if features::IPV6 { "ipv6=on" } else { "ipv6=off" }));
         assert!(s.contains(if features::GPU_GB202 { "gb202=on" } else { "gb202=off" }));
+        assert!(s.contains(if features::GPU_BMG { "bmg=on" } else { "bmg=off" }));
     }
 }

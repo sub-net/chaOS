@@ -37,9 +37,12 @@ ipv6 = ["pci", "dma", "time", "rng", "dep:smoltcp"]
 virtio-pmem = ["pci"]
 # NVIDIA Blackwell (GB202) GPU driver (FSP COT + GSP-RM MSGQ + logs)
 gpu-gb202 = ["pci", "dma", "dep:chaos-drv-gb202"]
+# Intel Arc Battlemage (Xe2-HPG / BMG-G31) GPU driver (GMD_ID + Forcewake + GuC)
+gpu-bmg = ["pci", "dma", "dep:chaos-drv-bmg"]
 
 [dependencies]
 chaos-dma = { workspace = true, optional = true }
+chaos-drv-bmg = { workspace = true, optional = true }
 chaos-drv-gb202 = { workspace = true, optional = true }
 chaos-ipc = { workspace = true, optional = true }
 chaos-pci = { workspace = true, optional = true }

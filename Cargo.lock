@@ -25,6 +25,7 @@ name = "chaos"
 version = "0.1.0"
 dependencies = [
  "chaos-dma",
+ "chaos-drv-bmg",
  "chaos-drv-gb202",
  "chaos-ipc",
  "chaos-pci",
@@ -36,6 +37,14 @@ dependencies = [
 [[package]]
 name = "chaos-dma"
 version = "0.1.0"
+
+[[package]]
+name = "chaos-drv-bmg"
+version = "0.1.0"
+dependencies = [
+ "chaos-dma",
+ "chaos-pci",
+]
 
 [[package]]
 name = "chaos-drv-gb202"

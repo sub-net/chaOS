@@ -5,6 +5,7 @@ members = [
     "crates/chaos-pci",
     "crates/chaos-dma",
     "crates/chaos-drv-gb202",
+    "crates/chaos-drv-bmg",
     "crates/chaos",
 ]
 
@@ -18,6 +19,7 @@ chaos-ipc = { path = "crates/chaos-ipc" }
 chaos-pci = { path = "crates/chaos-pci" }
 chaos-dma = { path = "crates/chaos-dma" }
 chaos-drv-gb202 = { path = "crates/chaos-drv-gb202" }
+chaos-drv-bmg = { path = "crates/chaos-drv-bmg" }
 linked_list_allocator = "0.10"
 r-efi = "7.2"
 smoltcp = { version = "0.13", default-features = false, features = [
