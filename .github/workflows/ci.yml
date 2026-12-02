@@ -48,3 +48,6 @@ jobs:
 
       - name: Run live QEMU PVH direct-boot proof (1 GiB huge pages + 2 MiB fallback)
         run: ./scripts/qemu-pvh-proof.sh
+
+      - name: Run live QEMU PVH zero-IP L2 blobd example (0x88B5 MTU 9000 + hot-append virtio-pmem)
+        run: ./scripts/qemu-l2-blobd-example.sh

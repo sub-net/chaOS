@@ -67,3 +67,7 @@ required-features = ["serial", "acpi", "alloc", "time", "rng", "idt", "nvdimm", 
 [[example]]
 name = "pvh_bench"
 required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "nvdimm", "smp", "pci", "dma", "ivshmem", "virtio-pmem", "ipv6"]
+
+[[example]]
+name = "l2_blobd"
+required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "virtio-pmem", "l2-fabric"]
