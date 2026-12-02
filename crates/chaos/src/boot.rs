@@ -1,7 +1,7 @@
-//! `chaOS` Ring-0 UEFI boot orchestration.
+//! `chaOS` Ring-0 boot orchestration (UEFI `BOOTX64.EFI` and direct PVH `-kernel` ELF).
 //!
-//! Initializes only the OS subsystems enabled via Cargo features, exits UEFI
-//! boot services cleanly, and hands control to `M::run(&mut ctx)`.
+//! Initializes only the OS subsystems enabled via Cargo features, ensures high
+//! physical apertures are mapped, and hands control to `M::run(&mut ctx)`.
 
 use core::arch::asm;
 use r_efi::efi;
@@ -110,23 +110,146 @@ unsafe fn find_largest_conventional_region(
     (best_base, best_len)
 }
 
-/// Entry point invoked by `chaos::entry!(MyModule)`.
+struct FirmwareHandoff {
+    desc_count: usize,
+    #[cfg(any(feature = "alloc", feature = "dma"))]
+    ram_base: u64,
+    #[cfg(any(feature = "alloc", feature = "dma"))]
+    ram_len: u64,
+    #[cfg(feature = "acpi")]
+    acpi_tables: Option<crate::acpi::AcpiTables>,
+    #[cfg(feature = "esp-fs")]
+    staged_files: crate::esp_fs::StagedFileTable,
+    #[cfg(feature = "pvh")]
+    cmdline: Option<&'static str>,
+    #[cfg(feature = "pvh")]
+    initrd: Option<&'static [u8]>,
+}
+
+fn print_banner<M: Module>(mode: &str) {
+    kprintln!();
+    kprintln!("============================================================");
+    kprintln!(
+        "  chaOS {} ({})  |  module: {} {}",
+        env!("CARGO_PKG_VERSION"),
+        mode,
+        M::NAME,
+        M::VERSION
+    );
+    kprintln!("  features: {}", features::Summary);
+    kprintln!("============================================================");
+}
+
+/// UEFI entry point invoked by `chaos::entry!(MyModule)` on `x86_64-unknown-uefi`.
 pub fn start<M: Module>(
     image_handle: efi::Handle,
     system_table: *mut efi::SystemTable,
 ) -> efi::Status {
     serial::init();
-    kprintln!();
-    kprintln!("============================================================");
-    kprintln!("  chaOS {}  |  module: {} {}", env!("CARGO_PKG_VERSION"), M::NAME, M::VERSION);
-    kprintln!("  features: {}", features::Summary);
-    kprintln!("============================================================");
+    print_banner::<M>("uefi");
 
     #[cfg(feature = "acpi")]
     let acpi_tables = unsafe { crate::acpi::AcpiTables::from_system_table(system_table) };
 
+    #[cfg(feature = "esp-fs")]
+    let staged_files =
+        unsafe { crate::esp_fs::stage_files(image_handle, system_table, M::STAGED_FILES) };
+
+    let mmap = match unsafe { exit_boot_services(image_handle, system_table) } {
+        Ok(m) => {
+            unsafe { asm!("cli", options(nomem, nostack)) };
+            kprintln!(
+                "[boot] ExitBootServices OK (entries={}, Ring 0, IRQs disabled)",
+                m.desc_count
+            );
+            m
+        }
+        Err(status) => {
+            kprintln!("[boot] ExitBootServices FAILED: {:#x}", status.as_usize());
+            halt_forever();
+        }
+    };
+
+    finish_ring0_boot::<M>(FirmwareHandoff {
+        desc_count: mmap.desc_count,
+        #[cfg(any(feature = "alloc", feature = "dma"))]
+        ram_base: mmap.ram_base,
+        #[cfg(any(feature = "alloc", feature = "dma"))]
+        ram_len: mmap.ram_len,
+        #[cfg(feature = "acpi")]
+        acpi_tables,
+        #[cfg(feature = "esp-fs")]
+        staged_files,
+        #[cfg(feature = "pvh")]
+        cmdline: None,
+        #[cfg(feature = "pvh")]
+        initrd: None,
+    })
+}
+
+/// Direct PVH ELF entry point invoked by `_pvh_start64` on `x86_64-unknown-none`.
+#[cfg(feature = "pvh")]
+pub fn start_pvh<M: Module>(start_info_paddr: u64) -> ! {
+    serial::init();
+    print_banner::<M>("pvh");
+
+    let kernel_end = crate::pvh::kernel_end_addr();
+    let Some(info) = (unsafe { crate::pvh::parse_start_info(start_info_paddr, kernel_end) }) else {
+        kprintln!(
+            "[pvh]  invalid hvm_start_info at {:#018x}; halting",
+            start_info_paddr
+        );
+        halt_forever();
+    };
+
+    kprintln!(
+        "[pvh]  direct Ring-0 boot OK (e820={}, rsdp={:#018x}, ram={:#018x}..+{:#x})",
+        info.memmap_entries,
+        info.rsdp_paddr,
+        info.ram_base,
+        info.ram_len,
+    );
+    if let Some(cmd) = info.cmdline {
+        kprintln!("[pvh]  cmdline: {}", cmd);
+    }
+    if let Some(rd) = info.initrd {
+        kprintln!("[pvh]  initrd: {} bytes", rd.len());
+    }
+
+    #[cfg(feature = "acpi")]
+    let acpi_tables = unsafe { crate::acpi::AcpiTables::from_rsdp_addr(info.rsdp_paddr as usize) };
+
+    finish_ring0_boot::<M>(FirmwareHandoff {
+        desc_count: info.memmap_entries,
+        #[cfg(any(feature = "alloc", feature = "dma"))]
+        ram_base: info.ram_base,
+        #[cfg(any(feature = "alloc", feature = "dma"))]
+        ram_len: info.ram_len,
+        #[cfg(feature = "acpi")]
+        acpi_tables,
+        #[cfg(feature = "esp-fs")]
+        staged_files: crate::esp_fs::StagedFileTable::empty(),
+        cmdline: info.cmdline,
+        initrd: info.initrd,
+    })
+}
+
+fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
+    #[cfg(feature = "idt")]
+    let idt = {
+        let info = unsafe { crate::idt::init() };
+        kprintln!(
+            "[idt]  Ring-0 GDT/TSS/IDT active (vectors={}, idt={:#018x}, #DF IST1={:#018x})",
+            info.vectors_installed,
+            info.idt_base,
+            info.df_ist1_top,
+        );
+        info
+    };
+
     #[cfg(all(feature = "acpi", feature = "time"))]
-    let acpi_pm_timer = acpi_tables
+    let acpi_pm_timer = hw
+        .acpi_tables
         .as_ref()
         .and_then(|t| unsafe { t.find_table(*b"FACP") })
         .and_then(crate::time::parse_fadt_pm_timer);
@@ -134,7 +257,8 @@ pub fn start<M: Module>(
     let acpi_pm_timer = None;
 
     #[cfg(all(feature = "acpi", feature = "pci"))]
-    let ecam: Option<chaos_pci::Ecam> = match acpi_tables
+    let ecam: Option<chaos_pci::Ecam> = match hw
+        .acpi_tables
         .as_ref()
         .and_then(|t| unsafe { t.find_table(*b"MCFG") })
         .and_then(crate::acpi::parse_mcfg)
@@ -146,6 +270,11 @@ pub fn start<M: Module>(
                 win.start_bus,
                 win.end_bus
             );
+            #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+            unsafe {
+                let len = ((win.end_bus as u64).saturating_sub(win.start_bus as u64) + 1) << 20;
+                let _ = crate::paging::ensure_identity_mapped(win.base, len);
+            }
             Some(unsafe { chaos_pci::Ecam::new(win.base, win.start_bus, win.end_bus) })
         }
         None => {
@@ -157,14 +286,16 @@ pub fn start<M: Module>(
     let ecam: Option<chaos_pci::Ecam> = Some(unsafe { chaos_pci::Ecam::new(0xB000_0000, 0, 255) });
 
     #[cfg(feature = "nvdimm")]
-    let mut nvdimm = {
-        let inv = acpi_tables
+    let nvdimm = {
+        let mut inv = hw
+            .acpi_tables
             .as_ref()
             .map(|t| unsafe { crate::nvdimm::discover(t) })
             .unwrap_or_else(crate::nvdimm::NvdimmInventory::empty);
         if !inv.table_present {
             kprintln!("[nfit] no ACPI NFIT table present");
         } else {
+            unsafe { inv.map_persistent_regions() };
             kprintln!(
                 "[nfit] NFIT discovered: {} SPA range(s), {} region mapping(s), {} MiB PMEM",
                 inv.regions().len(),
@@ -173,11 +304,12 @@ pub fn start<M: Module>(
             );
             for r in inv.regions() {
                 kprintln!(
-                    "[nfit]   SPA #{} {:8} base={:#018x} size={} MiB attrs={:#x}",
+                    "[nfit]   SPA #{} {:8} base={:#018x} size={} MiB mapped={} attrs={:#x}",
                     r.spa_index,
                     r.kind.label(),
                     r.base,
                     r.length / (1024 * 1024),
+                    r.is_mapped(),
                     r.memory_attributes,
                 );
             }
@@ -187,7 +319,8 @@ pub fn start<M: Module>(
 
     #[cfg(feature = "smp")]
     let smp = {
-        let topo = acpi_tables
+        let topo = hw
+            .acpi_tables
             .as_ref()
             .and_then(|t| unsafe { crate::smp::discover(t) });
         match topo {
@@ -214,7 +347,10 @@ pub fn start<M: Module>(
                     }
                 }
                 if t.cores().len() > 16 {
-                    kprintln!("[smp]    ... ({} additional cores omitted)", t.cores().len() - 16);
+                    kprintln!(
+                        "[smp]    ... ({} additional cores omitted)",
+                        t.cores().len() - 16
+                    );
                 }
                 for io in t.io_apics() {
                     kprintln!(
@@ -232,69 +368,26 @@ pub fn start<M: Module>(
         topo
     };
 
-    #[cfg(feature = "esp-fs")]
-    let staged_files = unsafe { crate::esp_fs::stage_files(image_handle, system_table, M::STAGED_FILES) };
-
-    let mmap = match unsafe { exit_boot_services(image_handle, system_table) } {
-        Ok(m) => {
-            unsafe { asm!("cli", options(nomem, nostack)) };
-            kprintln!(
-                "[boot] ExitBootServices OK (entries={}, Ring 0, IRQs disabled)",
-                m.desc_count
-            );
-            m
-        }
-        Err(status) => {
-            kprintln!("[boot] ExitBootServices FAILED: {:#x}", status.as_usize());
-            halt_forever();
-        }
-    };
-
-    #[cfg(feature = "idt")]
-    let idt = {
-        let info = unsafe { crate::idt::init() };
-        kprintln!(
-            "[idt]  Ring-0 GDT/TSS/IDT active (vectors={}, idt={:#018x}, #DF IST1={:#018x})",
-            info.vectors_installed,
-            info.idt_base,
-            info.df_ist1_top,
-        );
-        info
-    };
-
-    #[cfg(feature = "nvdimm")]
-    {
-        unsafe { nvdimm.map_persistent_regions() };
-        if let Some(p) = nvdimm.primary_pmem() {
-            kprintln!(
-                "[nfit] primary PMEM aperture mapped={} base={:#018x} size={} MiB",
-                p.is_mapped(),
-                p.base,
-                p.length / (1024 * 1024),
-            );
-        }
-    }
-
-    // Partition harvested conventional UEFI RAM cleanly between `alloc` heap and `dma` pool.
+    // Partition harvested RAM cleanly between `alloc` heap and `dma` pool.
     #[cfg(all(feature = "alloc", feature = "dma"))]
     let (heap_base, heap_len, dma_base, dma_len) = {
         const MAX_HEAP_BYTES: u64 = 64 * 1024 * 1024;
-        let heap_sz = ((mmap.ram_len / 2).min(MAX_HEAP_BYTES)) & !0xFFF;
+        let heap_sz = ((hw.ram_len / 2).min(MAX_HEAP_BYTES)) & !0xFFF;
         (
-            mmap.ram_base,
+            hw.ram_base,
             heap_sz,
-            mmap.ram_base.saturating_add(heap_sz),
-            mmap.ram_len.saturating_sub(heap_sz),
+            hw.ram_base.saturating_add(heap_sz),
+            hw.ram_len.saturating_sub(heap_sz),
         )
     };
     #[cfg(all(feature = "alloc", not(feature = "dma")))]
     let (heap_base, heap_len) = {
         const MAX_HEAP_BYTES: u64 = 128 * 1024 * 1024;
-        let heap_sz = mmap.ram_len.min(MAX_HEAP_BYTES) & !0xFFF;
-        (mmap.ram_base, heap_sz)
+        let heap_sz = hw.ram_len.min(MAX_HEAP_BYTES) & !0xFFF;
+        (hw.ram_base, heap_sz)
     };
     #[cfg(all(not(feature = "alloc"), feature = "dma"))]
-    let (dma_base, dma_len) = (mmap.ram_base, mmap.ram_len);
+    let (dma_base, dma_len) = (hw.ram_base, hw.ram_len);
 
     #[cfg(feature = "alloc")]
     let heap = {
@@ -331,6 +424,7 @@ pub fn start<M: Module>(
     };
 
     #[cfg(feature = "rng")]
+    #[allow(unused_mut)]
     let mut rng = {
         let info = crate::rng::init_cpu();
         kprintln!(
@@ -341,7 +435,7 @@ pub fn start<M: Module>(
         info
     };
 
-    // Scan PCIe bus once if `pci` is enabled and attach enabled chaOS devices.
+    // Scan reachable PCIe buses recursively if `pci` is enabled.
     #[cfg(feature = "ivshmem")]
     let mut ivshmem: Option<&'static chaos_ipc::ShmLayout> = None;
     #[cfg(feature = "ipv6")]
@@ -387,6 +481,10 @@ pub fn start<M: Module>(
             if dev.is_ivshmem() && ivshmem.is_none() {
                 if let Some(bar2) = ecam_win.probe_bar(dev.addr, 2) {
                     ecam_win.enable_mmio_and_bus_master(dev.addr);
+                    #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+                    unsafe {
+                        let _ = crate::paging::ensure_identity_mapped(bar2.addr, bar2.size);
+                    }
                     kprintln!(
                         "[ipc]  ivshmem BAR2={:#018x} size={} MiB (64bit={}, prefetch={})",
                         bar2.addr,
@@ -417,7 +515,11 @@ pub fn start<M: Module>(
     }
 
     let mut ctx = BootContext {
-        mmap_entries: mmap.desc_count,
+        mmap_entries: hw.desc_count,
+        #[cfg(feature = "pvh")]
+        cmdline: hw.cmdline,
+        #[cfg(feature = "pvh")]
+        initrd: hw.initrd,
         #[cfg(feature = "alloc")]
         heap,
         #[cfg(feature = "time")]
@@ -435,7 +537,7 @@ pub fn start<M: Module>(
         #[cfg(feature = "dma")]
         dma,
         #[cfg(feature = "esp-fs")]
-        staged_files,
+        staged_files: hw.staged_files,
         #[cfg(feature = "ivshmem")]
         ivshmem,
         #[cfg(feature = "ipv6")]

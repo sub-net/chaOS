@@ -97,7 +97,18 @@ impl AcpiTables {
             return None;
         }
 
-        let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
+        unsafe { Self::from_rsdp_addr(rsdp_ptr as usize) }
+    }
+
+    /// Construct [`AcpiTables`] directly from a physical RSDP address (e.g. PVH `hvm_start_info.rsdp_paddr`).
+    ///
+    /// # Safety
+    /// `rsdp_addr` must point to a readable identity-mapped ACPI RSDP structure.
+    pub unsafe fn from_rsdp_addr(rsdp_addr: usize) -> Option<Self> {
+        if rsdp_addr == 0 {
+            return None;
+        }
+        let rsdp = unsafe { core::ptr::read_unaligned(rsdp_addr as *const Rsdp) };
         if &rsdp.signature != b"RSD PTR " {
             return None;
         }

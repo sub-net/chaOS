@@ -2,7 +2,7 @@
 
 Modular bare-metal Ring-0 Rust unikernel OS with compile-time feature selection.
 
-Each application is a separate Rust module repository. You pick the `chaOS` Cargo features your appliance needs (for example `alloc`, `time`, `rng`, `idt`, `nvdimm`, `smp`, `ipv6`, `ivshmem`, `gpu-gb202`, `virtio-pmem`), implement `chaos::Module`, and compile one self-contained `BOOTX64.EFI` binary.
+Each application is a separate Rust module repository. You pick the `chaOS` Cargo features your appliance needs (for example `pvh`, `alloc`, `time`, `rng`, `idt`, `nvdimm`, `smp`, `ipv6`, `ivshmem`, `gpu-gb202`, `gpu-bmg`, `virtio-pmem`), implement `chaos::Module`, and compile either a UEFI `BOOTX64.EFI` binary or a direct-boot PVH ELF (`-kernel chaos.elf`).
 
 ## Feature Flags
 
@@ -10,14 +10,15 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 | :--- | :--- | :--- |
 | `serial` | yes | COM1 (`0x3F8`) 16550 UART logger (`chaos::kprintln!`) |
 | `acpi` | yes | ACPI RSDP, XSDT/RSDT, MCFG, NFIT, MADT, and FADT discovery |
-| `alloc` | no | Opt-in Ring-0 `#[global_allocator]` (`linked_list_allocator`) over harvested UEFI RAM (`Vec`, `HashMap`, socket buffers) |
+| `pvh` | no | Direct x86_64 PVH ELF boot (`-kernel`, target `x86_64-unknown-none`) with 1 GiB huge-page identity map (0..512 GiB, 2 MiB fallback), `-append` cmdline, and `-initrd` payload |
+| `alloc` | no | Opt-in Ring-0 `#[global_allocator]` (`linked_list_allocator`) over harvested RAM (`Vec`, `HashMap`, socket buffers) |
 | `time` | no | Calibrated monotonic nanosecond clock (`chaos::time::now_ns()`, CPUID `0x15` / KVM / ACPI PM timer / `0x16` / PIT) |
 | `rng` | no | Hardware entropy (`RDSEED`, `RDRAND`, `virtio-rng`) for TCP ISNs and keyed hash maps |
 | `idt` | no | Ring-0 x86_64 GDT, TSS (IST1 `#DF` stack), and `#PF`/`#GP`/`#UD`/`#DF` COM1 fault handler |
 | `nvdimm` | no | ACPI `NFIT` SPA persistent-memory discovery with mapped `&'static [u8]` zero-copy aperture |
 | `smp` | no | ACPI `MADT` (`APIC`) Local APIC / x2APIC / I/O APIC multi-core topology discovery |
-| `pci` | no | PCIe ECAM enumeration, 64-bit BAR prober, and MMIO regions |
-| `dma` | no | Physical DMA bump allocator harvested from UEFI RAM and Radix-3 page tables |
+| `pci` | no | Recursive PCIe ECAM bridge enumeration, 64-bit BAR prober, and MMIO regions |
+| `dma` | no | Physical DMA bump allocator harvested from RAM and Radix-3 page tables |
 | `esp-fs` | no | Generic pre-`ExitBootServices()` UEFI ESP file staging |
 | `ivshmem` | no | QEMU `ivshmem-plain` discovery and lock-free SPSC IPC (`chaos-ipc`) |
 | `ipv6` | no | VirtIO-net 1.0 RX/TX virtqueues (MTU 1500..=9000) over `chaos-dma` + `smoltcp` IPv6 (EUI-64, static CIDR / NDP / SLAAC, plain TCP) |
@@ -51,13 +52,32 @@ impl chaos::Module for MyAppliance {
 chaos::entry!(MyAppliance);
 ```
 
+## Direct PVH Boot (~60 ms Cold VM Boot + 1 GiB Huge Pages)
+
+Enable the `pvh` feature and build for `x86_64-unknown-none` using `crates/chaos/pvh.ld` to skip OVMF/UEFI and FAT32 ESP staging completely:
+
+- **Cold boot:** ~57–61 ms on QEMU KVM Q35 + SeaBIOS (`-kernel`, `-vga none`, `romfile=`, `+invtsc`) vs. 1.2–2.2 s on OVMF.
+- **Runtime TLB:** `_pvh_start` builds a **1 GiB huge-page identity map** covering 0..512 GiB (1 TLB entry per GiB; automatic 2 MiB fallback when `pdpe1gb` is absent), with full Q35 64-bit PCIe/VFIO BAR allocation intact.
+- **Payloads without ESP:** Pass kernel parameters via `-append` (`ctx.cmdline`) and firmware/config blobs via `-initrd` (`ctx.initrd`).
+
+```bash
+rustup target add x86_64-unknown-none
+RUSTFLAGS="-C link-arg=-Tcrates/chaos/pvh.ld -C relocation-model=static -C code-model=small" \
+  cargo build --release -p chaos --example pvh_bench \
+    --target x86_64-unknown-none --no-default-features \
+    --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6"
+```
+
+On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,flags=+invtsc`, disable the NIC option ROM (`rombar=0`), and launch via `args: -kernel /path/to/chaos.elf -initrd /path/to/payload.bin -append "..."`.
+
 ## Workspace Crates
 
-- `crates/chaos` — core UEFI Ring-0 runtime, `Module` trait, `BootContext`, heap/time/rng/IDT/NFIT/MADT/VirtIO-net (`smoltcp`)/VirtIO-pmem subsystems, and `entry!` macro.
+- `crates/chaos` — core UEFI + PVH Ring-0 runtime, `Module` trait, `BootContext`, heap/time/rng/IDT/NFIT/MADT/VirtIO-net (`smoltcp`)/VirtIO-pmem subsystems, and `entry!` macro.
 - `crates/chaos-ipc` — `no_std` lock-free SPSC shared-memory protocol shared with host tools.
-- `crates/chaos-pci` — `no_std` PCIe ECAM scanner, 64-bit BAR prober, and volatile MMIO wrapper.
+- `crates/chaos-pci` — `no_std` recursive PCIe ECAM bridge scanner, 64-bit BAR prober, and volatile MMIO wrapper.
 - `crates/chaos-dma` — `no_std` physical DMA allocator and Radix-3 page-table builder.
 - `crates/chaos-drv-gb202` — clean-room MIT NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
+- `crates/chaos-drv-bmg` — clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (no proprietary firmware committed).
 
 ## Test Feature Combinations & Live QEMU Proofs
 
@@ -67,4 +87,5 @@ cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --featur
 cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,pci,dma,esp-fs,ivshmem,gpu-gb202"
 ./scripts/qemu-proof.sh
 ./scripts/qemu-blobd-proof.sh
+./scripts/qemu-pvh-proof.sh
 ```

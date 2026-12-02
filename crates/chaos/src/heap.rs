@@ -6,7 +6,7 @@
 
 pub use linked_list_allocator::LockedHeap;
 
-#[cfg(target_os = "uefi")]
+#[cfg(any(target_os = "uefi", target_os = "none"))]
 #[global_allocator]
 static GLOBAL_ALLOC: LockedHeap = LockedHeap::empty();
 
@@ -20,10 +20,10 @@ pub struct HeapInfo {
 /// Initialize the global Ring-0 heap over identity-mapped conventional RAM `[base, base + size)`.
 ///
 /// # Safety
-/// Must be called once at boot after `ExitBootServices()`, with `[base, base + size)`
-/// pointing to valid, writable, non-overlapping identity-mapped RAM.
+/// Must be called once at boot with `[base, base + size)` pointing to valid,
+/// writable, non-overlapping identity-mapped RAM.
 pub unsafe fn init(base: u64, size: usize) -> HeapInfo {
-    #[cfg(target_os = "uefi")]
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
     if base != 0 && size > 0 {
         unsafe {
             GLOBAL_ALLOC.lock().init(base as *mut u8, size);
@@ -32,14 +32,14 @@ pub unsafe fn init(base: u64, size: usize) -> HeapInfo {
     HeapInfo { base, size }
 }
 
-/// Return `(used_bytes, free_bytes)` on UEFI targets, or `None` on host test targets.
+/// Return `(used_bytes, free_bytes)` on bare-metal targets, or `None` on host test targets.
 pub fn stats() -> Option<(usize, usize)> {
-    #[cfg(target_os = "uefi")]
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
     {
         let guard = GLOBAL_ALLOC.lock();
         Some((guard.used(), guard.free()))
     }
-    #[cfg(not(target_os = "uefi"))]
+    #[cfg(not(any(target_os = "uefi", target_os = "none")))]
     {
         None
     }

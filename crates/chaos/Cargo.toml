@@ -17,6 +17,8 @@ alloc = ["dep:linked_list_allocator", "smoltcp?/alloc"]
 time = []
 # Hardware entropy (RDSEED, RDRAND, virtio-rng) for TCP ISNs and keyed HashMaps
 rng = []
+# Direct x86_64 PVH ELF boot (`-kernel chaos.elf`, skips OVMF, 1 GiB huge-page identity map)
+pvh = []
 # Ring-0 x86_64 GDT, TSS (IST1 #DF stack), and #PF/#GP/#UD/#DF COM1 fault handler
 idt = []
 # ACPI NFIT persistent-memory (NVDIMM) SPA discovery with mapped &'static [u8] aperture
@@ -59,3 +61,7 @@ required-features = ["serial", "acpi", "esp-fs", "idt", "nvdimm", "smp"]
 [[example]]
 name = "blobd_smoke"
 required-features = ["serial", "acpi", "alloc", "time", "rng", "idt", "nvdimm", "virtio-pmem", "ipv6"]
+
+[[example]]
+name = "pvh_bench"
+required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "nvdimm", "smp", "pci", "dma", "ivshmem", "virtio-pmem", "ipv6"]

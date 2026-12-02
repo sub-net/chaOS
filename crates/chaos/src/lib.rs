@@ -4,9 +4,9 @@
 //!
 //! Modular bare-metal Ring-0 Rust unikernel OS with compile-time Cargo feature
 //! selection. Applications implement [`Module`] and invoke [`entry!`], pulling
-//! in only the OS subsystems they enable (`serial`, `acpi`, `alloc`, `time`,
-//! `rng`, `idt`, `nvdimm`, `smp`, `pci`, `dma`, `esp-fs`, `ivshmem`, `ipv6`,
-//! `virtio-pmem`, `gpu-gb202`).
+//! in only the OS subsystems they enable (`serial`, `acpi`, `pvh`, `alloc`,
+//! `time`, `rng`, `idt`, `nvdimm`, `smp`, `pci`, `dma`, `esp-fs`, `ivshmem`,
+//! `ipv6`, `udp`, `virtio-pmem`, `gpu-gb202`, `gpu-bmg`).
 
 #[cfg(feature = "alloc")]
 pub extern crate alloc as rust_alloc;
@@ -24,10 +24,12 @@ pub mod idt;
 pub mod ipv6;
 #[cfg(feature = "nvdimm")]
 pub mod nvdimm;
-#[cfg(any(feature = "nvdimm", feature = "virtio-pmem"))]
+#[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
 pub(crate) mod paging;
 #[cfg(feature = "virtio-pmem")]
 pub mod pmem;
+#[cfg(feature = "pvh")]
+pub mod pvh;
 #[cfg(feature = "rng")]
 pub mod rng;
 pub mod serial;
@@ -54,6 +56,7 @@ pub use r_efi;
 pub mod features {
     pub const SERIAL: bool = cfg!(feature = "serial");
     pub const ACPI: bool = cfg!(feature = "acpi");
+    pub const PVH: bool = cfg!(feature = "pvh");
     pub const ALLOC: bool = cfg!(feature = "alloc");
     pub const TIME: bool = cfg!(feature = "time");
     pub const RNG: bool = cfg!(feature = "rng");
@@ -78,9 +81,10 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} pmem={} gb202={} bmg={}",
+                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} pmem={} gb202={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
+                yn(PVH),
                 yn(ALLOC),
                 yn(TIME),
                 yn(RNG),
@@ -104,6 +108,10 @@ pub mod features {
 /// Hardware and memory handles constructed by `chaOS` and handed to [`Module::run`].
 pub struct BootContext {
     pub mmap_entries: usize,
+    #[cfg(feature = "pvh")]
+    pub cmdline: Option<&'static str>,
+    #[cfg(feature = "pvh")]
+    pub initrd: Option<&'static [u8]>,
     #[cfg(feature = "alloc")]
     pub heap: heap::HeapInfo,
     #[cfg(feature = "time")]
@@ -166,23 +174,30 @@ pub fn halt() -> ! {
     boot::halt_forever()
 }
 
-/// Bind a [`Module`] implementation as the UEFI `BOOTX64.EFI` entry point.
+/// Bind a [`Module`] implementation as either UEFI (`BOOTX64.EFI`) or direct PVH (`-kernel chaos.elf`).
 #[macro_export]
 macro_rules! entry {
     ($module_ty:ty) => {
-        #[cfg(target_os = "uefi")]
+        #[cfg(any(target_os = "uefi", target_os = "none"))]
         #[panic_handler]
         fn __chaos_panic(info: &core::panic::PanicInfo) -> ! {
             $crate::kprintln!("[chaOS PANIC] {}", info);
             $crate::halt()
         }
 
+        #[cfg(target_os = "uefi")]
         #[unsafe(no_mangle)]
         pub extern "efiapi" fn efi_main(
             image_handle: $crate::r_efi::efi::Handle,
             system_table: *mut $crate::r_efi::efi::SystemTable,
         ) -> $crate::r_efi::efi::Status {
             $crate::boot::start::<$module_ty>(image_handle, system_table)
+        }
+
+        #[cfg(all(target_os = "none", feature = "pvh"))]
+        #[unsafe(no_mangle)]
+        pub extern "sysv64" fn __chaos_pvh_main(start_info_paddr: u64) -> ! {
+            $crate::boot::start_pvh::<$module_ty>(start_info_paddr)
         }
     };
 }
@@ -197,6 +212,7 @@ mod tests {
     #[test]
     fn feature_summary_reflects_compile_flags() {
         let s = format!("{}", features::Summary);
+        assert!(s.contains(if features::PVH { "pvh=on" } else { "pvh=off" }));
         assert!(s.contains(if features::ALLOC { "alloc=on" } else { "alloc=off" }));
         assert!(s.contains(if features::TIME { "time=on" } else { "time=off" }));
         assert!(s.contains(if features::RNG { "rng=on" } else { "rng=off" }));

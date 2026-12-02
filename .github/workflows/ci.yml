@@ -17,21 +17,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust stable + x86_64-unknown-uefi
+      - name: Install Rust stable + UEFI and bare-metal PVH targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-uefi
+          targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Run host workspace unit tests
         run: cargo test --workspace --all-features --locked
 
-      - name: Check UEFI feature combinations
+      - name: Check UEFI and PVH feature combinations
         run: |
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-gb202"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-bmg"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,virtio-pmem,ipv6,udp"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --all-features
+          cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6,udp"
 
       - name: Install QEMU and OVMF
         run: |
@@ -43,3 +44,6 @@ jobs:
 
       - name: Run live QEMU + OVMF proof (alloc, time, rng, virtio-pmem, nvdimm, ipv6 MTU 9000)
         run: CHAOS_MTU=9000 ./scripts/qemu-blobd-proof.sh
+
+      - name: Run live QEMU PVH direct-boot proof (1 GiB huge pages + 2 MiB fallback)
+        run: ./scripts/qemu-pvh-proof.sh

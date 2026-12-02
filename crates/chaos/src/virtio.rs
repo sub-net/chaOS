@@ -93,6 +93,10 @@ impl VirtioPciTransport {
                         && bar.addr != 0
                         && (offset as u64).saturating_add(length as u64) <= bar.size
                     {
+                        #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+                        unsafe {
+                            let _ = crate::paging::ensure_identity_mapped(bar.addr, bar.size);
+                        }
                         let base = (bar.addr as usize).saturating_add(offset);
                         match cfg_type {
                             VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => {
