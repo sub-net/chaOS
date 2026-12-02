@@ -9,6 +9,9 @@ pub const PCI_DEVICE_IVSHMEM: u16 = 0x1110;
 /// PCI device IDs for `virtio-net` (transitional `0x1000`, modern `0x1041`).
 pub const PCI_DEVICE_VIRTIO_NET_LEGACY: u16 = 0x1000;
 pub const PCI_DEVICE_VIRTIO_NET_MODERN: u16 = 0x1041;
+/// PCI device IDs for `virtio-rng` (transitional `0x1005`, modern `0x1044`).
+pub const PCI_DEVICE_VIRTIO_RNG_LEGACY: u16 = 0x1005;
+pub const PCI_DEVICE_VIRTIO_RNG_MODERN: u16 = 0x1044;
 /// PCI device ID for `virtio-pmem` (modern `0x105B`).
 pub const PCI_DEVICE_VIRTIO_PMEM: u16 = 0x105B;
 
@@ -60,6 +63,12 @@ impl PciDevice {
 
     pub fn is_virtio_pmem(&self) -> bool {
         self.vendor_id == PCI_VENDOR_REDHAT && self.device_id == PCI_DEVICE_VIRTIO_PMEM
+    }
+
+    pub fn is_virtio_rng(&self) -> bool {
+        self.vendor_id == PCI_VENDOR_REDHAT
+            && (self.device_id == PCI_DEVICE_VIRTIO_RNG_LEGACY
+                || self.device_id == PCI_DEVICE_VIRTIO_RNG_MODERN)
     }
 }
 
@@ -115,6 +124,10 @@ impl Ecam {
     pub fn write32(&self, addr: PciAddr, offset: u16, val: u32) {
         assert!(offset.is_multiple_of(4));
         unsafe { core::ptr::write_volatile(self.reg_ptr(addr, offset) as *mut u32, val) }
+    }
+
+    pub fn read8(&self, addr: PciAddr, offset: u16) -> u8 {
+        unsafe { core::ptr::read_volatile(self.reg_ptr(addr, offset) as *const u8) }
     }
 
     pub fn read16(&self, addr: PciAddr, offset: u16) -> u16 {

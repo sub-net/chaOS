@@ -18,4 +18,14 @@ chaos-ipc = { path = "crates/chaos-ipc" }
 chaos-pci = { path = "crates/chaos-pci" }
 chaos-dma = { path = "crates/chaos-dma" }
 chaos-drv-gb202 = { path = "crates/chaos-drv-gb202" }
+linked_list_allocator = "0.10"
 r-efi = "7.2"
+smoltcp = { version = "0.13", default-features = false, features = [
+    "medium-ethernet",
+    "proto-ipv6",
+    "proto-ipv6-slaac",
+    "auto-icmp-echo-reply",
+    "socket-tcp",
+    "socket-tcp-cubic",
+    "socket-icmp",
+] }

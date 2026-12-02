@@ -4,25 +4,39 @@
 //!
 //! Modular bare-metal Ring-0 Rust unikernel OS with compile-time Cargo feature
 //! selection. Applications implement [`Module`] and invoke [`entry!`], pulling
-//! in only the OS subsystems they enable (`serial`, `acpi`, `idt`, `nvdimm`,
-//! `smp`, `pci`, `dma`, `esp-fs`, `ivshmem`, `ipv6`, `virtio-pmem`, `gpu-gb202`).
+//! in only the OS subsystems they enable (`serial`, `acpi`, `alloc`, `time`,
+//! `rng`, `idt`, `nvdimm`, `smp`, `pci`, `dma`, `esp-fs`, `ivshmem`, `ipv6`,
+//! `virtio-pmem`, `gpu-gb202`).
+
+#[cfg(feature = "alloc")]
+pub extern crate alloc as rust_alloc;
 
 #[cfg(feature = "acpi")]
 pub mod acpi;
 pub mod boot;
 #[cfg(feature = "esp-fs")]
 pub mod esp_fs;
+#[cfg(feature = "alloc")]
+pub mod heap;
 #[cfg(feature = "idt")]
 pub mod idt;
 #[cfg(feature = "ipv6")]
 pub mod ipv6;
 #[cfg(feature = "nvdimm")]
 pub mod nvdimm;
+#[cfg(any(feature = "nvdimm", feature = "virtio-pmem"))]
+pub(crate) mod paging;
 #[cfg(feature = "virtio-pmem")]
 pub mod pmem;
+#[cfg(feature = "rng")]
+pub mod rng;
 pub mod serial;
 #[cfg(feature = "smp")]
 pub mod smp;
+#[cfg(feature = "time")]
+pub mod time;
+#[cfg(any(feature = "ipv6", feature = "virtio-pmem", all(feature = "rng", feature = "pci", feature = "dma")))]
+pub mod virtio;
 
 #[cfg(feature = "dma")]
 pub use chaos_dma as dma;
@@ -38,6 +52,9 @@ pub use r_efi;
 pub mod features {
     pub const SERIAL: bool = cfg!(feature = "serial");
     pub const ACPI: bool = cfg!(feature = "acpi");
+    pub const ALLOC: bool = cfg!(feature = "alloc");
+    pub const TIME: bool = cfg!(feature = "time");
+    pub const RNG: bool = cfg!(feature = "rng");
     pub const IDT: bool = cfg!(feature = "idt");
     pub const NVDIMM: bool = cfg!(feature = "nvdimm");
     pub const SMP: bool = cfg!(feature = "smp");
@@ -57,9 +74,12 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={}",
+                "serial={} acpi={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={}",
                 yn(SERIAL),
                 yn(ACPI),
+                yn(ALLOC),
+                yn(TIME),
+                yn(RNG),
                 yn(IDT),
                 yn(NVDIMM),
                 yn(SMP),
@@ -78,6 +98,12 @@ pub mod features {
 /// Hardware and memory handles constructed by `chaOS` and handed to [`Module::run`].
 pub struct BootContext {
     pub mmap_entries: usize,
+    #[cfg(feature = "alloc")]
+    pub heap: heap::HeapInfo,
+    #[cfg(feature = "time")]
+    pub clock: time::ClockInfo,
+    #[cfg(feature = "rng")]
+    pub rng: rng::RngInfo,
     #[cfg(feature = "idt")]
     pub idt: idt::IdtInfo,
     #[cfg(feature = "nvdimm")]
@@ -93,7 +119,7 @@ pub struct BootContext {
     #[cfg(feature = "ivshmem")]
     pub ivshmem: Option<&'static chaos_ipc::ShmLayout>,
     #[cfg(feature = "ipv6")]
-    pub net_dev: Option<ipv6::NetDevice>,
+    pub net: Option<ipv6::NetStack>,
     #[cfg(feature = "virtio-pmem")]
     pub pmem_dev: Option<pmem::PmemDevice>,
 }
@@ -165,6 +191,9 @@ mod tests {
     #[test]
     fn feature_summary_reflects_compile_flags() {
         let s = format!("{}", features::Summary);
+        assert!(s.contains(if features::ALLOC { "alloc=on" } else { "alloc=off" }));
+        assert!(s.contains(if features::TIME { "time=on" } else { "time=off" }));
+        assert!(s.contains(if features::RNG { "rng=on" } else { "rng=off" }));
         assert!(s.contains(if features::IDT { "idt=on" } else { "idt=off" }));
         assert!(s.contains(if features::NVDIMM { "nvdimm=on" } else { "nvdimm=off" }));
         assert!(s.contains(if features::SMP { "smp=on" } else { "smp=off" }));

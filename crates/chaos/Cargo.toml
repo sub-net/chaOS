@@ -9,11 +9,17 @@ description = "chaOS: modular Ring-0 Rust unikernel OS with compile-time feature
 default = ["serial", "acpi"]
 # COM1 (0x3F8) 16550 UART serial logging
 serial = []
-# ACPI RSDP -> XSDT/RSDT -> MCFG/NFIT/MADT discovery
+# ACPI RSDP -> XSDT/RSDT -> MCFG/NFIT/MADT/FADT discovery
 acpi = []
+# Opt-in Ring-0 heap #[global_allocator] over harvested UEFI RAM (Vec, HashMap, socket buffers)
+alloc = ["dep:linked_list_allocator", "smoltcp?/alloc"]
+# Calibrated monotonic nanosecond clock (CPUID 0x15/KVM/ACPI PM timer/0x16/PIT)
+time = []
+# Hardware entropy (RDSEED, RDRAND, virtio-rng) for TCP ISNs and keyed HashMaps
+rng = []
 # Ring-0 x86_64 GDT, TSS (IST1 #DF stack), and #PF/#GP/#UD/#DF COM1 fault handler
 idt = []
-# ACPI NFIT persistent-memory (NVDIMM) SPA aperture discovery
+# ACPI NFIT persistent-memory (NVDIMM) SPA discovery with mapped &'static [u8] aperture
 nvdimm = ["acpi"]
 # ACPI MADT multi-core (Local APIC / x2APIC / I/O APIC) topology discovery
 smp = ["acpi"]
@@ -25,9 +31,9 @@ dma = ["dep:chaos-dma"]
 esp-fs = []
 # QEMU ivshmem-plain discovery and lock-free SPSC shared-memory IPC
 ivshmem = ["pci", "dep:chaos-ipc"]
-# IPv6-first networking stack hook (virtio-net probe, opt-in)
-ipv6 = ["pci"]
-# virtio-pmem zero-copy host file mapping hook (opt-in)
+# Real VirtIO-net 1.0 RX/TX virtqueues over chaos-dma + smoltcp IPv6/NDP/TCP stack
+ipv6 = ["pci", "dma", "time", "rng", "dep:smoltcp"]
+# virtio-pmem zero-copy mapped &'static [u8] host aperture driver
 virtio-pmem = ["pci"]
 # NVIDIA Blackwell (GB202) GPU driver (FSP COT + GSP-RM MSGQ + logs)
 gpu-gb202 = ["pci", "dma", "dep:chaos-drv-gb202"]
@@ -37,8 +43,14 @@ chaos-dma = { workspace = true, optional = true }
 chaos-drv-gb202 = { workspace = true, optional = true }
 chaos-ipc = { workspace = true, optional = true }
 chaos-pci = { workspace = true, optional = true }
+linked_list_allocator = { workspace = true, optional = true }
 r-efi.workspace = true
+smoltcp = { workspace = true, optional = true }
 
 [[example]]
 name = "selftest"
 required-features = ["serial", "acpi", "esp-fs", "idt", "nvdimm", "smp"]
+
+[[example]]
+name = "blobd_smoke"
+required-features = ["serial", "acpi", "alloc", "time", "rng", "idt", "nvdimm", "virtio-pmem", "ipv6"]

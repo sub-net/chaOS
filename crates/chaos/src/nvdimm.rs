@@ -81,6 +81,7 @@ pub struct NvdimmRegion {
     pub length: u64,
     pub proximity_domain: Option<u32>,
     pub memory_attributes: u64,
+    mapped: bool,
 }
 
 impl NvdimmRegion {
@@ -91,10 +92,33 @@ impl NvdimmRegion {
         length: 0,
         proximity_domain: None,
         memory_attributes: 0,
+        mapped: false,
     };
 
     pub fn is_persistent(&self) -> bool {
         self.kind == SpaRangeKind::PersistentMemory
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
+
+    /// Return a safe zero-copy read-only view of this NVDIMM aperture once mapped at boot.
+    #[inline]
+    pub fn aperture(&self) -> Option<&'static [u8]> {
+        if self.mapped && self.base != 0 && self.length > 0 {
+            Some(unsafe {
+                core::slice::from_raw_parts(self.base as *const u8, self.length as usize)
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Alias for [`Self::aperture`].
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&'static [u8]> {
+        self.aperture()
     }
 
     /// Return a direct read-only slice covering the physical NVDIMM aperture.
@@ -144,6 +168,23 @@ impl NvdimmInventory {
     /// Return the first Byte-Addressable Persistent Memory SPA range, if any.
     pub fn primary_pmem(&self) -> Option<&NvdimmRegion> {
         self.persistent_regions().next()
+    }
+
+    /// Return the mapped read-only `&'static [u8]` slice for the primary PMEM aperture.
+    pub fn primary_aperture(&self) -> Option<&'static [u8]> {
+        self.primary_pmem().and_then(NvdimmRegion::aperture)
+    }
+
+    /// Ensure all discovered persistent-memory SPA ranges are identity-mapped in `CR3`.
+    ///
+    /// # Safety
+    /// Must be called once in Ring 0 after `ExitBootServices()`.
+    pub(crate) unsafe fn map_persistent_regions(&mut self) {
+        for r in &mut self.regions[..self.count] {
+            if r.is_persistent() && r.base != 0 && r.length > 0 {
+                r.mapped = unsafe { crate::paging::ensure_identity_mapped(r.base, r.length) };
+            }
+        }
     }
 
     pub fn total_persistent_bytes(&self) -> u64 {
@@ -199,6 +240,7 @@ pub fn parse_nfit(table: &[u8]) -> Option<NvdimmInventory> {
                         length: region_len,
                         proximity_domain: if (flags & 0x2) != 0 { Some(prox) } else { None },
                         memory_attributes: attrs,
+                        mapped: false,
                     };
                     inv.count += 1;
                 }

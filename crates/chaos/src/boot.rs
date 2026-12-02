@@ -21,10 +21,10 @@ pub fn halt_forever() -> ! {
 
 struct MmapInfo {
     desc_count: usize,
-    #[cfg(feature = "dma")]
-    dma_base: u64,
-    #[cfg(feature = "dma")]
-    dma_len: u64,
+    #[cfg(any(feature = "alloc", feature = "dma"))]
+    ram_base: u64,
+    #[cfg(any(feature = "alloc", feature = "dma"))]
+    ram_len: u64,
 }
 
 unsafe fn exit_boot_services(
@@ -62,23 +62,23 @@ unsafe fn exit_boot_services(
         let status = unsafe { exit_bs(image_handle, map_key) };
         if status == efi::Status::SUCCESS {
             let desc_count = if desc_size > 0 { map_size / desc_size } else { 0 };
-            #[cfg(feature = "dma")]
-            let (dma_base, dma_len) = unsafe {
+            #[cfg(any(feature = "alloc", feature = "dma"))]
+            let (ram_base, ram_len) = unsafe {
                 find_largest_conventional_region(buf_ptr as *const u8, desc_count, desc_size)
             };
             return Ok(MmapInfo {
                 desc_count,
-                #[cfg(feature = "dma")]
-                dma_base,
-                #[cfg(feature = "dma")]
-                dma_len,
+                #[cfg(any(feature = "alloc", feature = "dma"))]
+                ram_base,
+                #[cfg(any(feature = "alloc", feature = "dma"))]
+                ram_len,
             });
         }
     }
     Err(efi::Status::ABORTED)
 }
 
-#[cfg(feature = "dma")]
+#[cfg(any(feature = "alloc", feature = "dma"))]
 unsafe fn find_largest_conventional_region(
     buf: *const u8,
     desc_count: usize,
@@ -125,6 +125,14 @@ pub fn start<M: Module>(
     #[cfg(feature = "acpi")]
     let acpi_tables = unsafe { crate::acpi::AcpiTables::from_system_table(system_table) };
 
+    #[cfg(all(feature = "acpi", feature = "time"))]
+    let acpi_pm_timer = acpi_tables
+        .as_ref()
+        .and_then(|t| unsafe { t.find_table(*b"FACP") })
+        .and_then(crate::time::parse_fadt_pm_timer);
+    #[cfg(all(not(feature = "acpi"), feature = "time"))]
+    let acpi_pm_timer = None;
+
     #[cfg(all(feature = "acpi", feature = "pci"))]
     let ecam: Option<chaos_pci::Ecam> = match acpi_tables
         .as_ref()
@@ -149,7 +157,7 @@ pub fn start<M: Module>(
     let ecam: Option<chaos_pci::Ecam> = Some(unsafe { chaos_pci::Ecam::new(0xB000_0000, 0, 255) });
 
     #[cfg(feature = "nvdimm")]
-    let nvdimm = {
+    let mut nvdimm = {
         let inv = acpi_tables
             .as_ref()
             .map(|t| unsafe { crate::nvdimm::discover(t) })
@@ -254,24 +262,94 @@ pub fn start<M: Module>(
         info
     };
 
+    #[cfg(feature = "nvdimm")]
+    {
+        unsafe { nvdimm.map_persistent_regions() };
+        if let Some(p) = nvdimm.primary_pmem() {
+            kprintln!(
+                "[nfit] primary PMEM aperture mapped={} base={:#018x} size={} MiB",
+                p.is_mapped(),
+                p.base,
+                p.length / (1024 * 1024),
+            );
+        }
+    }
+
+    // Partition harvested conventional UEFI RAM cleanly between `alloc` heap and `dma` pool.
+    #[cfg(all(feature = "alloc", feature = "dma"))]
+    let (heap_base, heap_len, dma_base, dma_len) = {
+        const MAX_HEAP_BYTES: u64 = 64 * 1024 * 1024;
+        let heap_sz = ((mmap.ram_len / 2).min(MAX_HEAP_BYTES)) & !0xFFF;
+        (
+            mmap.ram_base,
+            heap_sz,
+            mmap.ram_base.saturating_add(heap_sz),
+            mmap.ram_len.saturating_sub(heap_sz),
+        )
+    };
+    #[cfg(all(feature = "alloc", not(feature = "dma")))]
+    let (heap_base, heap_len) = {
+        const MAX_HEAP_BYTES: u64 = 128 * 1024 * 1024;
+        let heap_sz = mmap.ram_len.min(MAX_HEAP_BYTES) & !0xFFF;
+        (mmap.ram_base, heap_sz)
+    };
+    #[cfg(all(not(feature = "alloc"), feature = "dma"))]
+    let (dma_base, dma_len) = (mmap.ram_base, mmap.ram_len);
+
+    #[cfg(feature = "alloc")]
+    let heap = {
+        let info = unsafe { crate::heap::init(heap_base, heap_len as usize) };
+        kprintln!(
+            "[heap] global allocator ready base={:#018x} size={} MiB",
+            info.base,
+            info.size / (1024 * 1024),
+        );
+        info
+    };
+
     #[cfg(feature = "dma")]
-    let dma = {
-        let alloc = unsafe { chaos_dma::DmaAllocator::new(mmap.dma_base, mmap.dma_len) };
+    #[allow(unused_mut)]
+    let mut dma = {
+        let alloc = unsafe { chaos_dma::DmaAllocator::new(dma_base, dma_len) };
         kprintln!(
             "[dma]  pool base={:#018x} size={} MiB",
-            mmap.dma_base,
+            dma_base,
             alloc.total_bytes() / (1024 * 1024)
         );
         alloc
+    };
+
+    #[cfg(feature = "time")]
+    let clock = {
+        let info = crate::time::init(acpi_pm_timer);
+        kprintln!(
+            "[time] monotonic clock ready: tsc_hz={} Hz (source={})",
+            info.tsc_hz,
+            info.source.label(),
+        );
+        info
+    };
+
+    #[cfg(feature = "rng")]
+    let mut rng = {
+        let info = crate::rng::init_cpu();
+        kprintln!(
+            "[rng]  CPU entropy probe: source={} hardware={}",
+            info.source.label(),
+            info.hardware_backed,
+        );
+        info
     };
 
     // Scan PCIe bus once if `pci` is enabled and attach enabled chaOS devices.
     #[cfg(feature = "ivshmem")]
     let mut ivshmem: Option<&'static chaos_ipc::ShmLayout> = None;
     #[cfg(feature = "ipv6")]
-    let mut net_dev: Option<crate::ipv6::NetDevice> = None;
+    let mut net: Option<crate::ipv6::NetStack> = None;
     #[cfg(feature = "virtio-pmem")]
     let mut pmem_dev: Option<crate::pmem::PmemDevice> = None;
+    #[cfg(all(feature = "rng", feature = "pci", feature = "dma"))]
+    let mut virtio_rng_attached = false;
 
     #[cfg(feature = "pci")]
     if let Some(ref ecam_win) = ecam {
@@ -289,6 +367,21 @@ pub fn start<M: Module>(
                 dev.subclass,
                 dev.header_type
             );
+
+            #[cfg(all(feature = "rng", feature = "dma"))]
+            if dev.is_virtio_rng() && !virtio_rng_attached {
+                if crate::rng::attach_virtio_rng(ecam_win, dev, &mut dma) {
+                    virtio_rng_attached = true;
+                    rng = crate::rng::info();
+                    kprintln!(
+                        "[rng]  virtio-rng {:02x}:{:02x}.{} attached (active source={})",
+                        dev.addr.bus,
+                        dev.addr.dev,
+                        dev.addr.func,
+                        rng.source.label(),
+                    );
+                }
+            }
 
             #[cfg(feature = "ivshmem")]
             if dev.is_ivshmem() && ivshmem.is_none() {
@@ -311,13 +404,13 @@ pub fn start<M: Module>(
             }
 
             #[cfg(feature = "ipv6")]
-            if dev.is_virtio_net() && net_dev.is_none() {
-                net_dev = Some(crate::ipv6::init_virtio_net(ecam_win, dev));
+            if dev.is_virtio_net() && net.is_none() {
+                net = crate::ipv6::init_virtio_net(ecam_win, dev, &mut dma);
             }
 
             #[cfg(feature = "virtio-pmem")]
             if dev.is_virtio_pmem() && pmem_dev.is_none() {
-                pmem_dev = Some(crate::pmem::init_virtio_pmem(ecam_win, dev));
+                pmem_dev = unsafe { crate::pmem::init_virtio_pmem(ecam_win, dev) };
             }
         });
         kprintln!("[pci]  enumeration complete ({} functions)", count);
@@ -325,6 +418,12 @@ pub fn start<M: Module>(
 
     let mut ctx = BootContext {
         mmap_entries: mmap.desc_count,
+        #[cfg(feature = "alloc")]
+        heap,
+        #[cfg(feature = "time")]
+        clock,
+        #[cfg(feature = "rng")]
+        rng,
         #[cfg(feature = "idt")]
         idt,
         #[cfg(feature = "nvdimm")]
@@ -340,7 +439,7 @@ pub fn start<M: Module>(
         #[cfg(feature = "ivshmem")]
         ivshmem,
         #[cfg(feature = "ipv6")]
-        net_dev,
+        net,
         #[cfg(feature = "virtio-pmem")]
         pmem_dev,
     };
