@@ -122,8 +122,15 @@ pub fn start<M: Module>(
     kprintln!("  features: {}", features::Summary);
     kprintln!("============================================================");
 
+    #[cfg(feature = "acpi")]
+    let acpi_tables = unsafe { crate::acpi::AcpiTables::from_system_table(system_table) };
+
     #[cfg(all(feature = "acpi", feature = "pci"))]
-    let ecam: Option<chaos_pci::Ecam> = match unsafe { crate::acpi::find_mcfg(system_table) } {
+    let ecam: Option<chaos_pci::Ecam> = match acpi_tables
+        .as_ref()
+        .and_then(|t| unsafe { t.find_table(*b"MCFG") })
+        .and_then(crate::acpi::parse_mcfg)
+    {
         Some(win) => {
             kprintln!(
                 "[acpi] MCFG PCIe ECAM base={:#018x} buses={}..={}",
@@ -141,6 +148,82 @@ pub fn start<M: Module>(
     #[cfg(all(not(feature = "acpi"), feature = "pci"))]
     let ecam: Option<chaos_pci::Ecam> = Some(unsafe { chaos_pci::Ecam::new(0xB000_0000, 0, 255) });
 
+    #[cfg(feature = "nvdimm")]
+    let nvdimm = {
+        let inv = acpi_tables
+            .as_ref()
+            .map(|t| unsafe { crate::nvdimm::discover(t) })
+            .unwrap_or_else(crate::nvdimm::NvdimmInventory::empty);
+        if !inv.table_present {
+            kprintln!("[nfit] no ACPI NFIT table present");
+        } else {
+            kprintln!(
+                "[nfit] NFIT discovered: {} SPA range(s), {} region mapping(s), {} MiB PMEM",
+                inv.regions().len(),
+                inv.region_mapping_count,
+                inv.total_persistent_bytes() / (1024 * 1024),
+            );
+            for r in inv.regions() {
+                kprintln!(
+                    "[nfit]   SPA #{} {:8} base={:#018x} size={} MiB attrs={:#x}",
+                    r.spa_index,
+                    r.kind.label(),
+                    r.base,
+                    r.length / (1024 * 1024),
+                    r.memory_attributes,
+                );
+            }
+        }
+        inv
+    };
+
+    #[cfg(feature = "smp")]
+    let smp = {
+        let topo = acpi_tables
+            .as_ref()
+            .and_then(|t| unsafe { crate::smp::discover(t) });
+        match topo {
+            Some(ref t) => {
+                kprintln!(
+                    "[smp]  MADT LAPIC={:#018x} cores={} (enabled={}, bsp_apic_id={}) ioapics={}",
+                    t.local_apic_base,
+                    t.cores().len(),
+                    t.enabled_count(),
+                    t.bsp_apic_id,
+                    t.io_apics().len(),
+                );
+                for (i, c) in t.cores().iter().enumerate() {
+                    if i < 16 {
+                        kprintln!(
+                            "[smp]    cpu={} apic_id={} acpi_uid={} enabled={} bsp={} x2apic={}",
+                            i,
+                            c.apic_id,
+                            c.acpi_uid,
+                            c.enabled,
+                            c.is_bsp,
+                            c.is_x2apic,
+                        );
+                    }
+                }
+                if t.cores().len() > 16 {
+                    kprintln!("[smp]    ... ({} additional cores omitted)", t.cores().len() - 16);
+                }
+                for io in t.io_apics() {
+                    kprintln!(
+                        "[smp]    ioapic id={} addr={:#010x} gsi_base={}",
+                        io.id,
+                        io.address,
+                        io.gsi_base,
+                    );
+                }
+            }
+            None => {
+                kprintln!("[smp]  no ACPI MADT (APIC) table present");
+            }
+        }
+        topo
+    };
+
     #[cfg(feature = "esp-fs")]
     let staged_files = unsafe { crate::esp_fs::stage_files(image_handle, system_table, M::STAGED_FILES) };
 
@@ -157,6 +240,18 @@ pub fn start<M: Module>(
             kprintln!("[boot] ExitBootServices FAILED: {:#x}", status.as_usize());
             halt_forever();
         }
+    };
+
+    #[cfg(feature = "idt")]
+    let idt = {
+        let info = unsafe { crate::idt::init() };
+        kprintln!(
+            "[idt]  Ring-0 GDT/TSS/IDT active (vectors={}, idt={:#018x}, #DF IST1={:#018x})",
+            info.vectors_installed,
+            info.idt_base,
+            info.df_ist1_top,
+        );
+        info
     };
 
     #[cfg(feature = "dma")]
@@ -230,6 +325,12 @@ pub fn start<M: Module>(
 
     let mut ctx = BootContext {
         mmap_entries: mmap.desc_count,
+        #[cfg(feature = "idt")]
+        idt,
+        #[cfg(feature = "nvdimm")]
+        nvdimm,
+        #[cfg(feature = "smp")]
+        smp,
         #[cfg(feature = "pci")]
         ecam,
         #[cfg(feature = "dma")]

@@ -4,19 +4,25 @@
 //!
 //! Modular bare-metal Ring-0 Rust unikernel OS with compile-time Cargo feature
 //! selection. Applications implement [`Module`] and invoke [`entry!`], pulling
-//! in only the OS subsystems they enable (`serial`, `acpi`, `pci`, `dma`,
-//! `esp-fs`, `ivshmem`, `ipv6`, `virtio-pmem`, `gpu-gb202`).
+//! in only the OS subsystems they enable (`serial`, `acpi`, `idt`, `nvdimm`,
+//! `smp`, `pci`, `dma`, `esp-fs`, `ivshmem`, `ipv6`, `virtio-pmem`, `gpu-gb202`).
 
 #[cfg(feature = "acpi")]
 pub mod acpi;
 pub mod boot;
 #[cfg(feature = "esp-fs")]
 pub mod esp_fs;
+#[cfg(feature = "idt")]
+pub mod idt;
 #[cfg(feature = "ipv6")]
 pub mod ipv6;
+#[cfg(feature = "nvdimm")]
+pub mod nvdimm;
 #[cfg(feature = "virtio-pmem")]
 pub mod pmem;
 pub mod serial;
+#[cfg(feature = "smp")]
+pub mod smp;
 
 #[cfg(feature = "dma")]
 pub use chaos_dma as dma;
@@ -32,6 +38,9 @@ pub use r_efi;
 pub mod features {
     pub const SERIAL: bool = cfg!(feature = "serial");
     pub const ACPI: bool = cfg!(feature = "acpi");
+    pub const IDT: bool = cfg!(feature = "idt");
+    pub const NVDIMM: bool = cfg!(feature = "nvdimm");
+    pub const SMP: bool = cfg!(feature = "smp");
     pub const PCI: bool = cfg!(feature = "pci");
     pub const DMA: bool = cfg!(feature = "dma");
     pub const ESP_FS: bool = cfg!(feature = "esp-fs");
@@ -48,9 +57,12 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={}",
+                "serial={} acpi={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={}",
                 yn(SERIAL),
                 yn(ACPI),
+                yn(IDT),
+                yn(NVDIMM),
+                yn(SMP),
                 yn(PCI),
                 yn(DMA),
                 yn(ESP_FS),
@@ -66,6 +78,12 @@ pub mod features {
 /// Hardware and memory handles constructed by `chaOS` and handed to [`Module::run`].
 pub struct BootContext {
     pub mmap_entries: usize,
+    #[cfg(feature = "idt")]
+    pub idt: idt::IdtInfo,
+    #[cfg(feature = "nvdimm")]
+    pub nvdimm: nvdimm::NvdimmInventory,
+    #[cfg(feature = "smp")]
+    pub smp: Option<smp::SmpTopology>,
     #[cfg(feature = "pci")]
     pub ecam: Option<chaos_pci::Ecam>,
     #[cfg(feature = "dma")]
@@ -147,6 +165,9 @@ mod tests {
     #[test]
     fn feature_summary_reflects_compile_flags() {
         let s = format!("{}", features::Summary);
+        assert!(s.contains(if features::IDT { "idt=on" } else { "idt=off" }));
+        assert!(s.contains(if features::NVDIMM { "nvdimm=on" } else { "nvdimm=off" }));
+        assert!(s.contains(if features::SMP { "smp=on" } else { "smp=off" }));
         assert!(s.contains(if features::IPV6 { "ipv6=on" } else { "ipv6=off" }));
         assert!(s.contains(if features::GPU_GB202 { "gb202=on" } else { "gb202=off" }));
     }

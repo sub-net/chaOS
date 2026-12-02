@@ -1,4 +1,4 @@
-//! ACPI RSDP -> XSDT/RSDT -> MCFG parser to locate the PCIe ECAM window.
+//! ACPI RSDP -> XSDT/RSDT table discovery and MCFG parser.
 
 use r_efi::efi;
 
@@ -41,16 +41,16 @@ struct Rsdp {
 }
 
 #[repr(C, packed)]
-struct SdtHeader {
-    signature: [u8; 4],
-    length: u32,
-    revision: u8,
-    checksum: u8,
-    oem_id: [u8; 6],
-    oem_table_id: [u8; 8],
-    oem_revision: u32,
-    creator_id: u32,
-    creator_revision: u32,
+pub(crate) struct SdtHeader {
+    pub signature: [u8; 4],
+    pub length: u32,
+    pub revision: u8,
+    pub checksum: u8,
+    pub oem_id: [u8; 6],
+    pub oem_table_id: [u8; 8],
+    pub oem_revision: u32,
+    pub creator_id: u32,
+    pub creator_revision: u32,
 }
 
 #[repr(C, packed)]
@@ -62,58 +62,107 @@ struct McfgEntry {
     reserved: u32,
 }
 
-/// Locate the first PCIe ECAM segment from UEFI's ACPI MCFG table.
-///
-/// Must be called before `ExitBootServices()`.
-pub unsafe fn find_mcfg(system_table: *const efi::SystemTable) -> Option<McfgWindow> {
-    let st = unsafe { &*system_table };
-    if st.configuration_table.is_null() {
-        return None;
-    }
+/// Handle to ACPI root descriptor tables (XSDT/RSDT) discovered from UEFI.
+#[derive(Debug, Clone, Copy)]
+pub struct AcpiTables {
+    xsdt_addr: Option<usize>,
+    rsdt_addr: Option<usize>,
+}
 
-    let entries = unsafe {
-        core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
-    };
-
-    let mut rsdp_ptr: *const Rsdp = core::ptr::null();
-    for entry in entries {
-        if entry.vendor_guid == ACPI_20_TABLE_GUID {
-            rsdp_ptr = entry.vendor_table as *const Rsdp;
-            break;
+impl AcpiTables {
+    /// Locate the ACPI RSDP in the UEFI Configuration Table.
+    ///
+    /// Must be called before `ExitBootServices()`.
+    pub unsafe fn from_system_table(system_table: *const efi::SystemTable) -> Option<Self> {
+        let st = unsafe { &*system_table };
+        if st.configuration_table.is_null() {
+            return None;
         }
-        if entry.vendor_guid == ACPI_10_TABLE_GUID && rsdp_ptr.is_null() {
-            rsdp_ptr = entry.vendor_table as *const Rsdp;
+
+        let entries = unsafe {
+            core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
+        };
+
+        let mut rsdp_ptr: *const Rsdp = core::ptr::null();
+        for entry in entries {
+            if entry.vendor_guid == ACPI_20_TABLE_GUID {
+                rsdp_ptr = entry.vendor_table as *const Rsdp;
+                break;
+            }
+            if entry.vendor_guid == ACPI_10_TABLE_GUID && rsdp_ptr.is_null() {
+                rsdp_ptr = entry.vendor_table as *const Rsdp;
+            }
         }
+        if rsdp_ptr.is_null() {
+            return None;
+        }
+
+        let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
+        if &rsdp.signature != b"RSD PTR " {
+            return None;
+        }
+
+        let xsdt_addr = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
+            Some(rsdp.xsdt_address as usize)
+        } else {
+            None
+        };
+        let rsdt_addr = if rsdp.rsdt_address != 0 {
+            Some(rsdp.rsdt_address as usize)
+        } else {
+            None
+        };
+
+        if xsdt_addr.is_none() && rsdt_addr.is_none() {
+            return None;
+        }
+
+        Some(Self {
+            xsdt_addr,
+            rsdt_addr,
+        })
     }
-    if rsdp_ptr.is_null() {
+
+    /// Locate a raw ACPI SDT table by its 4-byte ASCII signature (e.g. `*b"MCFG"`, `*b"NFIT"`, `*b"APIC"`).
+    pub unsafe fn find_table(&self, sig: [u8; 4]) -> Option<&'static [u8]> {
+        let addr = self
+            .xsdt_addr
+            .and_then(|a| unsafe { find_table_xsdt(a, sig) })
+            .or_else(|| {
+                self.rsdt_addr
+                    .and_then(|a| unsafe { find_table_rsdt(a, sig) })
+            })?;
+
+        let hdr = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+        let len = hdr.length as usize;
+        if len < core::mem::size_of::<SdtHeader>() {
+            return None;
+        }
+
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    }
+}
+
+/// Parse the first PCIe ECAM window from raw ACPI `MCFG` table bytes.
+pub fn parse_mcfg(table: &[u8]) -> Option<McfgWindow> {
+    if table.len() < 44 + core::mem::size_of::<McfgEntry>() || &table[..4] != b"MCFG" {
         return None;
     }
-
-    let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
-    if &rsdp.signature != b"RSD PTR " {
-        return None;
-    }
-
-    let mcfg_addr = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
-        unsafe { find_table_xsdt(rsdp.xsdt_address as usize, *b"MCFG") }
-    } else if rsdp.rsdt_address != 0 {
-        unsafe { find_table_rsdt(rsdp.rsdt_address as usize, *b"MCFG") }
-    } else {
-        None
-    }?;
-
-    let hdr = unsafe { core::ptr::read_unaligned(mcfg_addr as *const SdtHeader) };
-    let total_len = hdr.length as usize;
-    if total_len < 44 + core::mem::size_of::<McfgEntry>() {
-        return None;
-    }
-
-    let entry = unsafe { core::ptr::read_unaligned((mcfg_addr + 44) as *const McfgEntry) };
+    let entry = unsafe { core::ptr::read_unaligned(table.as_ptr().add(44) as *const McfgEntry) };
     Some(McfgWindow {
         base: entry.base_address,
         start_bus: entry.start_bus,
         end_bus: entry.end_bus,
     })
+}
+
+/// Locate the first PCIe ECAM segment from UEFI's ACPI MCFG table.
+///
+/// Must be called before `ExitBootServices()`.
+pub unsafe fn find_mcfg(system_table: *const efi::SystemTable) -> Option<McfgWindow> {
+    let tables = unsafe { AcpiTables::from_system_table(system_table) }?;
+    let raw = unsafe { tables.find_table(*b"MCFG") }?;
+    parse_mcfg(raw)
 }
 
 unsafe fn find_table_xsdt(xsdt_addr: usize, sig: [u8; 4]) -> Option<usize> {

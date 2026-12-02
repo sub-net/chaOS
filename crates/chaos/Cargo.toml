@@ -9,8 +9,14 @@ description = "chaOS: modular Ring-0 Rust unikernel OS with compile-time feature
 default = ["serial", "acpi"]
 # COM1 (0x3F8) 16550 UART serial logging
 serial = []
-# ACPI RSDP -> XSDT/RSDT -> MCFG discovery
+# ACPI RSDP -> XSDT/RSDT -> MCFG/NFIT/MADT discovery
 acpi = []
+# Ring-0 x86_64 GDT, TSS (IST1 #DF stack), and #PF/#GP/#UD/#DF COM1 fault handler
+idt = []
+# ACPI NFIT persistent-memory (NVDIMM) SPA aperture discovery
+nvdimm = ["acpi"]
+# ACPI MADT multi-core (Local APIC / x2APIC / I/O APIC) topology discovery
+smp = ["acpi"]
 # PCIe ECAM enumeration, 64-bit BAR probing, and MMIO regions
 pci = ["dep:chaos-pci"]
 # Physical DMA bump allocator harvested from UEFI conventional memory
@@ -32,3 +38,7 @@ chaos-drv-gb202 = { workspace = true, optional = true }
 chaos-ipc = { workspace = true, optional = true }
 chaos-pci = { workspace = true, optional = true }
 r-efi.workspace = true
+
+[[example]]
+name = "selftest"
+required-features = ["serial", "acpi", "esp-fs", "idt", "nvdimm", "smp"]
