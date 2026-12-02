@@ -65,6 +65,7 @@ pub mod features {
     pub const ESP_FS: bool = cfg!(feature = "esp-fs");
     pub const IVSHMEM: bool = cfg!(feature = "ivshmem");
     pub const IPV6: bool = cfg!(feature = "ipv6");
+    pub const UDP: bool = cfg!(feature = "udp");
     pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
     pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
     pub const GPU_BMG: bool = cfg!(feature = "gpu-bmg");
@@ -77,7 +78,7 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} pmem={} gb202={} bmg={}",
+                "serial={} acpi={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} pmem={} gb202={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
                 yn(ALLOC),
@@ -91,6 +92,7 @@ pub mod features {
                 yn(ESP_FS),
                 yn(IVSHMEM),
                 yn(IPV6),
+                yn(UDP),
                 yn(VIRTIO_PMEM),
                 yn(GPU_GB202),
                 yn(GPU_BMG),
@@ -202,6 +204,7 @@ mod tests {
         assert!(s.contains(if features::NVDIMM { "nvdimm=on" } else { "nvdimm=off" }));
         assert!(s.contains(if features::SMP { "smp=on" } else { "smp=off" }));
         assert!(s.contains(if features::IPV6 { "ipv6=on" } else { "ipv6=off" }));
+        assert!(s.contains(if features::UDP { "udp=on" } else { "udp=off" }));
         assert!(s.contains(if features::GPU_GB202 { "gb202=on" } else { "gb202=off" }));
         assert!(s.contains(if features::GPU_BMG { "bmg=on" } else { "bmg=off" }));
     }

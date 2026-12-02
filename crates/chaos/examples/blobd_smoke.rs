@@ -254,7 +254,7 @@ fn main() {
             Self: 'a;
 
         fn receive(&mut self, _ts: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-            let mut buf = vec![0u8; 2048];
+            let mut buf = vec![0u8; 16384];
             match self.sock.recv(&mut buf) {
                 Ok(n) if n > 0 => {
                     buf.truncate(n);
@@ -271,7 +271,7 @@ fn main() {
         fn capabilities(&self) -> DeviceCapabilities {
             let mut caps = DeviceCapabilities::default();
             caps.medium = Medium::Ethernet;
-            caps.max_transmission_unit = 1514;
+            caps.max_transmission_unit = 9014;
             caps
         }
     }

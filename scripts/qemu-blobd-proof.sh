@@ -108,7 +108,7 @@ qemu-system-x86_64 \
     -device "virtio-pmem-pci,memdev=pmem0,id=vpmem0" \
     -device "virtio-rng-pci" \
     -netdev "dgram,id=net0,local.type=unix,local.path=$GUEST_SOCK,remote.type=unix,remote.path=$HOST_SOCK" \
-    -device "virtio-net-pci,netdev=net0,disable-legacy=on" \
+    -device "virtio-net-pci,netdev=net0,disable-legacy=on,host_mtu=${CHAOS_MTU:-1500}" \
     -no-reboot &
 QEMU_PID=$!
 
