@@ -25,7 +25,7 @@ pub mod ipv6;
 #[cfg(feature = "nvdimm")]
 pub mod nvdimm;
 #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
-pub(crate) mod paging;
+pub mod paging;
 #[cfg(feature = "virtio-pmem")]
 pub mod pmem;
 #[cfg(feature = "pvh")]

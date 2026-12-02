@@ -510,6 +510,15 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
             if dev.is_virtio_pmem() && pmem_dev.is_none() {
                 pmem_dev = unsafe { crate::pmem::init_virtio_pmem(ecam_win, dev) };
             }
+
+            #[cfg(all(feature = "pvh", any(feature = "gpu-bmg", feature = "gpu-gb202")))]
+            if dev.is_intel_gpu() || dev.is_nvidia_gpu() {
+                if let Some(bar0) = ecam_win.probe_bar(dev.addr, 0) {
+                    unsafe {
+                        let _ = crate::paging::ensure_identity_mapped(bar0.addr, bar0.size);
+                    }
+                }
+            }
         });
         kprintln!("[pci]  enumeration complete ({} functions)", count);
     }
