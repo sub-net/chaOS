@@ -37,6 +37,8 @@ ivshmem = ["pci", "dep:chaos-ipc"]
 ipv6 = ["pci", "dma", "time", "rng", "dep:smoltcp"]
 # Opt-in IPv6 UDP sockets (for QUIC / DNS / custom UDP game netcode)
 udp = ["ipv6", "smoltcp/socket-udp"]
+# Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType 0x88B5, MTU up to 9000)
+l2-fabric = ["pci", "dma"]
 # virtio-pmem zero-copy mapped &'static [u8] host aperture driver
 virtio-pmem = ["pci"]
 # NVIDIA Blackwell (GB202) GPU driver (FSP COT + GSP-RM MSGQ + logs)

@@ -440,6 +440,8 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
     let mut ivshmem: Option<&'static chaos_ipc::ShmLayout> = None;
     #[cfg(feature = "ipv6")]
     let mut net: Option<crate::ipv6::NetStack> = None;
+    #[cfg(feature = "l2-fabric")]
+    let mut l2: Option<crate::l2::L2Fabric> = None;
     #[cfg(feature = "virtio-pmem")]
     let mut pmem_dev: Option<crate::pmem::PmemDevice> = None;
     #[cfg(all(feature = "rng", feature = "pci", feature = "dma"))]
@@ -501,9 +503,19 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
                 }
             }
 
-            #[cfg(feature = "ipv6")]
-            if dev.is_virtio_net() && net.is_none() {
-                net = crate::ipv6::init_virtio_net(ecam_win, dev, &mut dma);
+            #[cfg(any(feature = "ipv6", feature = "l2-fabric"))]
+            if dev.is_virtio_net() {
+                let mut claimed = false;
+                #[cfg(feature = "ipv6")]
+                if net.is_none() {
+                    net = crate::ipv6::init_virtio_net(ecam_win, dev, &mut dma);
+                    claimed = net.is_some();
+                }
+                #[cfg(feature = "l2-fabric")]
+                if !claimed && l2.is_none() {
+                    l2 = crate::l2::init_l2_fabric(ecam_win, dev, &mut dma);
+                }
+                let _ = claimed;
             }
 
             #[cfg(feature = "virtio-pmem")]
@@ -551,6 +563,8 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
         ivshmem,
         #[cfg(feature = "ipv6")]
         net,
+        #[cfg(feature = "l2-fabric")]
+        l2,
         #[cfg(feature = "virtio-pmem")]
         pmem_dev,
     };

@@ -23,6 +23,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 | `ivshmem` | no | QEMU `ivshmem-plain` discovery and lock-free SPSC IPC (`chaos-ipc`) |
 | `ipv6` | no | VirtIO-net 1.0 RX/TX virtqueues (MTU 1500..=9000) over `chaos-dma` + `smoltcp` IPv6 (EUI-64, static CIDR / NDP / SLAAC, plain TCP) |
 | `udp` | no | Opt-in IPv6 UDP sockets (`smoltcp/socket-udp`) for QUIC, DNS, or custom UDP game netcode |
+| `l2-fabric` | no | Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType `0x88B5`, CRC32, MTU 1500..=9000, up to 8,980 B/frame) for dedicated switch-ASIC L2 VLAN replication/RPC |
 | `virtio-pmem` | no | `virtio-pmem` zero-copy mapped `&'static [u8]` host aperture driver |
 | `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, LIBOS logs) |
 | `gpu-bmg` | no | Clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (`chaos-drv-bmg`: `GMD_ID`, Forcewake, GuC WOPCM/DMA, CTB) |

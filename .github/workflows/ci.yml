@@ -32,7 +32,8 @@ jobs:
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-bmg"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,virtio-pmem,ipv6,udp"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --all-features
-          cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6,udp"
+          cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6,udp,l2-fabric"
+          cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,idt,pci,dma,l2-fabric"
 
       - name: Install QEMU and OVMF
         run: |

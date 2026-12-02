@@ -22,6 +22,8 @@ pub mod heap;
 pub mod idt;
 #[cfg(feature = "ipv6")]
 pub mod ipv6;
+#[cfg(feature = "l2-fabric")]
+pub mod l2;
 #[cfg(feature = "nvdimm")]
 pub mod nvdimm;
 #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
@@ -37,7 +39,7 @@ pub mod serial;
 pub mod smp;
 #[cfg(feature = "time")]
 pub mod time;
-#[cfg(any(feature = "ipv6", feature = "virtio-pmem", all(feature = "rng", feature = "pci", feature = "dma")))]
+#[cfg(any(feature = "ipv6", feature = "l2-fabric", feature = "virtio-pmem", all(feature = "rng", feature = "pci", feature = "dma")))]
 pub mod virtio;
 
 #[cfg(feature = "dma")]
@@ -69,6 +71,7 @@ pub mod features {
     pub const IVSHMEM: bool = cfg!(feature = "ivshmem");
     pub const IPV6: bool = cfg!(feature = "ipv6");
     pub const UDP: bool = cfg!(feature = "udp");
+    pub const L2_FABRIC: bool = cfg!(feature = "l2-fabric");
     pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
     pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
     pub const GPU_BMG: bool = cfg!(feature = "gpu-bmg");
@@ -81,7 +84,7 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} pmem={} gb202={} bmg={}",
+                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} l2={} pmem={} gb202={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
                 yn(PVH),
@@ -97,6 +100,7 @@ pub mod features {
                 yn(IVSHMEM),
                 yn(IPV6),
                 yn(UDP),
+                yn(L2_FABRIC),
                 yn(VIRTIO_PMEM),
                 yn(GPU_GB202),
                 yn(GPU_BMG),
@@ -134,6 +138,8 @@ pub struct BootContext {
     pub ivshmem: Option<&'static chaos_ipc::ShmLayout>,
     #[cfg(feature = "ipv6")]
     pub net: Option<ipv6::NetStack>,
+    #[cfg(feature = "l2-fabric")]
+    pub l2: Option<l2::L2Fabric>,
     #[cfg(feature = "virtio-pmem")]
     pub pmem_dev: Option<pmem::PmemDevice>,
 }
