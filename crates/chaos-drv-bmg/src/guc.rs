@@ -22,6 +22,10 @@ pub const GUC_SHIM_CONTROL: usize = 0x0000_C064;
 pub const SOFT_SCRATCH_0: usize = 0x0000_C180;
 /// GT power management config (`GT_PM_CONFIG`, enables GuC doorbells).
 pub const GT_PM_CONFIG: usize = 0x0013_816C;
+/// Xe2 PAT index 0..7 MMIO base (`_PAT_INDEX(0) = 0x4800`, 4 bytes each).
+pub const XE2_PAT_INDEX_0: usize = 0x0000_4800;
+/// Xe2 Page Table Access PAT register (`_PAT_PTA = 0x4820`).
+pub const XE2_PAT_PTA: usize = 0x0000_4820;
 /// `GT_PM_CONFIG` bit 0: enable GuC doorbell interrupts.
 pub const GT_DOORBELL_ENABLE: u32 = 1 << 0;
 /// `GUC_SHIM_CONTROL` flags for Xe2 (Battlemage): read caches + MIA clock gating + UC MOCS index 3.
@@ -264,6 +268,30 @@ pub fn boot_guc(
         wr32(ads_slice, ADS_POLICIES_OFF + 0x48, 15); // policies.max_num_work_items
         ads_slice[ADS_SYSINFO_OFF..ADS_SYSINFO_OFF + 512].fill(32); // GUC_MAX_INSTANCES_PER_CLASS
     }
+
+    // Flush CPU caches for all DMA buffers so non-snooped PCIe reads see fresh bytes,
+    // and program Xe2 PAT[0..4] + PAT_PTA with 1-way CPU-coherent UC/WB policies.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        for (base, len) in [
+            (fw_buf.phys, fw.raw.len()),
+            (log_buf.phys, PAGE_SIZE * 4),
+            (ads_buf.phys, PAGE_SIZE * 64),
+        ] {
+            let mut off = 0usize;
+            while off < len {
+                core::arch::asm!("clflush [{}]", in(reg) (base as usize + off), options(nostack, preserves_flags));
+                off += 64;
+            }
+        }
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+    }
+    // Xe2 PAT entries (L3/L4 policy + Coh=2 1-way coherent so GPU snoops CPU caches).
+    bar0.write32(XE2_PAT_INDEX_0 + 0 * 4, 0x0E); // PAT[0]: L3 WB, L4 UC, 1-way coherent
+    bar0.write32(XE2_PAT_INDEX_0 + 1 * 4, 0x0E); // PAT[1]: L3 WB, L4 UC, 1-way coherent
+    bar0.write32(XE2_PAT_INDEX_0 + 2 * 4, 0x0F); // PAT[2]: L3 WB, L4 UC, 2-way coherent
+    bar0.write32(XE2_PAT_INDEX_0 + 3 * 4, 0x3E); // PAT[3]: L3 UC, L4 UC, 1-way coherent
+    bar0.write32(XE2_PAT_PTA, 0x3E); // PTA: L3 UC, L4 UC, 1-way coherent
 
     // Map firmware (CSS header + uCode + RSA-3072), log buffer, and minimal ADS into GGTT.
     ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys, fw.raw.len())?;
