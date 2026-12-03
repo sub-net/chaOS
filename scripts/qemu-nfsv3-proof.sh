@@ -46,7 +46,7 @@ trap cleanup EXIT
 FEATURES="serial,acpi,pvh,alloc,time,rng,idt,ipv6,nfsv3"
 
 echo "[1/3] Building chaOS nfsv3_smoke (PVH ELF guest + host IPv6 NFSv3 server)..."
-RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/chaos/pvh.ld -C relocation-model=static -C code-model=small" \
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/chaos/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
     cargo build \
         --release \
         --manifest-path "$ROOT_DIR/Cargo.toml" \

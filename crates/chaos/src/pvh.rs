@@ -378,12 +378,53 @@ _pvh_start64:
 
     lea rsp, [rip + __chaos_pvh_stack_top]
 
-    /* Zero .bss [__chaos_bss_start, __chaos_bss_end) */
+    /* Zero .bss [__chaos_bss_start, __chaos_bss_end) using 8-byte rep stosq + tail bytes */
     lea rdi, [rip + __chaos_bss_start]
     lea rcx, [rip + __chaos_bss_end]
     sub rcx, rdi
+    mov rdx, rcx
+    shr rcx, 3
     xor eax, eax
+    rep stosq
+    mov rcx, rdx
+    and rcx, 7
     rep stosb
+
+    /* Unlock AVX / AVX2 (and AVX-512 when present) via CR4.OSXSAVE + XCR0 if CPUID advertises XSAVE + AVX */
+    mov eax, 1
+    cpuid
+    and ecx, 0x14000000
+    cmp ecx, 0x14000000
+    jne 6f
+    /* Both XSAVE (bit 26 = 0x0400_0000) and AVX (bit 28 = 0x1000_0000) are set */
+    mov rax, cr4
+    or rax, 0x00040000
+    mov cr4, rax
+    xor ecx, ecx
+    xgetbv
+    or eax, 0x07
+    push rax
+    push rdx
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb 5f
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x00010000
+    jz 5f
+    pop rdx
+    pop rax
+    or eax, 0xE0
+    jmp 7f
+5:
+    pop rdx
+    pop rax
+7:
+    xor ecx, ecx
+    xsetbv
+6:
 
     /* Pass hvm_start_info physical pointer (zero-extended from EBP) */
     mov edi, ebp

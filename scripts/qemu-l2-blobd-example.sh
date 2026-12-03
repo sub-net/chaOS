@@ -35,7 +35,7 @@ trap cleanup EXIT
 FEATURES="serial,acpi,pvh,alloc,time,rng,idt,virtio-pmem,l2-fabric"
 
 echo "[1/4] Building chaOS l2_blobd example (PVH ELF + host L2 client)..."
-RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/chaos/pvh.ld -C relocation-model=static -C code-model=small" \
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/chaos/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
     cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
         -p chaos \

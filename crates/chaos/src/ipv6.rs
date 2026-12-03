@@ -47,6 +47,8 @@ struct RxRing {
     pool: DmaBuf,
     slots: u16,
     slot_size: usize,
+    defer_notify: bool,
+    dirty: bool,
 }
 
 impl RxRing {
@@ -70,10 +72,23 @@ impl RxRing {
         self.queue.notify();
     }
 
+    #[inline]
     fn recycle(&mut self, idx: u16) {
         let phys = self.slot_phys(idx);
         self.queue.push_desc(idx, phys, self.slot_size as u32, true);
-        self.queue.notify();
+        if self.defer_notify {
+            self.dirty = true;
+        } else {
+            self.queue.notify();
+        }
+    }
+
+    #[inline]
+    fn flush_notify(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            self.queue.notify();
+        }
     }
 }
 
@@ -83,6 +98,8 @@ struct TxRing {
     slot_size: usize,
     free_stack: [u16; QUEUE_SIZE],
     free_count: usize,
+    defer_notify: bool,
+    dirty: bool,
 }
 
 impl TxRing {
@@ -97,6 +114,7 @@ impl TxRing {
         &mut self.pool.as_mut_slice()[start..start + self.slot_size]
     }
 
+    #[inline]
     fn push_free(&mut self, id: u16) {
         if self.free_count < self.free_stack.len() {
             self.free_stack[self.free_count] = id;
@@ -110,13 +128,24 @@ impl TxRing {
         }
     }
 
+    #[inline]
     fn pop_free(&mut self) -> Option<u16> {
-        self.reclaim();
         if self.free_count == 0 {
-            return None;
+            self.reclaim();
+            if self.free_count == 0 {
+                return None;
+            }
         }
         self.free_count -= 1;
         Some(self.free_stack[self.free_count])
+    }
+
+    #[inline]
+    fn flush_notify(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            self.queue.notify();
+        }
     }
 }
 
@@ -146,6 +175,18 @@ impl VirtioNetDriver {
     #[inline]
     pub fn set_rx_irq(&mut self, enable: bool) {
         self.rx.queue.set_interrupts(enable);
+    }
+
+    #[inline]
+    fn set_deferred_notify(&mut self, defer: bool) {
+        self.rx.defer_notify = defer;
+        self.tx.defer_notify = defer;
+    }
+
+    #[inline]
+    fn flush_doorbells(&mut self) {
+        self.rx.flush_notify();
+        self.tx.flush_notify();
     }
 }
 
@@ -214,7 +255,11 @@ impl TxToken for VirtioTxToken<'_> {
             (VIRTIO_NET_HDR_LEN + clamped) as u32,
             false,
         );
-        self.tx.queue.notify();
+        if self.tx.defer_notify {
+            self.tx.dirty = true;
+        } else {
+            self.tx.queue.notify();
+        }
         result
     }
 }
@@ -230,6 +275,9 @@ impl Device for VirtioNetDriver {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if !self.rx.queue.has_used() {
+            return None;
+        }
         let tx_idx = self.tx.pop_free()?;
         match self.rx.queue.poll_used() {
             Some((rx_idx, used_len)) => {
@@ -342,8 +390,16 @@ impl NetStack {
     }
 
     /// Poll RX/TX virtqueues and advance all TCP/UDP/ICMPv6/NDP timers in `sockets`.
+    ///
+    /// Batches VirtIO RX/TX doorbells across the entire `smoltcp` poll burst so
+    /// multi-packet exchanges trigger at most one RX + one TX VMEXIT.
     pub fn poll(&mut self, sockets: &mut SocketSet<'_>) -> PollResult {
-        self.iface.poll(Self::now(), &mut self.driver, sockets)
+        self.driver.tx.reclaim();
+        self.driver.set_deferred_notify(true);
+        let res = self.iface.poll(Self::now(), &mut self.driver, sockets);
+        self.driver.flush_doorbells();
+        self.driver.set_deferred_notify(false);
+        res
     }
 
     pub fn interface(&self) -> &Interface {
@@ -420,6 +476,8 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         pool: rx_pool,
         slots: rx_slots,
         slot_size,
+        defer_notify: false,
+        dirty: false,
     };
     let tx = TxRing {
         queue: tx_q,
@@ -427,6 +485,8 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         slot_size,
         free_stack,
         free_count: tx_slots as usize,
+        defer_notify: false,
+        dirty: false,
     };
 
     transport.set_driver_ok();

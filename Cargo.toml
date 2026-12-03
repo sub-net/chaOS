@@ -33,3 +33,9 @@ smoltcp = { version = "0.13", default-features = false, features = [
     "socket-tcp-cubic",
     "socket-icmp",
 ] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

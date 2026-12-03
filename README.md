@@ -64,7 +64,7 @@ Enable the `pvh` feature and build for `x86_64-unknown-none` using `crates/chaos
 
 ```bash
 rustup target add x86_64-unknown-none
-RUSTFLAGS="-C link-arg=-Tcrates/chaos/pvh.ld -C relocation-model=static -C code-model=small" \
+RUSTFLAGS="-C link-arg=-Tcrates/chaos/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
   cargo build --release -p chaos --example pvh_bench \
     --target x86_64-unknown-none --no-default-features \
     --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6"

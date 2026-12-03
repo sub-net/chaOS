@@ -13,7 +13,7 @@ trap 'rm -rf "$WORK_DIR" "$SHM_PATH"' EXIT
 FEATURES="serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6"
 
 echo "[1/3] Building chaOS pvh_bench (release, x86_64-unknown-none, PVH ELF)..."
-RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/chaos/pvh.ld -C relocation-model=static -C code-model=small" \
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/chaos/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
     cargo build \
         --release \
         --manifest-path "$ROOT_DIR/Cargo.toml" \

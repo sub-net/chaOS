@@ -335,6 +335,7 @@ impl VirtioPciTransport {
         Some(SplitVirtqueue {
             queue_idx,
             size,
+            mask: size - 1,
             desc_ptr: desc_buf.ptr as *mut VirtqDesc,
             avail_ptr: avail_buf.ptr,
             used_ptr: used_buf.ptr,
@@ -367,6 +368,7 @@ pub struct VirtqUsedElem {
 pub struct SplitVirtqueue {
     queue_idx: u16,
     size: u16,
+    mask: u16,
     desc_ptr: *mut VirtqDesc,
     avail_ptr: *mut u8,
     used_ptr: *mut u8,
@@ -406,6 +408,7 @@ impl SplitVirtqueue {
     }
 
     /// Populate descriptor `desc_idx` and push it to the driver available ring.
+    #[inline]
     pub fn push_desc(&mut self, desc_idx: u16, phys_addr: u64, len: u32, device_writable: bool) {
         debug_assert!(desc_idx < self.size);
         let flags = if device_writable {
@@ -423,7 +426,7 @@ impl SplitVirtqueue {
                     next: 0,
                 },
             );
-            let ring_slot = (self.avail_idx % self.size) as usize;
+            let ring_slot = (self.avail_idx & self.mask) as usize;
             let ring_ptr = self.avail_ptr.add(4) as *mut u16;
             core::ptr::write_volatile(ring_ptr.add(ring_slot), desc_idx);
         }
@@ -433,10 +436,10 @@ impl SplitVirtqueue {
             let idx_ptr = self.avail_ptr.add(2) as *mut u16;
             core::ptr::write_volatile(idx_ptr, self.avail_idx);
         }
-        fence(Ordering::SeqCst);
     }
 
     /// Ring the VirtIO PCI doorbell for this queue.
+    #[inline]
     pub fn notify(&self) {
         fence(Ordering::SeqCst);
         unsafe {
@@ -452,13 +455,14 @@ impl SplitVirtqueue {
     }
 
     /// Pop the next completed descriptor `(desc_idx, bytes_written)` from the device used ring.
+    #[inline]
     pub fn poll_used(&mut self) -> Option<(u16, u32)> {
         let used_idx = unsafe { core::ptr::read_volatile(self.used_ptr.add(2) as *const u16) };
         if used_idx == self.last_used_idx {
             return None;
         }
         fence(Ordering::Acquire);
-        let slot = (self.last_used_idx % self.size) as usize;
+        let slot = (self.last_used_idx & self.mask) as usize;
         let elem = unsafe {
             let ring_ptr = self.used_ptr.add(4) as *const VirtqUsedElem;
             core::ptr::read_volatile(ring_ptr.add(slot))

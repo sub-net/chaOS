@@ -14,6 +14,7 @@ pub extern crate alloc as rust_alloc;
 #[cfg(feature = "acpi")]
 pub mod acpi;
 pub mod boot;
+pub mod crc32;
 #[cfg(feature = "esp-fs")]
 pub mod esp_fs;
 #[cfg(feature = "alloc")]

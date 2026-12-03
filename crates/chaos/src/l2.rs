@@ -143,18 +143,8 @@ pub fn decode_fabric_frame(frame: &[u8]) -> Option<FabricFrame<'_>> {
     })
 }
 
-/// Standard IEEE 802.3 CRC32 (tableless for compact Ring-0 footprint).
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
-}
+/// Standard IEEE 802.3 CRC32 (hardware `PCLMULQDQ` SIMD with slice-by-8 fallback).
+pub use crate::crc32::crc32;
 
 struct RxRing {
     queue: SplitVirtqueue,
@@ -184,9 +174,14 @@ impl RxRing {
         self.queue.notify();
     }
 
-    fn recycle(&mut self, idx: u16) {
+    #[inline]
+    fn recycle_no_notify(&mut self, idx: u16) {
         let phys = self.slot_phys(idx);
         self.queue.push_desc(idx, phys, self.slot_size as u32, true);
+    }
+
+    #[inline]
+    fn notify(&self) {
         self.queue.notify();
     }
 }
@@ -220,10 +215,13 @@ impl TxRing {
         }
     }
 
+    #[inline]
     fn pop_free(&mut self) -> Option<u16> {
-        self.reclaim();
         if self.free_count == 0 {
-            return None;
+            self.reclaim();
+            if self.free_count == 0 {
+                return None;
+            }
         }
         self.free_count -= 1;
         Some(self.free_stack[self.free_count])
@@ -293,33 +291,68 @@ impl L2Fabric {
         self.rx.queue.set_interrupts(enable);
     }
 
-    /// Transmit one `chaOS` raw L2 fabric frame (`0x88B5`) to `dst_mac`.
-    /// Returns the assigned monotonic sequence number on success.
-    pub fn send(
+    /// Encode a payload directly into a VirtIO TX DMA slot (zero intermediate copy) and ring the doorbell.
+    #[inline]
+    pub fn send_with<F>(
         &mut self,
         dst_mac: [u8; 6],
         cluster_id: u16,
         msg_type: u8,
-        payload: &[u8],
-    ) -> Option<u64> {
-        if payload.len() > self.max_payload_len() {
-            return None;
-        }
+        write_payload: F,
+    ) -> Option<u64>
+    where
+        F: FnOnce(&mut [u8]) -> Option<usize>,
+    {
+        let seq = self.send_with_queued(dst_mac, cluster_id, msg_type, write_payload)?;
+        self.tx.queue.notify();
+        Some(seq)
+    }
+
+    /// Encode a payload directly into a VirtIO TX DMA slot without ringing the doorbell yet.
+    ///
+    /// Call [`Self::flush_tx`] after queuing a burst of frames to amortize KVM VMEXIT cost.
+    pub fn send_with_queued<F>(
+        &mut self,
+        dst_mac: [u8; 6],
+        cluster_id: u16,
+        msg_type: u8,
+        write_payload: F,
+    ) -> Option<u64>
+    where
+        F: FnOnce(&mut [u8]) -> Option<usize>,
+    {
+        let max_payload = self.max_payload_len();
         let desc_idx = self.tx.pop_free()?;
         let seq = self.tx_seq.wrapping_add(1);
         let mac = self.mac;
         let frame_len = {
             let slot = self.tx.slot_slice_mut(desc_idx);
             slot[..VIRTIO_NET_HDR_LEN].fill(0);
-            encode_fabric_frame(
-                &mut slot[VIRTIO_NET_HDR_LEN..],
-                dst_mac,
-                mac,
-                cluster_id,
-                msg_type,
-                seq,
-                payload,
-            )
+            let dst = &mut slot[VIRTIO_NET_HDR_LEN..];
+            let p_start = ETH_HDR_LEN + FABRIC_HDR_LEN;
+            let avail = dst.len().saturating_sub(p_start + FABRIC_CRC_LEN).min(max_payload);
+            if let Some(payload_len) = write_payload(&mut dst[p_start..p_start + avail]) {
+                if payload_len > avail || payload_len > u16::MAX as usize {
+                    None
+                } else {
+                    dst[0..6].copy_from_slice(&dst_mac);
+                    dst[6..12].copy_from_slice(&mac);
+                    dst[12..14].copy_from_slice(&ETHERTYPE_CHAOS_FABRIC.to_be_bytes());
+                    let h = ETH_HDR_LEN;
+                    dst[h..h + 2].copy_from_slice(&FABRIC_MAGIC);
+                    dst[h + 2] = FABRIC_VERSION;
+                    dst[h + 3] = msg_type;
+                    dst[h + 4..h + 6].copy_from_slice(&cluster_id.to_le_bytes());
+                    dst[h + 6..h + 8].copy_from_slice(&(payload_len as u16).to_le_bytes());
+                    dst[h + 8..h + 16].copy_from_slice(&seq.to_le_bytes());
+                    let p_end = p_start + payload_len;
+                    let sum = crc32(&dst[h..p_end]);
+                    dst[p_end..p_end + FABRIC_CRC_LEN].copy_from_slice(&sum.to_le_bytes());
+                    Some(p_end + FABRIC_CRC_LEN)
+                }
+            } else {
+                None
+            }
         };
         let Some(frame_len) = frame_len else {
             self.tx.free_stack[self.tx.free_count] = desc_idx;
@@ -329,10 +362,59 @@ impl L2Fabric {
         let phys = self.tx.slot_phys(desc_idx);
         let total = (VIRTIO_NET_HDR_LEN + frame_len) as u32;
         self.tx.queue.push_desc(desc_idx, phys, total, false);
-        self.tx.queue.notify();
         self.tx_seq = seq;
         self.tx_frames = self.tx_frames.saturating_add(1);
         Some(seq)
+    }
+
+    /// Ring the TX virtqueue doorbell for all frames queued via [`Self::send_with_queued`] or [`Self::send_queued`].
+    #[inline]
+    pub fn flush_tx(&self) {
+        self.tx.queue.notify();
+    }
+
+    /// Queue one `chaOS` raw L2 fabric frame (`0x88B5`) to `dst_mac` without ringing the TX doorbell.
+    #[inline]
+    pub fn send_queued(
+        &mut self,
+        dst_mac: [u8; 6],
+        cluster_id: u16,
+        msg_type: u8,
+        payload: &[u8],
+    ) -> Option<u64> {
+        if payload.len() > self.max_payload_len() {
+            return None;
+        }
+        self.send_with_queued(dst_mac, cluster_id, msg_type, |dst| {
+            dst[..payload.len()].copy_from_slice(payload);
+            Some(payload.len())
+        })
+    }
+
+    /// Transmit one `chaOS` raw L2 fabric frame (`0x88B5`) to `dst_mac`.
+    /// Returns the assigned monotonic sequence number on success.
+    #[inline]
+    pub fn send(
+        &mut self,
+        dst_mac: [u8; 6],
+        cluster_id: u16,
+        msg_type: u8,
+        payload: &[u8],
+    ) -> Option<u64> {
+        let seq = self.send_queued(dst_mac, cluster_id, msg_type, payload)?;
+        self.flush_tx();
+        Some(seq)
+    }
+
+    /// Queue one broadcast `chaOS` raw L2 fabric frame without ringing the TX doorbell.
+    #[inline]
+    pub fn broadcast_queued(
+        &mut self,
+        cluster_id: u16,
+        msg_type: u8,
+        payload: &[u8],
+    ) -> Option<u64> {
+        self.send_queued(BROADCAST_MAC, cluster_id, msg_type, payload)
     }
 
     /// Broadcast one `chaOS` raw L2 fabric frame across the dedicated L2 VLAN.
@@ -349,6 +431,7 @@ impl L2Fabric {
     {
         self.tx.reclaim();
         let mut delivered = 0usize;
+        let mut recycled = 0usize;
         while let Some((rx_idx, used_len)) = self.rx.queue.poll_used() {
             let frame_len = (used_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN);
             let max_frame = self.rx.slot_size.saturating_sub(VIRTIO_NET_HDR_LEN);
@@ -365,7 +448,11 @@ impl L2Fabric {
                     self.rx_dropped = self.rx_dropped.saturating_add(1);
                 }
             }
-            self.rx.recycle(rx_idx);
+            self.rx.recycle_no_notify(rx_idx);
+            recycled += 1;
+        }
+        if recycled > 0 {
+            self.rx.notify();
         }
         delivered
     }
