@@ -230,11 +230,10 @@ pub fn fill_bytes(dest: &mut [u8]) {
         return;
     }
 
-    let mut chunks = dest.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        chunk.copy_from_slice(&next_u64().to_le_bytes());
+    let (chunks, rem) = dest.as_chunks_mut::<8>();
+    for chunk in chunks {
+        *chunk = next_u64().to_le_bytes();
     }
-    let rem = chunks.into_remainder();
     if !rem.is_empty() {
         let bytes = next_u64().to_le_bytes();
         rem.copy_from_slice(&bytes[..rem.len()]);

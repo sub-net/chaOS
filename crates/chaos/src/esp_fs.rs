@@ -39,11 +39,9 @@ impl StagedFileTable {
     }
 
     pub fn get(&self, path: &str) -> Option<&'static [u8]> {
-        for slot in self.entries.iter().take(self.count) {
-            if let Some(f) = slot {
-                if f.path == path {
-                    return Some(f.as_slice());
-                }
+        for f in self.entries.iter().take(self.count).flatten() {
+            if f.path == path {
+                return Some(f.as_slice());
             }
         }
         None
@@ -144,6 +142,10 @@ unsafe fn read_esp_file(
     })
 }
 
+/// Stage files from the UEFI boot ESP into `LOADER_DATA` pages before `ExitBootServices()`.
+///
+/// # Safety
+/// `image_handle` and `system_table` must be valid UEFI handles before `ExitBootServices()`.
 pub unsafe fn stage_files(
     image_handle: efi::Handle,
     system_table: *mut efi::SystemTable,

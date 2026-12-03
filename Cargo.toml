@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/chaos-crc32",
     "crates/chaos-ipc",
     "crates/chaos-pci",
     "crates/chaos-dma",
@@ -16,6 +17,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+chaos-crc32 = { path = "crates/chaos-crc32" }
 chaos-ipc = { path = "crates/chaos-ipc" }
 chaos-pci = { path = "crates/chaos-pci" }
 chaos-dma = { path = "crates/chaos-dma" }

@@ -1,0 +1,6 @@
+[package]
+name = "chaos-crc32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardware-accelerated no_std IEEE 802.3 CRC32 (x86_64 PCLMULQDQ + slice-by-8 fallback) for chaOS"

@@ -30,19 +30,21 @@ SECTIONS
         *(.data .data.*)
     } :data
 
-    /* Boot page tables and 64 KiB stack live outside [__chaos_bss_start, __chaos_bss_end)
-       so zeroing .bss in 64-bit mode never clears live CR3 or RSP. */
+    /* 256 KiB boot stack sits BELOW boot page tables (stack grows down) so even deep
+       debug frames can never overwrite live CR3/PDPT/PD0. Both sit outside .bss so
+       64-bit .bss zeroing never clears live CR3 or RSP. */
     .pvh_boot (NOLOAD) : ALIGN(4096) {
+        __chaos_pvh_stack_bottom = .;
+        . += 262144;
+        . = ALIGN(16);
+        __chaos_pvh_stack_top = .;
+        . = ALIGN(4096);
         __chaos_pvh_pml4 = .;
         . += 4096;
         __chaos_pvh_pdpt = .;
         . += 4096;
         __chaos_pvh_pd0 = .;
         . += 4 * 4096;
-        . = ALIGN(16);
-        __chaos_pvh_stack_bottom = .;
-        . += 65536;
-        __chaos_pvh_stack_top = .;
     } :data
 
     .bss (NOLOAD) : ALIGN(4096) {

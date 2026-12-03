@@ -211,8 +211,8 @@ pub fn boot_guc(
 
     // Upload RSA signature (up to 64 dwords = 256 bytes) to UOS_RSA_SCRATCH.
     let sig = fw.rsa_signature();
-    for (idx, chunk) in sig.chunks_exact(4).take(64).enumerate() {
-        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (idx, chunk) in sig.as_chunks::<4>().0.iter().take(64).enumerate() {
+        let word = u32::from_le_bytes(*chunk);
         bar0.write32(UOS_RSA_SCRATCH_0 + idx * 4, word);
     }
 

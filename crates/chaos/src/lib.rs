@@ -14,7 +14,6 @@ pub extern crate alloc as rust_alloc;
 #[cfg(feature = "acpi")]
 pub mod acpi;
 pub mod boot;
-pub mod crc32;
 #[cfg(feature = "esp-fs")]
 pub mod esp_fs;
 #[cfg(feature = "alloc")]
@@ -50,6 +49,7 @@ pub mod time;
 ))]
 pub mod virtio;
 
+pub use chaos_crc32 as crc32;
 #[cfg(feature = "dma")]
 pub use chaos_dma as dma;
 #[cfg(feature = "gpu-bmg")]
@@ -220,11 +220,11 @@ macro_rules! entry {
 
         #[cfg(target_os = "uefi")]
         #[unsafe(no_mangle)]
-        pub extern "efiapi" fn efi_main(
+        pub unsafe extern "efiapi" fn efi_main(
             image_handle: $crate::r_efi::efi::Handle,
             system_table: *mut $crate::r_efi::efi::SystemTable,
         ) -> $crate::r_efi::efi::Status {
-            $crate::boot::start::<$module_ty>(image_handle, system_table)
+            unsafe { $crate::boot::start::<$module_ty>(image_handle, system_table) }
         }
 
         #[cfg(all(target_os = "none", feature = "pvh"))]

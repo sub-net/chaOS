@@ -1,12 +1,14 @@
+#![no_std]
+
 //! Hardware-accelerated IEEE 802.3 CRC32 (`0xEDB8_8320`, reflected).
 //!
 //! Uses runtime CPUID dispatch on x86_64 (works on Linux, UEFI, and bare-metal PVH
 //! `x86_64-unknown-none` with zero soft-float ABI conflicts):
 //! - Fast path (`>= 64` bytes + `PCLMULQDQ` + `SSE4.1`): 64-byte unrolled carry-less multiply
 //!   SIMD folding + Barrett reduction (Intel whitepaper "Fast CRC Computation for Generic
-//!   Polynomials Using PCLMULQDQ"), reaching ~15–30 GB/s on modern x86_64 CPUs.
+//!   Polynomials Using PCLMULQDQ"), reaching ~19.9 GB/s on modern x86_64 CPUs.
 //! - Fallback path (small frames, non-x86_64, or CPUs without `PCLMULQDQ` such as `qemu64`):
-//!   compile-time slice-by-8 lookup tables (~2–3 GB/s, ~12–15x faster than bit-by-bit).
+//!   compile-time slice-by-8 lookup tables (~2.0 GB/s, ~6.8x faster than bit-by-bit).
 
 /// Compile-time slice-by-8 IEEE 802.3 CRC32 lookup tables (8 KiB in `.rodata`).
 const CRC32_TABLES: [[u32; 256]; 8] = {
@@ -120,17 +122,6 @@ unsafe extern "sysv64" {
     fn __chaos_crc32_pclmulqdq(ptr: *const u8, len: usize, initial: u32) -> u32;
 }
 
-// Hardware `PCLMULQDQ` + `SSE4.1` IEEE 802.3 CRC32 (64-byte unrolled folding + Barrett reduction).
-//
-// Implemented in `global_asm!` with `sysv64` ABI so it runs identically on bare-metal
-// `x86_64-unknown-none` (soft-float ABI), `x86_64-unknown-uefi`, and `x86_64-unknown-linux-gnu`
-// without triggering `rustc` soft-float `#[target_feature]` restrictions.
-//
-// Inputs (SysV AMD64):
-//   rdi = ptr, rsi = aligned_len (>= 64, multiple of 16), edx = initial CRC
-// Output:
-//   eax = updated IEEE 802.3 CRC32
-// Clobbers only caller-saved registers: rax, rdx, rdi, rsi, xmm0..xmm8.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
@@ -205,7 +196,6 @@ __chaos_crc32_pclmulqdq:
     jae 1b
 
 2:
-    /* Fold 512 bits (xmm0..xmm3) down to 128 bits in xmm0 */
     movdqa xmm8, [rip + __chaos_crc32_k3k4]
 
     movdqa xmm4, xmm0
@@ -226,7 +216,6 @@ __chaos_crc32_pclmulqdq:
     pxor xmm0, xmm4
     pxor xmm0, xmm3
 
-    /* Fold remaining 16-byte chunks */
     test rsi, rsi
     jz 4f
 .balign 16
@@ -242,7 +231,6 @@ __chaos_crc32_pclmulqdq:
     jnz 3b
 
 4:
-    /* Fold 128 bits down to 64 bits */
     movdqa xmm4, xmm0
     pclmulqdq xmm4, xmm8, 0x10
     psrldq xmm0, 8
@@ -255,7 +243,6 @@ __chaos_crc32_pclmulqdq:
     pclmulqdq xmm4, [rip + __chaos_crc32_k5], 0x00
     pxor xmm0, xmm4
 
-    /* Barrett reduction 64 bits -> 32 bits */
     movdqa xmm7, [rip + __chaos_crc32_polymu]
     movdqa xmm4, xmm0
     pand xmm4, xmm6

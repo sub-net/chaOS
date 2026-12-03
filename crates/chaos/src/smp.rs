@@ -106,6 +106,9 @@ pub fn current_apic_id() -> u32 {
 /// Discover SMP topology from UEFI's ACPI MADT (`APIC`) table.
 ///
 /// Must be called before `ExitBootServices()`.
+///
+/// # Safety
+/// `tables` must reference readable, identity-mapped ACPI tables.
 pub unsafe fn discover(tables: &AcpiTables) -> Option<SmpTopology> {
     let raw = unsafe { tables.find_table(*b"APIC") }?;
     parse_madt(raw, current_apic_id())
@@ -165,21 +168,19 @@ pub fn parse_madt(table: &[u8], bsp_apic_id: u32) -> Option<SmpTopology> {
             MADT_TYPE_LAPIC_ADDR_OVERRIDE if entry_len >= 12 => {
                 local_apic_base = u64::from_le_bytes(sub[4..12].try_into().unwrap());
             }
-            MADT_TYPE_LOCAL_X2APIC if entry_len >= 16 => {
-                if core_count < MAX_CPUS {
-                    let apic_id = u32::from_le_bytes(sub[4..8].try_into().unwrap());
-                    let cpu_flags = u32::from_le_bytes(sub[8..12].try_into().unwrap());
-                    let acpi_uid = u32::from_le_bytes(sub[12..16].try_into().unwrap());
-                    cores[core_count] = CpuCore {
-                        apic_id,
-                        acpi_uid,
-                        enabled: (cpu_flags & 1) != 0,
-                        online_capable: (cpu_flags & 2) != 0,
-                        is_x2apic: true,
-                        is_bsp: apic_id == bsp_apic_id,
-                    };
-                    core_count += 1;
-                }
+            MADT_TYPE_LOCAL_X2APIC if entry_len >= 16 && core_count < MAX_CPUS => {
+                let apic_id = u32::from_le_bytes(sub[4..8].try_into().unwrap());
+                let cpu_flags = u32::from_le_bytes(sub[8..12].try_into().unwrap());
+                let acpi_uid = u32::from_le_bytes(sub[12..16].try_into().unwrap());
+                cores[core_count] = CpuCore {
+                    apic_id,
+                    acpi_uid,
+                    enabled: (cpu_flags & 1) != 0,
+                    online_capable: (cpu_flags & 2) != 0,
+                    is_x2apic: true,
+                    is_bsp: apic_id == bsp_apic_id,
+                };
+                core_count += 1;
             }
             _ => {}
         }

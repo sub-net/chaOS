@@ -5,10 +5,13 @@
 //! connecting `chaOS` unikernels across Proxmox VE hosts with zero L3 attack surface
 //! and sub-50 us wire-speed replication / RPC.
 
-use chaos_dma::{DmaAllocator, DmaBuf};
+use chaos_dma::DmaAllocator;
 use chaos_pci::{Ecam, PciDevice};
 
-use crate::virtio::{SplitVirtqueue, VirtioPciTransport};
+use crate::virtio::net_rings::{
+    ETH_HDR_LEN, VIRTIO_NET_HDR_LEN, VirtioNetRxRing as RxRing, VirtioNetTxRing as TxRing,
+    init_virtio_net_rings,
+};
 
 /// IEEE 802 Local Experimental EtherType 1 used by `chaOS` raw L2 fabric frames.
 pub const ETHERTYPE_CHAOS_FABRIC: u16 = 0x88B5;
@@ -19,33 +22,10 @@ pub const FABRIC_MAGIC: [u8; 2] = *b"CF";
 /// Current `chaOS` fabric wire header version.
 pub const FABRIC_VERSION: u8 = 1;
 
-const VIRTIO_NET_F_MTU: u64 = 1 << 3;
-const VIRTIO_NET_F_MAC: u64 = 1 << 5;
-const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
-
-const VIRTIO_NET_HDR_LEN: usize = 12;
-const ETH_HDR_LEN: usize = 14;
 /// `magic(2) + version(1) + msg_type(1) + cluster_id(2) + payload_len(2) + seq(8)`.
 pub const FABRIC_HDR_LEN: usize = 16;
 /// Trailing IEEE 802.3 CRC32 integrity tag.
 pub const FABRIC_CRC_LEN: usize = 4;
-
-const DEFAULT_IP_MTU: usize = 1500;
-const MAX_IP_MTU: usize = 9000;
-const QUEUE_SIZE: usize = 64;
-
-const fn slot_size_for_mtu(ip_mtu: usize) -> usize {
-    let clamped = if ip_mtu < DEFAULT_IP_MTU {
-        DEFAULT_IP_MTU
-    } else if ip_mtu > MAX_IP_MTU {
-        MAX_IP_MTU
-    } else {
-        ip_mtu
-    };
-    let raw = VIRTIO_NET_HDR_LEN + ETH_HDR_LEN + clamped + 4;
-    let pow2 = raw.next_power_of_two();
-    if pow2 < 2048 { 2048 } else { pow2 }
-}
 
 /// Decoded zero-copy view of one received `chaOS` raw L2 fabric frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,88 +125,6 @@ pub fn decode_fabric_frame(frame: &[u8]) -> Option<FabricFrame<'_>> {
 
 /// Standard IEEE 802.3 CRC32 (hardware `PCLMULQDQ` SIMD with slice-by-8 fallback).
 pub use crate::crc32::crc32;
-
-struct RxRing {
-    queue: SplitVirtqueue,
-    pool: DmaBuf,
-    slots: u16,
-    slot_size: usize,
-}
-
-impl RxRing {
-    #[inline]
-    fn slot_phys(&self, idx: u16) -> u64 {
-        self.pool.phys + (idx as u64) * (self.slot_size as u64)
-    }
-
-    #[inline]
-    fn slot_slice(&self, idx: u16) -> &[u8] {
-        let start = (idx as usize) * self.slot_size;
-        &self.pool.as_slice()[start..start + self.slot_size]
-    }
-
-    fn post_all(&mut self) {
-        let len = self.slot_size as u32;
-        for i in 0..self.slots {
-            let phys = self.slot_phys(i);
-            self.queue.push_desc(i, phys, len, true);
-        }
-        self.queue.notify();
-    }
-
-    #[inline]
-    fn recycle_no_notify(&mut self, idx: u16) {
-        let phys = self.slot_phys(idx);
-        self.queue.push_desc(idx, phys, self.slot_size as u32, true);
-    }
-
-    #[inline]
-    fn notify(&self) {
-        self.queue.notify();
-    }
-}
-
-struct TxRing {
-    queue: SplitVirtqueue,
-    pool: DmaBuf,
-    slot_size: usize,
-    free_stack: [u16; QUEUE_SIZE],
-    free_count: usize,
-}
-
-impl TxRing {
-    #[inline]
-    fn slot_phys(&self, idx: u16) -> u64 {
-        self.pool.phys + (idx as u64) * (self.slot_size as u64)
-    }
-
-    #[inline]
-    fn slot_slice_mut(&mut self, idx: u16) -> &mut [u8] {
-        let start = (idx as usize) * self.slot_size;
-        &mut self.pool.as_mut_slice()[start..start + self.slot_size]
-    }
-
-    fn reclaim(&mut self) {
-        while let Some((id, _len)) = self.queue.poll_used() {
-            if self.free_count < self.free_stack.len() {
-                self.free_stack[self.free_count] = id;
-                self.free_count += 1;
-            }
-        }
-    }
-
-    #[inline]
-    fn pop_free(&mut self) -> Option<u16> {
-        if self.free_count == 0 {
-            self.reclaim();
-            if self.free_count == 0 {
-                return None;
-            }
-        }
-        self.free_count -= 1;
-        Some(self.free_stack[self.free_count])
-    }
-}
 
 /// Polling zero-IP raw Layer-2 Ethernet fabric over `virtio-net-pci`.
 pub struct L2Fabric {
@@ -460,72 +358,17 @@ impl L2Fabric {
 
 /// Probe and initialize a `virtio-net-pci` NIC in pure raw Layer-2 fabric mode.
 pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Option<L2Fabric> {
-    let mut transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
-    let device_cfg = transport.device_cfg?;
-    if device_cfg.len() < 6 {
-        crate::kprintln!("[l2]   virtio-net DEVICE_CFG too small");
-        return None;
-    }
-
-    let accepted =
-        transport.negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
-    let msix_ok = transport.enable_msix(ecam, pci.addr);
-
-    let mut mac = [0x52, 0x54, 0x00, 0x88, 0xB5, 0x01];
-    if (accepted & VIRTIO_NET_F_MAC) != 0 {
-        for (i, b) in mac.iter_mut().enumerate() {
-            *b = device_cfg.read8(i);
-        }
-    }
-
-    let ip_mtu = if (accepted & VIRTIO_NET_F_MTU) != 0 && device_cfg.len() >= 12 {
-        let dev_mtu = device_cfg.read16(10) as usize;
-        dev_mtu.clamp(DEFAULT_IP_MTU, MAX_IP_MTU)
-    } else {
-        DEFAULT_IP_MTU
-    };
-    let slot_size = slot_size_for_mtu(ip_mtu);
-
-    let rx_q = transport.setup_queue_with_msix(0, QUEUE_SIZE as u16, msix_ok.then_some(0), dma)?;
-    let tx_q = transport.setup_queue_with_msix(1, QUEUE_SIZE as u16, None, dma)?;
-    let rx_irq = rx_q.irq_capable();
-    let rx_slots = rx_q.size().min(QUEUE_SIZE as u16);
-    let tx_slots = tx_q.size().min(QUEUE_SIZE as u16);
-
-    let rx_pool = dma
-        .alloc_zeroed((rx_slots as usize) * slot_size, 4096)
-        .ok()?;
-    let tx_pool = dma
-        .alloc_zeroed((tx_slots as usize) * slot_size, 4096)
-        .ok()?;
-
-    let mut rx = RxRing {
-        queue: rx_q,
-        pool: rx_pool,
-        slots: rx_slots,
-        slot_size,
-    };
-    let mut free_stack = [0u16; QUEUE_SIZE];
-    for i in 0..(tx_slots as usize) {
-        free_stack[i] = i as u16;
-    }
-    let tx = TxRing {
-        queue: tx_q,
-        pool: tx_pool,
-        slot_size,
-        free_stack,
-        free_count: tx_slots as usize,
-    };
-
-    transport.set_driver_ok();
-    rx.post_all();
+    let rings = init_virtio_net_rings(ecam, pci, [0x52, 0x54, 0x00, 0x88, 0xB5, 0x01], dma)?;
+    let mac = rings.mac;
+    let ip_mtu = rings.ip_mtu;
+    let rx_irq = rings.rx_irq;
 
     let fabric = L2Fabric {
         pci,
         mac,
         ip_mtu,
-        rx,
-        tx,
+        rx: rings.rx,
+        tx: rings.tx,
         tx_seq: 0,
         tx_frames: 0,
         rx_frames: 0,

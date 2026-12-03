@@ -170,7 +170,7 @@ pub const fn unmapped_pte(page_size: u64) -> u64 {
 
 #[inline]
 pub const fn poisoned_pte() -> u64 {
-    const POISON_ADDR: u64 = 0x2BAD_0000_00;
+    const POISON_ADDR: u64 = 0x002B_AD00_0000;
     PTE_VALID_TRUE
         | (PTE_PCF_PRIVILEGE_RO_NO_ATOMIC_UNCACHED_ACD << 3)
         | (PTE_KIND_GENERIC_MEMORY << 8)

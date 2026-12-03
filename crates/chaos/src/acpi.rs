@@ -73,6 +73,9 @@ impl AcpiTables {
     /// Locate the ACPI RSDP in the UEFI Configuration Table.
     ///
     /// Must be called before `ExitBootServices()`.
+    ///
+    /// # Safety
+    /// `system_table` must point to a valid UEFI `SystemTable` with readable configuration tables.
     pub unsafe fn from_system_table(system_table: *const efi::SystemTable) -> Option<Self> {
         let st = unsafe { &*system_table };
         if st.configuration_table.is_null() {
@@ -135,6 +138,9 @@ impl AcpiTables {
     }
 
     /// Locate a raw ACPI SDT table by its 4-byte ASCII signature (e.g. `*b"MCFG"`, `*b"NFIT"`, `*b"APIC"`).
+    ///
+    /// # Safety
+    /// The ACPI XSDT/RSDT and target SDT tables must remain identity-mapped and readable for `'static`.
     pub unsafe fn find_table(&self, sig: [u8; 4]) -> Option<&'static [u8]> {
         let addr = self
             .xsdt_addr
@@ -170,6 +176,9 @@ pub fn parse_mcfg(table: &[u8]) -> Option<McfgWindow> {
 /// Locate the first PCIe ECAM segment from UEFI's ACPI MCFG table.
 ///
 /// Must be called before `ExitBootServices()`.
+///
+/// # Safety
+/// `system_table` must point to a valid UEFI `SystemTable` whose ACPI tables are readable.
 pub unsafe fn find_mcfg(system_table: *const efi::SystemTable) -> Option<McfgWindow> {
     let tables = unsafe { AcpiTables::from_system_table(system_table) }?;
     let raw = unsafe { tables.find_table(*b"MCFG") }?;

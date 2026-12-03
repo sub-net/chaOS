@@ -61,11 +61,7 @@ unsafe fn exit_boot_services(
 
         let status = unsafe { exit_bs(image_handle, map_key) };
         if status == efi::Status::SUCCESS {
-            let desc_count = if desc_size > 0 {
-                map_size / desc_size
-            } else {
-                0
-            };
+            let desc_count = map_size.checked_div(desc_size).unwrap_or(0);
             #[cfg(any(feature = "alloc", feature = "dma"))]
             let (ram_base, ram_len) = unsafe {
                 find_largest_conventional_region(buf_ptr as *const u8, desc_count, desc_size)
@@ -145,7 +141,10 @@ fn print_banner<M: Module>(mode: &str) {
 }
 
 /// UEFI entry point invoked by `chaos::entry!(MyModule)` on `x86_64-unknown-uefi`.
-pub fn start<M: Module>(
+///
+/// # Safety
+/// Must be invoked once by UEFI firmware with valid `image_handle` and `system_table` pointers.
+pub unsafe fn start<M: Module>(
     image_handle: efi::Handle,
     system_table: *mut efi::SystemTable,
 ) -> efi::Status {
@@ -478,45 +477,47 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
             );
 
             #[cfg(all(feature = "rng", feature = "dma"))]
-            if dev.is_virtio_rng() && !virtio_rng_attached {
-                if crate::rng::attach_virtio_rng(ecam_win, dev, &mut dma) {
-                    virtio_rng_attached = true;
-                    rng = crate::rng::info();
-                    kprintln!(
-                        "[rng]  virtio-rng {:02x}:{:02x}.{} attached (active source={})",
-                        dev.addr.bus,
-                        dev.addr.dev,
-                        dev.addr.func,
-                        rng.source.label(),
-                    );
-                }
+            if dev.is_virtio_rng()
+                && !virtio_rng_attached
+                && crate::rng::attach_virtio_rng(ecam_win, dev, &mut dma)
+            {
+                virtio_rng_attached = true;
+                rng = crate::rng::info();
+                kprintln!(
+                    "[rng]  virtio-rng {:02x}:{:02x}.{} attached (active source={})",
+                    dev.addr.bus,
+                    dev.addr.dev,
+                    dev.addr.func,
+                    rng.source.label(),
+                );
             }
 
             #[cfg(feature = "ivshmem")]
-            if dev.is_ivshmem() && ivshmem.is_none() {
-                if let Some(bar2) = ecam_win.probe_bar(dev.addr, 2) {
-                    ecam_win.enable_mmio_and_bus_master(dev.addr);
-                    #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
-                    unsafe {
-                        let _ = crate::paging::ensure_identity_mapped(bar2.addr, bar2.size);
-                    }
-                    kprintln!(
-                        "[ipc]  ivshmem BAR2={:#018x} size={} MiB (64bit={}, prefetch={})",
-                        bar2.addr,
-                        bar2.size / (1024 * 1024),
-                        bar2.is_64bit,
-                        bar2.prefetchable
-                    );
-                    match unsafe { chaos_ipc::map_layout(bar2.addr as *mut u8, bar2.size as usize) }
-                    {
-                        Ok(layout) => ivshmem = Some(layout),
-                        Err(err) => kprintln!("[ipc]  map_layout failed: {:?}", err),
-                    }
+            if dev.is_ivshmem()
+                && ivshmem.is_none()
+                && let Some(bar2) = ecam_win.probe_bar(dev.addr, 2)
+            {
+                ecam_win.enable_mmio_and_bus_master(dev.addr);
+                #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+                unsafe {
+                    let _ = crate::paging::ensure_identity_mapped(bar2.addr, bar2.size);
+                }
+                kprintln!(
+                    "[ipc]  ivshmem BAR2={:#018x} size={} MiB (64bit={}, prefetch={})",
+                    bar2.addr,
+                    bar2.size / (1024 * 1024),
+                    bar2.is_64bit,
+                    bar2.prefetchable
+                );
+                match unsafe { chaos_ipc::map_layout(bar2.addr as *mut u8, bar2.size as usize) } {
+                    Ok(layout) => ivshmem = Some(layout),
+                    Err(err) => kprintln!("[ipc]  map_layout failed: {:?}", err),
                 }
             }
 
             #[cfg(any(feature = "ipv6", feature = "l2-fabric"))]
             if dev.is_virtio_net() {
+                #[allow(unused_mut)]
                 let mut claimed = false;
                 #[cfg(feature = "ipv6")]
                 if net.is_none() {
@@ -536,11 +537,11 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
             }
 
             #[cfg(all(feature = "pvh", any(feature = "gpu-bmg", feature = "gpu-gb202")))]
-            if dev.is_intel_gpu() || dev.is_nvidia_gpu() {
-                if let Some(bar0) = ecam_win.probe_bar(dev.addr, 0) {
-                    unsafe {
-                        let _ = crate::paging::ensure_identity_mapped(bar0.addr, bar0.size);
-                    }
+            if (dev.is_intel_gpu() || dev.is_nvidia_gpu())
+                && let Some(bar0) = ecam_win.probe_bar(dev.addr, 0)
+            {
+                unsafe {
+                    let _ = crate::paging::ensure_identity_mapped(bar0.addr, bar0.size);
                 }
             }
         });

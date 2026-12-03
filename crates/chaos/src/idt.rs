@@ -391,6 +391,9 @@ unsafe fn lapic_write(reg: u32, val: u32) {
 /// Enable the Local APIC and calibrate its one-shot timer against `now_ns_fn`.
 ///
 /// Must be called after [`init`] and after the monotonic clock is calibrated.
+///
+/// # Safety
+/// Must run in Ring 0 after the IDT is installed and `IA32_APIC_BASE` / LAPIC MMIO is accessible.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn init_lapic_timer(now_ns_fn: fn() -> u64) -> Option<LapicTimerInfo> {
     if !INSTALLED.load(Ordering::Acquire) {

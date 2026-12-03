@@ -49,6 +49,7 @@ gpu-gb202 = ["pci", "dma", "dep:chaos-drv-gb202"]
 gpu-bmg = ["pci", "dma", "dep:chaos-drv-bmg"]
 
 [dependencies]
+chaos-crc32.workspace = true
 chaos-dma = { workspace = true, optional = true }
 chaos-drv-bmg = { workspace = true, optional = true }
 chaos-drv-gb202 = { workspace = true, optional = true }

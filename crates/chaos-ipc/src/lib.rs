@@ -297,6 +297,7 @@ impl ShmLayout {
         GuestState::from_u32(self.header.guest_state.load(Ordering::Acquire))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_gpu_info(
         &self,
         vendor_id: u16,

@@ -471,3 +471,250 @@ impl SplitVirtqueue {
         Some((elem.id as u16, elem.len))
     }
 }
+
+/// Shared VirtIO-net 1.0 RX/TX DMA ring pool used by both `ipv6` (`smoltcp`) and `l2-fabric`.
+#[cfg(any(feature = "ipv6", feature = "l2-fabric"))]
+pub mod net_rings {
+    use chaos_dma::{DmaAllocator, DmaBuf};
+    use chaos_pci::{Ecam, PciDevice};
+
+    use super::{SplitVirtqueue, VirtioPciTransport};
+
+    const VIRTIO_NET_F_MTU: u64 = 1 << 3;
+    const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+    const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
+
+    pub const VIRTIO_NET_HDR_LEN: usize = 12;
+    pub const ETH_HDR_LEN: usize = 14;
+    pub const DEFAULT_IP_MTU: usize = 1500;
+    pub const MAX_IP_MTU: usize = 9000;
+    pub const QUEUE_SIZE: usize = 64;
+
+    /// Compute power-of-two DMA buffer slot size for an IP MTU (2 KiB for 1500, 16 KiB for 9000).
+    pub const fn slot_size_for_mtu(ip_mtu: usize) -> usize {
+        let clamped = if ip_mtu < DEFAULT_IP_MTU {
+            DEFAULT_IP_MTU
+        } else if ip_mtu > MAX_IP_MTU {
+            MAX_IP_MTU
+        } else {
+            ip_mtu
+        };
+        let raw = VIRTIO_NET_HDR_LEN + ETH_HDR_LEN + clamped + 4;
+        let pow2 = raw.next_power_of_two();
+        if pow2 < 2048 { 2048 } else { pow2 }
+    }
+
+    pub struct VirtioNetRxRing {
+        pub queue: SplitVirtqueue,
+        pub pool: DmaBuf,
+        pub slots: u16,
+        pub slot_size: usize,
+        pub defer_notify: bool,
+        pub dirty: bool,
+    }
+
+    impl VirtioNetRxRing {
+        #[inline]
+        pub fn slot_phys(&self, idx: u16) -> u64 {
+            self.pool.phys + (idx as u64) * (self.slot_size as u64)
+        }
+
+        #[inline]
+        pub fn slot_slice(&self, idx: u16) -> &[u8] {
+            let start = (idx as usize) * self.slot_size;
+            &self.pool.as_slice()[start..start + self.slot_size]
+        }
+
+        #[inline]
+        pub fn slot_slice_mut(&mut self, idx: u16) -> &mut [u8] {
+            let start = (idx as usize) * self.slot_size;
+            &mut self.pool.as_mut_slice()[start..start + self.slot_size]
+        }
+
+        pub fn post_all(&mut self) {
+            let len = self.slot_size as u32;
+            for i in 0..self.slots {
+                let phys = self.slot_phys(i);
+                self.queue.push_desc(i, phys, len, true);
+            }
+            self.queue.notify();
+        }
+
+        #[inline]
+        pub fn recycle_no_notify(&mut self, idx: u16) {
+            let phys = self.slot_phys(idx);
+            self.queue.push_desc(idx, phys, self.slot_size as u32, true);
+        }
+
+        #[inline]
+        pub fn recycle(&mut self, idx: u16) {
+            self.recycle_no_notify(idx);
+            if self.defer_notify {
+                self.dirty = true;
+            } else {
+                self.queue.notify();
+            }
+        }
+
+        #[inline]
+        pub fn notify(&self) {
+            self.queue.notify();
+        }
+
+        #[inline]
+        pub fn flush_notify(&mut self) {
+            if self.dirty {
+                self.dirty = false;
+                self.queue.notify();
+            }
+        }
+    }
+
+    pub struct VirtioNetTxRing {
+        pub queue: SplitVirtqueue,
+        pub pool: DmaBuf,
+        pub slot_size: usize,
+        pub free_stack: [u16; QUEUE_SIZE],
+        pub free_count: usize,
+        pub defer_notify: bool,
+        pub dirty: bool,
+    }
+
+    impl VirtioNetTxRing {
+        #[inline]
+        pub fn slot_phys(&self, idx: u16) -> u64 {
+            self.pool.phys + (idx as u64) * (self.slot_size as u64)
+        }
+
+        #[inline]
+        pub fn slot_slice_mut(&mut self, idx: u16) -> &mut [u8] {
+            let start = (idx as usize) * self.slot_size;
+            &mut self.pool.as_mut_slice()[start..start + self.slot_size]
+        }
+
+        #[inline]
+        pub fn push_free(&mut self, id: u16) {
+            if self.free_count < self.free_stack.len() {
+                self.free_stack[self.free_count] = id;
+                self.free_count += 1;
+            }
+        }
+
+        pub fn reclaim(&mut self) {
+            while let Some((id, _len)) = self.queue.poll_used() {
+                self.push_free(id);
+            }
+        }
+
+        #[inline]
+        pub fn pop_free(&mut self) -> Option<u16> {
+            if self.free_count == 0 {
+                self.reclaim();
+                if self.free_count == 0 {
+                    return None;
+                }
+            }
+            self.free_count -= 1;
+            Some(self.free_stack[self.free_count])
+        }
+
+        #[inline]
+        pub fn flush_notify(&mut self) {
+            if self.dirty {
+                self.dirty = false;
+                self.queue.notify();
+            }
+        }
+    }
+
+    pub struct VirtioNetRings {
+        pub mac: [u8; 6],
+        pub ip_mtu: usize,
+        pub slot_size: usize,
+        pub rx_irq: bool,
+        pub rx: VirtioNetRxRing,
+        pub tx: VirtioNetTxRing,
+    }
+
+    /// Probe, negotiate MTU/MAC/MSI-X, allocate DMA pools, and activate a `virtio-net-pci` NIC.
+    pub fn init_virtio_net_rings(
+        ecam: &Ecam,
+        pci: PciDevice,
+        default_mac: [u8; 6],
+        dma: &mut DmaAllocator,
+    ) -> Option<VirtioNetRings> {
+        let mut transport = VirtioPciTransport::from_pci(ecam, pci.addr)?;
+        let device_cfg = transport.device_cfg?;
+        if device_cfg.len() < 6 {
+            return None;
+        }
+
+        let accepted = transport
+            .negotiate_features(VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU)?;
+        let msix_ok = transport.enable_msix(ecam, pci.addr);
+
+        let mut mac = default_mac;
+        if (accepted & VIRTIO_NET_F_MAC) != 0 {
+            for (i, b) in mac.iter_mut().enumerate() {
+                *b = device_cfg.read8(i);
+            }
+        }
+
+        let ip_mtu = if (accepted & VIRTIO_NET_F_MTU) != 0 && device_cfg.len() >= 12 {
+            let dev_mtu = device_cfg.read16(10) as usize;
+            dev_mtu.clamp(DEFAULT_IP_MTU, MAX_IP_MTU)
+        } else {
+            DEFAULT_IP_MTU
+        };
+        let slot_size = slot_size_for_mtu(ip_mtu);
+
+        let rx_q =
+            transport.setup_queue_with_msix(0, QUEUE_SIZE as u16, msix_ok.then_some(0), dma)?;
+        let tx_q = transport.setup_queue_with_msix(1, QUEUE_SIZE as u16, None, dma)?;
+        let rx_irq = rx_q.irq_capable();
+        let rx_slots = rx_q.size().min(QUEUE_SIZE as u16);
+        let tx_slots = tx_q.size().min(QUEUE_SIZE as u16);
+
+        let rx_pool = dma
+            .alloc_zeroed((rx_slots as usize) * slot_size, 4096)
+            .ok()?;
+        let tx_pool = dma
+            .alloc_zeroed((tx_slots as usize) * slot_size, 4096)
+            .ok()?;
+
+        let mut free_stack = [0u16; QUEUE_SIZE];
+        for (i, slot) in free_stack.iter_mut().take(tx_slots as usize).enumerate() {
+            *slot = i as u16;
+        }
+
+        let mut rx = VirtioNetRxRing {
+            queue: rx_q,
+            pool: rx_pool,
+            slots: rx_slots,
+            slot_size,
+            defer_notify: false,
+            dirty: false,
+        };
+        let tx = VirtioNetTxRing {
+            queue: tx_q,
+            pool: tx_pool,
+            slot_size,
+            free_stack,
+            free_count: tx_slots as usize,
+            defer_notify: false,
+            dirty: false,
+        };
+
+        transport.set_driver_ok();
+        rx.post_all();
+
+        Some(VirtioNetRings {
+            mac,
+            ip_mtu,
+            slot_size,
+            rx_irq,
+            rx,
+            tx,
+        })
+    }
+}

@@ -196,6 +196,9 @@ impl NvdimmInventory {
 /// Discover ACPI `NFIT` apertures from UEFI ACPI root tables.
 ///
 /// Must be called before `ExitBootServices()`.
+///
+/// # Safety
+/// `tables` must reference readable, identity-mapped ACPI tables.
 pub unsafe fn discover(tables: &AcpiTables) -> NvdimmInventory {
     let Some(raw) = (unsafe { tables.find_table(*b"NFIT") }) else {
         return NvdimmInventory::empty();
