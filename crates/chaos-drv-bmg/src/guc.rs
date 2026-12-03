@@ -18,6 +18,8 @@ pub const GUC_STATUS: usize = 0x0000_C000;
 pub const GUC_WOPCM_SIZE: usize = 0x0000_C050;
 /// GuC shim control (`GUC_SHIM_CONTROL`).
 pub const GUC_SHIM_CONTROL: usize = 0x0000_C064;
+/// GuC software scratch registers (`SOFT_SCRATCH(n) = 0xC180 + n * 4`, 16 dwords).
+pub const SOFT_SCRATCH_0: usize = 0x0000_C180;
 /// GT power management config (`GT_PM_CONFIG`, enables GuC doorbells).
 pub const GT_PM_CONFIG: usize = 0x0013_816C;
 /// `GT_PM_CONFIG` bit 0: enable GuC doorbell interrupts.
@@ -59,6 +61,10 @@ pub const GUC_WOPCM_UCODE_OFFSET: u32 = 0x2000;
 pub const GGTT_PTE_PRESENT: u64 = 1 << 0;
 /// Default GGTT virtual offset used for staging GuC firmware (1 MiB).
 const GUC_FW_GGTT_OFFSET: u64 = 0x0010_0000;
+/// GGTT virtual offset for minimal GuC log buffer (2 MiB, 16 KiB = 4 pages).
+const GUC_LOG_GGTT_OFFSET: u64 = 0x0020_0000;
+/// GGTT virtual offset for minimal GuC ADS buffer (2.25 MiB, 256 KiB = 64 pages).
+const GUC_ADS_GGTT_OFFSET: u64 = 0x0024_0000;
 /// Default 2 MiB WOPCM partition if unlocked.
 const DEFAULT_GUC_WOPCM_SIZE: u32 = 2 * 1024 * 1024;
 const DEFAULT_GUC_WOPCM_OFFSET: u32 = 0x0008_0000;
@@ -202,6 +208,7 @@ pub fn boot_guc(
     bar0: &MmioRegion,
     dma: &mut DmaAllocator,
     fw: &UcCssView<'_>,
+    device_id: u16,
     vram_bytes: u64,
     log: &mut impl Write,
     max_polls: u32,
@@ -227,9 +234,36 @@ pub fn boot_guc(
     let ctb_g2h = dma
         .alloc_zeroed(PAGE_SIZE * 2, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
+    let log_buf = dma
+        .alloc_zeroed(PAGE_SIZE * 4, PAGE_SIZE)
+        .map_err(GucBootError::Dma)?;
+    let ads_buf = dma
+        .alloc_zeroed(PAGE_SIZE * 64, PAGE_SIZE)
+        .map_err(GucBootError::Dma)?;
 
-    // Map the firmware buffer (CSS header + uCode + trailing RSA signature) into GGTT.
+    // Map firmware (CSS header + uCode + RSA-3072), log buffer, and minimal ADS into GGTT.
     ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys, fw.raw.len())?;
+    ggtt_map_sysmem(bar0, GUC_LOG_GGTT_OFFSET, log_buf.phys, PAGE_SIZE * 4)?;
+    ggtt_map_sysmem(bar0, GUC_ADS_GGTT_OFFSET, ads_buf.phys, PAGE_SIZE * 64)?;
+
+    // Write pre-hwconfig GuC init params into SOFT_SCRATCH(0..15) (xe `guc_init_params`).
+    let log_params = (1u32 << 0) | (1u32 << 1) | ((GUC_LOG_GGTT_OFFSET as u32) & !0xFFF);
+    let debug_params = 1u32 << 6; // GUC_LOG_DISABLED
+    let ads_params = ((GUC_ADS_GGTT_OFFSET >> 12) as u32) << 1;
+    let devid_params = (device_id as u32) << 16;
+    let params: [u32; 14] = [
+        log_params,   // GUC_CTL_LOG_PARAMS (0)
+        0,            // GUC_CTL_WA (1)
+        0,            // GUC_CTL_FEATURE (2)
+        debug_params, // GUC_CTL_DEBUG (3)
+        ads_params,   // GUC_CTL_ADS (4)
+        devid_params, // GUC_CTL_DEVID (5)
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    bar0.write32(SOFT_SCRATCH_0, 0);
+    for (i, val) in params.iter().enumerate() {
+        bar0.write32(SOFT_SCRATCH_0 + (1 + i) * 4, *val);
+    }
 
     // Program GUC_SHIM_CONTROL and GT_PM_CONFIG before starting GuC DMA (xe `guc_prepare_xfer`).
     bar0.write32(GUC_SHIM_CONTROL, GUC_SHIM_CONTROL_XE2);
