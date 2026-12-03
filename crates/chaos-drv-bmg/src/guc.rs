@@ -237,9 +237,33 @@ pub fn boot_guc(
     let log_buf = dma
         .alloc_zeroed(PAGE_SIZE * 4, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
-    let ads_buf = dma
+    let mut ads_buf = dma
         .alloc_zeroed(PAGE_SIZE * 64, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
+
+    // Populate minimal pre-hwconfig GuC Additional Data Struct (ADS) in `ads_buf`
+    // (mirrors Linux drm/xe `xe_guc_ads_populate_minimal`):
+    //   +0x0000: struct guc_ads (reg_state_list[16][32] = 0x1000B, then GGTT pointers)
+    //   +0x2000: struct guc_policies (dpc_promote_time=500000, is_valid=1, max_num_wi=15)
+    //   +0x3000: struct guc_gt_system_info (mapping_table[16][32] = 32 invalid sentinel)
+    //   +0x4000: 240 KiB zeroed GuC private_data region
+    {
+        const ADS_POLICIES_OFF: usize = 0x2000;
+        const ADS_SYSINFO_OFF: usize = 0x3000;
+        const ADS_PRIVATE_OFF: usize = 0x4000;
+        let ads_slice = ads_buf.as_mut_slice();
+        let wr32 = |buf: &mut [u8], off: usize, val: u32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let base = GUC_ADS_GGTT_OFFSET as u32;
+        wr32(ads_slice, 0x1004, base + ADS_POLICIES_OFF as u32); // ads.scheduler_policies
+        wr32(ads_slice, 0x1008, base + ADS_SYSINFO_OFF as u32); // ads.gt_system_info
+        wr32(ads_slice, 0x1094, base + ADS_PRIVATE_OFF as u32); // ads.private_data
+        wr32(ads_slice, ADS_POLICIES_OFF + 0x40, 500_000); // policies.dpc_promote_time
+        wr32(ads_slice, ADS_POLICIES_OFF + 0x44, 1); // policies.is_valid
+        wr32(ads_slice, ADS_POLICIES_OFF + 0x48, 15); // policies.max_num_work_items
+        ads_slice[ADS_SYSINFO_OFF..ADS_SYSINFO_OFF + 512].fill(32); // GUC_MAX_INSTANCES_PER_CLASS
+    }
 
     // Map firmware (CSS header + uCode + RSA-3072), log buffer, and minimal ADS into GGTT.
     ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys, fw.raw.len())?;
