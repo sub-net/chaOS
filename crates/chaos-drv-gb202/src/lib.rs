@@ -7,7 +7,10 @@
 //! MCTP/NVDM Chain-of-Trust boot, GSP-RM MSGQ v2.0 RPC, and LIBOS log ring
 //! streaming.
 
+pub mod channel;
 pub mod firmware;
 pub mod fsp;
 pub mod gpu;
 pub mod gsp;
+pub mod mmu_v3;
+pub mod sequencer;

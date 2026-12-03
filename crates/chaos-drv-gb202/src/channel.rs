@@ -1,0 +1,258 @@
+//! Blackwell (`GB202`) GPFIFO entries, Copy Engine (`0xCAB5`) / Host (`0xCA6F`)
+//! pushbuffer encoders, and `HOPPER_USERMODE_A` (`0xC661`) BAR0 doorbell helper.
+//!
+//! Ported from MIT-licensed `nvdriver` (Copyright (c) 2026 QuixiAI / Eric Hartford).
+
+use core::sync::atomic::{Ordering, fence};
+
+use chaos_pci::MmioRegion;
+
+use crate::gpu::NV_USERMODE_BAR0_BASE;
+
+/// Standard NVIDIA pushbuffer subchannel assignments.
+pub const SUBCH_HOST: u32 = 0;
+pub const SUBCH_3D: u32 = 0;
+pub const SUBCH_COMPUTE: u32 = 1;
+pub const SUBCH_COPY_ENGINE: u32 = 4;
+pub const SUBCH_SW: u32 = 5;
+
+/// `NVB06F_DMA_SEC_OP_*` secondary opcodes in bits `[31:29]`.
+pub const DMA_SEC_OP_INC_METHOD: u32 = 1 << 29;
+pub const DMA_SEC_OP_NON_INC_METHOD: u32 = 3 << 29;
+pub const DMA_SEC_OP_IMMD_DATA_METHOD: u32 = 4 << 29;
+pub const DMA_SEC_OP_ONE_INC: u32 = 5 << 29;
+
+/// Common `SET_OBJECT` method byte offset (binds a class ID to a subchannel).
+pub const METHOD_SET_OBJECT: u32 = 0x0000;
+
+/// Copy Engine (`0xC3B5`..`0xCAB5`) DMA method offsets.
+pub const CE_LAUNCH_DMA: u32 = 0x300;
+pub const CE_OFFSET_IN_UPPER: u32 = 0x400;
+pub const CE_OFFSET_IN_LOWER: u32 = 0x404;
+pub const CE_OFFSET_OUT_UPPER: u32 = 0x408;
+pub const CE_OFFSET_OUT_LOWER: u32 = 0x40C;
+pub const CE_LINE_LENGTH_IN: u32 = 0x418;
+pub const CE_SET_REMAP_CONST_A: u32 = 0x700;
+pub const CE_SET_REMAP_COMPONENTS: u32 = 0x708;
+
+/// Pipelined single-line pitch-to-pitch memcopy with flush.
+pub const CE_LAUNCH_MEMCOPY_PIPELINED: u32 = 0x0000_0185;
+/// Pipelined pitch memset using `SET_REMAP_CONST_A`.
+pub const CE_LAUNCH_MEMSET_REMAP: u32 = 0x0000_0585;
+
+/// Host GPFIFO (`0xC46F`..`0xCA6F`) 64-bit semaphore method offsets.
+pub const HOST_SEM_ADDR_LO: u32 = 0x5C;
+pub const HOST_SEM_ADDR_HI: u32 = 0x60;
+pub const HOST_SEM_PAYLOAD_LO: u32 = 0x64;
+pub const HOST_SEM_PAYLOAD_HI: u32 = 0x68;
+pub const HOST_SEM_EXECUTE: u32 = 0x6C;
+
+/// `OPERATION_RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_64BIT | TIMESTAMP_DIS`.
+pub const HOST_SEM_RELEASE_WFI_64BIT: u32 = 0x0110_0001;
+
+/// Usermode BAR0 register offsets relative to `NV_USERMODE_BAR0_BASE` (`0x00BB_0000`).
+pub const NV_USERMODE_TIME_0: usize = 0x80;
+pub const NV_USERMODE_TIME_1: usize = 0x84;
+pub const NV_USERMODE_NOTIFY_CHANNEL_PENDING: usize = 0x90;
+
+/// `UVM_METHOD_INC(subch, address, count)`.
+#[inline]
+pub const fn method_inc(subch: u32, address: u32, count: u32) -> u32 {
+    DMA_SEC_OP_INC_METHOD
+        | ((count & 0x1FFF) << 16)
+        | ((subch & 0x7) << 13)
+        | ((address >> 2) & 0x0FFF)
+}
+
+/// `UVM_METHOD_NONINC(subch, address, count)`.
+#[inline]
+pub const fn method_noninc(subch: u32, address: u32, count: u32) -> u32 {
+    DMA_SEC_OP_NON_INC_METHOD
+        | ((count & 0x1FFF) << 16)
+        | ((subch & 0x7) << 13)
+        | ((address >> 2) & 0x0FFF)
+}
+
+/// `NVB06F_DMA_SEC_OP_IMMD_DATA_METHOD`.
+#[inline]
+pub const fn method_immd(subch: u32, address: u32, immd_val: u32) -> u32 {
+    DMA_SEC_OP_IMMD_DATA_METHOD
+        | ((immd_val & 0x1FFF) << 16)
+        | ((subch & 0x7) << 13)
+        | ((address >> 2) & 0x0FFF)
+}
+
+/// Encode one 64-bit Hopper/Blackwell GPFIFO entry (`[low, high]`).
+///
+/// Hopper/Blackwell requires 4-byte aligned `gpu_va` and `bytes` within a single
+/// 1 TiB `segment_base` (bits `[63:40]`). Returns `None` if alignment or bounds fail.
+#[inline]
+pub const fn encode_gp_entry(
+    gpu_va: u64,
+    bytes: u32,
+    wait: bool,
+    segment_base: u64,
+) -> Option<[u32; 2]> {
+    if (gpu_va & 3) != 0 || (bytes & 3) != 0 || bytes == 0 {
+        return None;
+    }
+    let seg_mask = !((1u64 << 40) - 1);
+    let end = match gpu_va.checked_add(bytes as u64 - 1) {
+        Some(v) => v,
+        None => return None,
+    };
+    if (gpu_va & seg_mask) != (segment_base & seg_mask)
+        || (end & seg_mask) != (segment_base & seg_mask)
+    {
+        return None;
+    }
+    let low = (gpu_va as u32) & !3;
+    let high = (((gpu_va >> 32) as u32) & 0xFF)
+        | ((bytes >> 2) << 10)
+        | if wait { 1 << 31 } else { 0 };
+    Some([low, high])
+}
+
+/// Fixed-capacity `no_std` GPU command pushbuffer builder.
+pub struct PushBuffer<const N: usize> {
+    words: [u32; N],
+    len: usize,
+}
+
+impl<const N: usize> Default for PushBuffer<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> PushBuffer<N> {
+    pub const fn new() -> Self {
+        Self {
+            words: [0; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn len_words(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> u32 {
+        (self.len * 4) as u32
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.words[..self.len]
+    }
+
+    #[inline]
+    pub fn push_word(&mut self, word: u32) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.words[self.len] = word;
+        self.len += 1;
+        true
+    }
+
+    /// Emit `SET_OBJECT` binding `class_id` (e.g. `0xCAB5` or `0xCEC0`) on `subch`.
+    pub fn push_set_object(&mut self, subch: u32, class_id: u32) -> bool {
+        if N.saturating_sub(self.len) < 2 {
+            return false;
+        }
+        self.push_word(method_inc(subch, METHOD_SET_OBJECT, 1));
+        self.push_word(class_id);
+        true
+    }
+
+    /// Emit a contiguous pitch-to-pitch Copy Engine (`0xCAB5`) DMA memcopy.
+    pub fn push_ce_memcopy(&mut self, dst: u64, src: u64, len_bytes: u32) -> bool {
+        if N.saturating_sub(self.len) < 9 {
+            return false;
+        }
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_OFFSET_IN_UPPER, 4));
+        self.push_word((src >> 32) as u32);
+        self.push_word(src as u32);
+        self.push_word((dst >> 32) as u32);
+        self.push_word(dst as u32);
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_LINE_LENGTH_IN, 1));
+        self.push_word(len_bytes);
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_LAUNCH_DMA, 1));
+        self.push_word(CE_LAUNCH_MEMCOPY_PIPELINED);
+        true
+    }
+
+    /// Emit a Host (`0xCA6F`) 64-bit WFI semaphore release to `gpu_va`.
+    pub fn push_host_semaphore_release64(&mut self, gpu_va: u64, payload: u64) -> bool {
+        if N.saturating_sub(self.len) < 6 {
+            return false;
+        }
+        self.push_word(method_inc(SUBCH_HOST, HOST_SEM_ADDR_LO, 5));
+        self.push_word(gpu_va as u32);
+        self.push_word((gpu_va >> 32) as u32);
+        self.push_word(payload as u32);
+        self.push_word((payload >> 32) as u32);
+        self.push_word(HOST_SEM_RELEASE_WFI_64BIT);
+        true
+    }
+}
+
+/// Compute the 32-bit doorbell token written to `NV_USERMODE_NOTIFY_CHANNEL_PENDING`.
+#[inline]
+pub const fn work_submit_token(runlist_id: u16, chid: u16) -> u32 {
+    ((runlist_id as u32) << 16) | ((chid as u32) & 0x0FFF)
+}
+
+/// Read the GPU monotonic nanosecond timer (`PTIMER`) from `BAR0 + 0x00BB_0080/84`
+/// with wrap-safe hi/lo/hi sampling.
+#[inline]
+pub fn read_gpu_time_ns(bar0: &MmioRegion) -> u64 {
+    loop {
+        let hi1 = bar0.read32(NV_USERMODE_BAR0_BASE + NV_USERMODE_TIME_1);
+        let lo = bar0.read32(NV_USERMODE_BAR0_BASE + NV_USERMODE_TIME_0);
+        let hi2 = bar0.read32(NV_USERMODE_BAR0_BASE + NV_USERMODE_TIME_1);
+        if hi1 == hi2 {
+            return ((hi1 as u64) << 32) | (lo as u64);
+        }
+    }
+}
+
+/// Ring the `HOPPER_USERMODE_A` channel doorbell after updating `USERD.GP_PUT`.
+#[inline]
+pub fn ring_channel_doorbell(bar0: &MmioRegion, token: u32) {
+    fence(Ordering::Release);
+    bar0.write32(NV_USERMODE_BAR0_BASE + NV_USERMODE_NOTIFY_CHANNEL_PENDING, token);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::classes;
+
+    #[test]
+    fn pushbuffer_and_gp_entry_encode_blackwell_methods() {
+        let mut pb = PushBuffer::<32>::new();
+        assert!(pb.push_set_object(SUBCH_COPY_ENGINE, classes::BLACKWELL_DMA_COPY_B));
+        assert!(pb.push_ce_memcopy(0x1_0000_2000, 0x1_0000_1000, 4096));
+        assert!(pb.push_host_semaphore_release64(0x1_0000_0000, 0xCAFE_BABE_1234_5678));
+        assert_eq!(pb.len_words(), 2 + 9 + 6);
+        assert_eq!(pb.as_slice()[0], 0x2001_8000);
+        assert_eq!(pb.as_slice()[1], 0xCAB5);
+        assert_eq!(pb.as_slice()[2], method_inc(SUBCH_COPY_ENGINE, CE_OFFSET_IN_UPPER, 4));
+        assert_eq!(pb.as_slice()[10], CE_LAUNCH_MEMCOPY_PIPELINED);
+        assert_eq!(pb.as_slice()[16], HOST_SEM_RELEASE_WFI_64BIT);
+
+        let gp = encode_gp_entry(0x0000_0001_0000_1000, pb.len_bytes(), false, 0).unwrap();
+        assert_eq!(gp[0], 0x0000_1000);
+        assert_eq!(gp[1], 0x01 | ((pb.len_words() as u32) << 10));
+        assert_eq!(work_submit_token(2, 5), 0x0002_0005);
+    }
+}
