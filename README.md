@@ -23,6 +23,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 | `ivshmem` | no | QEMU `ivshmem-plain` discovery and lock-free SPSC IPC (`chaos-ipc`) |
 | `ipv6` | no | VirtIO-net 1.0 RX/TX virtqueues (MTU 1500..=9000) over `chaos-dma` + `smoltcp` IPv6 (EUI-64, static CIDR / NDP / SLAAC, plain TCP) |
 | `udp` | no | Opt-in IPv6 UDP sockets (`smoltcp/socket-udp`) for QUIC, DNS, or custom UDP game netcode |
+| `nfsv3` | no | Pure-Rust IPv6 TCP NFSv3 client (`chaos-nfsv3`: RPCBIND v3 `tcp6`, MOUNT v3, privileged ports `< 1024`, symlink-aware `lookup_path`, `READDIRPLUS`, and pipelined `stream_file` for multi-GiB LLM weight loading) |
 | `l2-fabric` | no | Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType `0x88B5`, CRC32, MTU 1500..=9000, up to 8,980 B/frame) for dedicated switch-ASIC L2 VLAN replication/RPC |
 | `virtio-pmem` | no | `virtio-pmem` zero-copy mapped `&'static [u8]` host aperture driver |
 | `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, LIBOS logs) |
@@ -79,6 +80,7 @@ On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,fla
 - `crates/chaos-dma` — `no_std` physical DMA allocator and Radix-3 page-table builder.
 - `crates/chaos-drv-gb202` — clean-room MIT NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
 - `crates/chaos-drv-bmg` — clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (no proprietary firmware committed).
+- `crates/chaos-nfsv3` — pure `no_std` + `alloc` ONC-RPC v2, RPCBIND v3/v4, MOUNT v3, and pipelined NFSv3 client.
 
 ## Test Feature Combinations & Live QEMU Proofs
 

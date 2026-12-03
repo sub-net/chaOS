@@ -28,6 +28,7 @@ dependencies = [
  "chaos-drv-bmg",
  "chaos-drv-gb202",
  "chaos-ipc",
+ "chaos-nfsv3",
  "chaos-pci",
  "linked_list_allocator",
  "r-efi",
@@ -56,6 +57,10 @@ dependencies = [
 
 [[package]]
 name = "chaos-ipc"
+version = "0.1.0"
+
+[[package]]
+name = "chaos-nfsv3"
 version = "0.1.0"
 
 [[package]]

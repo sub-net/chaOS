@@ -1,0 +1,8 @@
+[package]
+name = "chaos-nfsv3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure no_std + alloc ONC-RPC v2, RPCBIND v3/v4, MOUNT v3, and NFSv3 client for chaOS"
+
+[dependencies]

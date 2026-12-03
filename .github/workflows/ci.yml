@@ -30,9 +30,9 @@ jobs:
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-gb202"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-bmg"
-          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,virtio-pmem,ipv6,udp"
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,virtio-pmem,ipv6,udp,nfsv3"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --all-features
-          cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6,udp,l2-fabric"
+          cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,alloc,time,rng,idt,nvdimm,smp,pci,dma,ivshmem,virtio-pmem,ipv6,udp,nfsv3,l2-fabric"
           cargo check -p chaos --locked --target x86_64-unknown-none --no-default-features --features "serial,acpi,pvh,idt,pci,dma,l2-fabric"
 
       - name: Install QEMU and OVMF
@@ -51,3 +51,6 @@ jobs:
 
       - name: Run live QEMU PVH zero-IP L2 blobd example (0x88B5 MTU 9000 + hot-append virtio-pmem)
         run: ./scripts/qemu-l2-blobd-example.sh
+
+      - name: Run live QEMU PVH IPv6 NFSv3 proof (RPCBIND v3 + MOUNT v3 + pipelined 4 MiB shard)
+        run: ./scripts/qemu-nfsv3-proof.sh

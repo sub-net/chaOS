@@ -24,6 +24,8 @@ pub mod idt;
 pub mod ipv6;
 #[cfg(feature = "l2-fabric")]
 pub mod l2;
+#[cfg(feature = "nfsv3")]
+pub mod nfsv3;
 #[cfg(feature = "nvdimm")]
 pub mod nvdimm;
 #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
@@ -76,6 +78,7 @@ pub mod features {
     pub const IVSHMEM: bool = cfg!(feature = "ivshmem");
     pub const IPV6: bool = cfg!(feature = "ipv6");
     pub const UDP: bool = cfg!(feature = "udp");
+    pub const NFSV3: bool = cfg!(feature = "nfsv3");
     pub const L2_FABRIC: bool = cfg!(feature = "l2-fabric");
     pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
     pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
@@ -89,7 +92,7 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} l2={} pmem={} gb202={} bmg={}",
+                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} nfsv3={} l2={} pmem={} gb202={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
                 yn(PVH),
@@ -105,6 +108,7 @@ pub mod features {
                 yn(IVSHMEM),
                 yn(IPV6),
                 yn(UDP),
+                yn(NFSV3),
                 yn(L2_FABRIC),
                 yn(VIRTIO_PMEM),
                 yn(GPU_GB202),
@@ -265,6 +269,11 @@ mod tests {
             "ipv6=off"
         }));
         assert!(s.contains(if features::UDP { "udp=on" } else { "udp=off" }));
+        assert!(s.contains(if features::NFSV3 {
+            "nfsv3=on"
+        } else {
+            "nfsv3=off"
+        }));
         assert!(s.contains(if features::GPU_GB202 {
             "gb202=on"
         } else {

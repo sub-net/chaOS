@@ -37,6 +37,8 @@ ivshmem = ["pci", "dep:chaos-ipc"]
 ipv6 = ["pci", "dma", "time", "rng", "dep:smoltcp"]
 # Opt-in IPv6 UDP sockets (for QUIC / DNS / custom UDP game netcode)
 udp = ["ipv6", "smoltcp/socket-udp"]
+# Pure-Rust IPv6 TCP NFSv3 client (RPCBIND v3, MOUNT v3, pipelined NFS v3 reads for LLM weight loading)
+nfsv3 = ["ipv6", "alloc", "dep:chaos-nfsv3"]
 # Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType 0x88B5, MTU up to 9000)
 l2-fabric = ["pci", "dma"]
 # virtio-pmem zero-copy mapped &'static [u8] host aperture driver
@@ -51,6 +53,7 @@ chaos-dma = { workspace = true, optional = true }
 chaos-drv-bmg = { workspace = true, optional = true }
 chaos-drv-gb202 = { workspace = true, optional = true }
 chaos-ipc = { workspace = true, optional = true }
+chaos-nfsv3 = { workspace = true, optional = true }
 chaos-pci = { workspace = true, optional = true }
 linked_list_allocator = { workspace = true, optional = true }
 r-efi.workspace = true
@@ -71,3 +74,7 @@ required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "nv
 [[example]]
 name = "l2_blobd"
 required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "virtio-pmem", "l2-fabric"]
+
+[[example]]
+name = "nfsv3_smoke"
+required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "ipv6", "nfsv3"]
