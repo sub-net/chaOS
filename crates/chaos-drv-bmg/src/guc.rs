@@ -18,7 +18,14 @@ pub const GUC_STATUS: usize = 0x0000_C000;
 pub const GUC_WOPCM_SIZE: usize = 0x0000_C050;
 /// GuC shim control (`GUC_SHIM_CONTROL`).
 pub const GUC_SHIM_CONTROL: usize = 0x0000_C064;
-/// RSA signature scratch registers (`UOS_RSA_SCRATCH_0`, 64 dwords = 256 bytes).
+/// GT power management config (`GT_PM_CONFIG`, enables GuC doorbells).
+pub const GT_PM_CONFIG: usize = 0x0013_816C;
+/// `GT_PM_CONFIG` bit 0: enable GuC doorbell interrupts.
+pub const GT_DOORBELL_ENABLE: u32 = 1 << 0;
+/// `GUC_SHIM_CONTROL` flags for Xe2 (Battlemage): read caches + MIA clock gating + UC MOCS index 3.
+pub const GUC_SHIM_CONTROL_XE2: u32 =
+    (1 << 1) | (1 << 9) | (1 << 10) | (1 << 15) | (3 << 24);
+/// RSA signature scratch registers (`UOS_RSA_SCRATCH_0`, 64 dwords = 256 bytes, or GGTT addr if RSA > 256B).
 pub const UOS_RSA_SCRATCH_0: usize = 0x0000_C200;
 /// GuC DMA source GGTT address low/high (`DMA_ADDR_0_LOW` / `DMA_ADDR_0_HIGH`).
 pub const DMA_ADDR_0_LOW: usize = 0x0000_C300;
@@ -44,8 +51,10 @@ pub const UOS_MOVE: u32 = 1 << 4;
 /// Masked register write enabling both `UOS_MOVE` and `START_DMA` (`0x0011_0011`).
 pub const DMA_CTRL_UOS_START: u32 = masked_bit_enable(UOS_MOVE | START_DMA);
 
-/// `GUC_STATUS` microkernel status value indicating GuC reached READY.
-pub const GS_UKERNEL_READY: u8 = 0x0F;
+/// `GUC_STATUS` microkernel status value indicating GuC reached READY (`XE_GUC_LOAD_STATUS_READY`).
+pub const GS_UKERNEL_READY: u8 = 0xF0;
+/// WOPCM destination offset for GuC uCode (8 KiB reserved below for stack).
+pub const GUC_WOPCM_UCODE_OFFSET: u32 = 0x2000;
 /// GGTT PTE valid/present bit (`XE_PAGE_PRESENT`).
 pub const GGTT_PTE_PRESENT: u64 = 1 << 0;
 /// Default GGTT virtual offset used for staging GuC firmware (1 MiB).
@@ -81,9 +90,9 @@ impl GucDiagnostics {
         Self {
             raw_status,
             bootrom_status: ((raw_status >> 1) & 0x7F) as u8,
-            ukernel_status: ((raw_status >> 12) & 0x0F) as u8,
+            ukernel_status: ((raw_status >> 8) & 0xFF) as u8,
             mia_core_state: ((raw_status >> 16) & 0x07) as u8,
-            authenticated: (raw_status & (1 << 30)) != 0,
+            authenticated: ((raw_status >> 30) & 0x03) == 0x02,
             wopcm_size_reg,
             wopcm_offset_reg,
         }
@@ -91,6 +100,19 @@ impl GucDiagnostics {
 
     pub fn is_ready(&self) -> bool {
         self.ukernel_status == GS_UKERNEL_READY
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        let auth_bad = ((self.raw_status >> 30) & 0x03) == 0x01;
+        let bootrom_err = matches!(
+            self.bootrom_status,
+            0x13 | 0x2B | 0x50 | 0x73 | 0x74 | 0x75 | 0x77 | 0x79 | 0x7A | 0x7E
+        );
+        let ukernel_err = matches!(
+            self.ukernel_status,
+            0x02 | 0x03 | 0x04 | 0x07 | 0x08 | 0x60 | 0x70..=0x76
+        );
+        auth_bad || bootrom_err || ukernel_err
     }
 }
 
@@ -206,14 +228,24 @@ pub fn boot_guc(
         .alloc_zeroed(PAGE_SIZE * 2, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
 
-    // Map the firmware buffer into GGTT so GuC DMA engine can fetch it.
+    // Map the firmware buffer (CSS header + uCode + trailing RSA signature) into GGTT.
     ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys, fw.raw.len())?;
 
-    // Upload RSA signature (up to 64 dwords = 256 bytes) to UOS_RSA_SCRATCH.
-    let sig = fw.rsa_signature();
-    for (idx, chunk) in sig.as_chunks::<4>().0.iter().take(64).enumerate() {
-        let word = u32::from_le_bytes(*chunk);
-        bar0.write32(UOS_RSA_SCRATCH_0 + idx * 4, word);
+    // Program GUC_SHIM_CONTROL and GT_PM_CONFIG before starting GuC DMA (xe `guc_prepare_xfer`).
+    bar0.write32(GUC_SHIM_CONTROL, GUC_SHIM_CONTROL_XE2);
+    bar0.write32(GT_PM_CONFIG, GT_DOORBELL_ENABLE);
+
+    // Transfer RSA signature: for RSA-3072 (>256B, Xe2/BMG), write its GGTT address to
+    // UOS_RSA_SCRATCH_0; for legacy RSA-2048 (<=256B), copy dwords into UOS_RSA_SCRATCH[0..64].
+    if fw.rsa_bytes > 256 {
+        let rsa_ggtt_addr = (GUC_FW_GGTT_OFFSET + fw.rsa_sig_offset as u64) as u32;
+        bar0.write32(UOS_RSA_SCRATCH_0, rsa_ggtt_addr);
+    } else {
+        let sig = fw.rsa_signature();
+        for (idx, chunk) in sig.as_chunks::<4>().0.iter().take(64).enumerate() {
+            let word = u32::from_le_bytes(*chunk);
+            bar0.write32(UOS_RSA_SCRATCH_0 + idx * 4, word);
+        }
     }
 
     // Program WOPCM partition only if not already locked by firmware/BIOS.
@@ -224,12 +256,16 @@ pub fn boot_guc(
         bar0.write32(DMA_GUC_WOPCM_OFFSET, DEFAULT_GUC_WOPCM_OFFSET | 1);
     }
 
-    // Program GuC DMA source (GGTT) -> destination (WOPCM) and start uOS copy.
+    // Program GuC DMA source (GGTT) -> destination (WOPCM @ 0x2000) and copy CSS header + uCode.
+    let dma_copy_len = fw.header_bytes.saturating_add(fw.ucode_size) as u32;
     bar0.write32(DMA_ADDR_0_LOW, GUC_FW_GGTT_OFFSET as u32);
-    bar0.write32(DMA_ADDR_0_HIGH, (GUC_FW_GGTT_OFFSET >> 32) as u32);
-    bar0.write32(DMA_ADDR_1_LOW, 0);
+    bar0.write32(
+        DMA_ADDR_0_HIGH,
+        ((GUC_FW_GGTT_OFFSET >> 32) as u32) | DMA_ADDRESS_SPACE_GTT,
+    );
+    bar0.write32(DMA_ADDR_1_LOW, GUC_WOPCM_UCODE_OFFSET);
     bar0.write32(DMA_ADDR_1_HIGH, DMA_ADDRESS_SPACE_WOPCM);
-    bar0.write32(DMA_COPY_SIZE, fw.raw.len() as u32);
+    bar0.write32(DMA_COPY_SIZE, dma_copy_len);
     bar0.write32(DMA_CTRL, DMA_CTRL_UOS_START);
 
     let mut dma_done = false;
@@ -240,6 +276,8 @@ pub fn boot_guc(
         }
         core::hint::spin_loop();
     }
+    // Clear UOS_MOVE bit once DMA completes (masked disable).
+    bar0.write32(DMA_CTRL, UOS_MOVE << 16);
     if !dma_done {
         let _ = forcewake::release(bar0, ForcewakeDomain::Gt, 10_000);
         return Err(GucBootError::DmaTimeout);
@@ -264,6 +302,9 @@ pub fn boot_guc(
                 status: last_diag,
             });
         }
+        if last_diag.is_fatal() {
+            break;
+        }
         core::hint::spin_loop();
     }
 
@@ -283,8 +324,8 @@ mod tests {
         assert_eq!(DMA_ADDRESS_SPACE_WOPCM, 0x0007_0000);
         assert_eq!(ggtt_sysmem_pte(0x0178_1000), 0x0178_1001);
 
-        // ukernel=0xF (READY), bootrom=0x58, auth=1
-        let raw = (1u32 << 30) | (0x0Fu32 << 12) | (0x58u32 << 1);
+        // ukernel=0xF0 (READY), bootrom=0x76 (JUMP_PASSED), auth=2 (GOOD)
+        let raw = (2u32 << 30) | (0xF0u32 << 8) | (0x76u32 << 1);
         let d = GucDiagnostics::decode(
             raw,
             DEFAULT_GUC_WOPCM_SIZE | 1,
@@ -292,7 +333,8 @@ mod tests {
         );
         assert!(d.is_ready());
         assert!(d.authenticated);
-        assert_eq!(d.bootrom_status, 0x58);
+        assert!(!d.is_fatal());
+        assert_eq!(d.bootrom_status, 0x76);
         assert_eq!(d.ukernel_status, GS_UKERNEL_READY);
     }
 }
