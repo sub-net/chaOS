@@ -41,14 +41,23 @@ pub const VRAM_ARENA_VA_BASE: u64 = 0x0000_0010_0000_0000;
 
 /// Sysmem DMA bounce buffer size for Copy Engine host <-> VRAM transfers (8 MiB).
 pub const CE_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum chained kernels per compute batch submission (40-layer Qwen4 = ~1,162 QMDs).
+/// Maximum chained kernels across all pre-recorded compute graphs in one session.
 pub const MAX_BATCH_QMDS: usize = 2048;
 /// Stride per QMD v5.0 slot (384 B descriptor, 256 B hardware alignment -> 512 B stride).
 pub const QMD_STRIDE: usize = 512;
 /// Stride per constant-buffer `c[0x0]` slot (1 KiB, 64 B hardware alignment).
 pub const CB0_STRIDE: usize = 1024;
-/// Compute pushbuffer capacity in bytes (64 KiB = 16,384 u32 words).
+/// Compute pushbuffer capacity in bytes (64 KiB = 16,384 u32 words; last 64 B reserved for tail WFI sem).
 pub const COMPUTE_PB_BYTES: usize = 64 * 1024;
+const COMPUTE_PB_USABLE_WORDS: usize = (COMPUTE_PB_BYTES - 64) / 4;
+const COMPUTE_PB_SEM_OFF: usize = COMPUTE_PB_BYTES - 64;
+
+/// Handle to one pre-recorded pushbuffer slice inside `BlackwellRuntime`'s command arena.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GraphSlice {
+    pub pb_offset: usize,
+    pub pb_bytes: u32,
+}
 /// GPFIFO entries per channel (must be power of two; 1024 * 8 B = 8 KiB).
 pub const GPFIFO_ENTRIES: u32 = 1024;
 /// GPFIFO byte size.
@@ -1098,17 +1107,129 @@ impl BlackwellRuntime {
         Err(ExecError::SemaphoreTimeout { got, want: seq })
     }
 
-    /// Reset the compute pushbuffer and QMD/CB0 slot cursors for a fresh kernel batch.
+    /// Reset the compute pushbuffer and QMD/CB0 slot cursors for a fresh recording pass.
     pub fn begin_compute_batch(&mut self) {
         self.batch_pb_words = 0;
         self.batch_qmd_count = 0;
         self.batch_sem_word_idx = None;
     }
 
+    /// Mark the start of a reusable [`GraphSlice`] inside the current recording arena.
+    #[inline]
+    pub fn begin_graph_slice(&self) -> usize {
+        self.batch_pb_words * 4
+    }
+
+    /// Finalize a [`GraphSlice`] started at `start_pb_offset`.
+    #[inline]
+    pub fn end_graph_slice(&self, start_pb_offset: usize) -> GraphSlice {
+        let cur = self.batch_pb_words * 4;
+        GraphSlice {
+            pb_offset: start_pb_offset,
+            pb_bytes: (cur - start_pb_offset) as u32,
+        }
+    }
+
+    /// Upload all recorded QMD and CB0 descriptors ONCE into GDDR7 VRAM so subsequent
+    /// [`Self::submit_slices_and_wait`] replays hit L2 with zero PCIe QMD/CB0 fetches.
+    pub fn sync_graphs_to_vram(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<(), ExecError> {
+        if self.batch_qmd_count > 0 {
+            let qmd_bytes = self.batch_qmd_count * QMD_STRIDE;
+            let cb0_bytes = self.batch_qmd_count * CB0_STRIDE;
+            let qmd_src = unsafe {
+                core::slice::from_raw_parts(self.qmd_ring.ptr as *const u8, qmd_bytes)
+            };
+            let cb0_src = unsafe {
+                core::slice::from_raw_parts(self.cb0_ring.ptr as *const u8, cb0_bytes)
+            };
+            self.upload_vram_dma(bar0, bar1, VA_VRAM_QMD_RING, qmd_src)?;
+            self.upload_vram_dma(bar0, bar1, VA_VRAM_CB0_RING, cb0_src)?;
+        }
+        Ok(())
+    }
+
+    /// Submit one or more pre-recorded [`GraphSlice`] segments plus a trailing 64-bit WFI
+    /// host semaphore release in a single Blackwell doorbell ring, returning GPU elapsed ns.
+    pub fn submit_slices_and_wait(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slices: &[GraphSlice],
+        max_polls: u32,
+    ) -> Result<u64, ExecError> {
+        self.gr_seq = self.gr_seq.wrapping_add(1);
+        let seq = self.gr_seq;
+
+        // Write trailing 64-bit WFI semaphore pushbuffer at the reserved tail of `gr_pb`.
+        let sem_words = [
+            method_inc(SUBCH_HOST, HOST_SEM_ADDR_LO, 5),
+            VA_GR_SEM as u32,
+            (VA_GR_SEM >> 32) as u32,
+            seq as u32,
+            (seq >> 32) as u32,
+            HOST_SEM_RELEASE_WFI_64BIT,
+        ];
+        {
+            let pb = self.gr_pb.as_mut_slice();
+            for (i, w) in sem_words.iter().enumerate() {
+                let off = COMPUTE_PB_SEM_OFF + i * 4;
+                pb[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        // Enqueue one GPFIFO entry per non-empty slice + one entry for the trailing WFI semaphore.
+        let gp_slice = self.gr_gpfifo.as_mut_slice();
+        for s in slices {
+            if s.pb_bytes == 0 {
+                continue;
+            }
+            let gp = encode_gp_entry(VA_GR_PB + (s.pb_offset as u64), s.pb_bytes, false, 0)
+                .expect("valid GR slice GP entry");
+            let slot = (self.gr_gp_put as usize) & ((GPFIFO_ENTRIES as usize) - 1);
+            gp_slice[slot * 8..slot * 8 + 4].copy_from_slice(&gp[0].to_le_bytes());
+            gp_slice[slot * 8 + 4..slot * 8 + 8].copy_from_slice(&gp[1].to_le_bytes());
+            self.gr_gp_put = (self.gr_gp_put + 1) & (GPFIFO_ENTRIES - 1);
+        }
+        let sem_gp = encode_gp_entry(VA_GR_PB + (COMPUTE_PB_SEM_OFF as u64), 24, false, 0)
+            .expect("valid GR sem GP entry");
+        let sem_slot = (self.gr_gp_put as usize) & ((GPFIFO_ENTRIES as usize) - 1);
+        gp_slice[sem_slot * 8..sem_slot * 8 + 4].copy_from_slice(&sem_gp[0].to_le_bytes());
+        gp_slice[sem_slot * 8 + 4..sem_slot * 8 + 8].copy_from_slice(&sem_gp[1].to_le_bytes());
+        self.gr_gp_put = (self.gr_gp_put + 1) & (GPFIFO_ENTRIES - 1);
+
+        let vram = Bar0Vram::new(bar0);
+        fence(Ordering::Release);
+        vram.wr32(self.gr_userd_vram + rm::USERD_GP_PUT_OFFSET, self.gr_gp_put);
+        vram.fb_flush()?;
+
+        let t0 = read_gpu_time_ns(bar0);
+        if let Some(b1) = bar1 {
+            fence(Ordering::Release);
+            b1.write32(0x90, self.gr_token);
+        }
+        ring_channel_doorbell(bar0, self.gr_token);
+
+        let sem_ptr = self.gr_sem.ptr as *const u64;
+        for _ in 0..max_polls {
+            let got = unsafe { core::ptr::read_volatile(sem_ptr) };
+            if got == seq {
+                let t1 = read_gpu_time_ns(bar0);
+                fence(Ordering::Acquire);
+                return Ok(t1.saturating_sub(t0));
+            }
+            core::hint::spin_loop();
+        }
+        let got = unsafe { core::ptr::read_volatile(sem_ptr) };
+        Err(ExecError::SemaphoreTimeout { got, want: seq })
+    }
+
     #[inline]
     fn push_gr_word(&mut self, w: u32) -> Result<(), ExecError> {
-        let max_words = COMPUTE_PB_BYTES / 4;
-        if self.batch_pb_words >= max_words {
+        if self.batch_pb_words >= COMPUTE_PB_USABLE_WORDS {
             return Err(ExecError::DmaOutOfMemory);
         }
         let off = self.batch_pb_words * 4;
