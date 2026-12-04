@@ -20,6 +20,8 @@ pub const QMD_TYPE_GRID_CTA: u32 = 0x2;
 pub const QMD_GROUP_ID_DEFAULT: u32 = 0x1F;
 /// `NVCEC0_QMDV05_00_CWD_MEMBAR_TYPE_L1_SYSMEMBAR`.
 pub const CWD_MEMBAR_L1_SYSMEMBAR: u32 = 0x1;
+/// `NVCEC0_QMDV05_00_CWD_MEMBAR_TYPE_L1_MEMBAR` (VRAM L2 coherent without PCIe sysmem stall).
+pub const CWD_MEMBAR_L1_MEMBAR: u32 = 0x3;
 /// `NVCEC0_QMDV05_00_RELEASE_STRUCTURE_SIZE_FOUR_WORDS` (16 B: payload + timestamp).
 pub const RELEASE_STRUCT_FOUR_WORDS: u32 = 0x0;
 /// `NVCEC0_QMDV05_00_RELEASE_MEMBAR_TYPE_FE_SYSMEMBAR`.
@@ -126,16 +128,29 @@ impl QmdV5 {
         q.set_bits(1128, 1136, regs);
         q.set_bits(1137, 1141, 0); // BARRIER_COUNT = 0
 
-        // Shared memory size (rounded to 256 B, stored >> 7) + SM config carveout.
-        let smem_aligned = (smem_bytes + 0xFF) & !0xFF;
+        // Shared memory size (rounded to 256 B, stored >> 7) + valid Blackwell SM carveout tiers.
+        // CUDA 13.5 `sm_120a` places static `__shared__` variables starting at offset `0x400`
+        // (1 KiB reserved driver/CGA prefix), and Blackwell SMEM carveout enums require valid
+        // hardware tiers: 0 KiB (1), 32 KiB (9), 64 KiB (17), or 100 KiB (26 / 0x1A).
+        let total_smem = if smem_bytes > 0 {
+            smem_bytes.saturating_add(0x400)
+        } else {
+            0
+        };
+        let smem_aligned = (total_smem + 0xFF) & !0xFF;
         q.set_bits(1152, 1162, smem_aligned >> 7);
-        let smem_kb = smem_aligned.div_ceil(1024);
-        let hw_min = Self::smem_kb_to_hw(smem_kb);
-        let hw_target = Self::smem_kb_to_hw(smem_kb.max(8));
+        let smem_tier_kb = if smem_aligned <= 32 * 1024 {
+            32
+        } else if smem_aligned <= 64 * 1024 {
+            64
+        } else {
+            100
+        };
+        let hw_cfg = Self::smem_kb_to_hw(smem_tier_kb);
         let hw_max = Self::smem_kb_to_hw(100);
-        q.set_bits(1163, 1168, hw_min);
+        q.set_bits(1163, 1168, hw_cfg);
         q.set_bits(1169, 1174, hw_max);
-        q.set_bits(1175, 1180, hw_target);
+        q.set_bits(1175, 1180, hw_cfg);
 
         // Grid dimensions.
         q.set_bits(1248, 1279, grid[0].max(1));
@@ -143,6 +158,25 @@ impl QmdV5 {
         q.set_bits(1312, 1327, grid[2].max(1));
 
         q
+    }
+
+    /// Configure the per-CTA hardware barrier count (`NVCEC0_QMDV05_00_BARRIER_COUNT`, 0..=16).
+    /// Must be `>= 1` for shaders executing `__syncthreads()` (`BAR.SYNC`).
+    #[inline]
+    pub fn set_barrier_count(&mut self, count: u8) {
+        self.set_bits(1137, 1141, (count as u32).min(16));
+    }
+
+    /// Switch CTA completion barrier from `L1_SYSMEMBAR` to `L1_MEMBAR` for pure VRAM pipelines.
+    #[inline]
+    pub fn set_membar_vram_only(&mut self) {
+        self.set_bits(624, 625, CWD_MEMBAR_L1_MEMBAR);
+    }
+
+    /// Keep SM constant cache warm across static VRAM-resident `c[0x0]` slots.
+    #[inline]
+    pub fn set_keep_const_cache(&mut self) {
+        self.set_bits(477, 477, 0);
     }
 
     /// Encode Blackwell/Volta+ SM shared-memory carveout enum (`(kb / 4) + 1`).

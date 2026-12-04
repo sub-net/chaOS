@@ -17,6 +17,10 @@ const RING_MASK: u32 = (RING_CAPACITY as u32) - 1;
 
 /// Minimum backing region size required for `ShmLayout` (1 MiB).
 pub const MIN_SHM_SIZE: usize = 1024 * 1024;
+/// Byte offset inside the `ivshmem-plain` BAR2 aperture where bulk transfer payloads start (1 MiB).
+pub const BULK_OFFSET: usize = MIN_SHM_SIZE;
+/// Maximum single bulk transfer chunk size (8 MiB, fits comfortably inside a 16 MiB `ivshmem`).
+pub const BULK_CHUNK_MAX: usize = 8 * 1024 * 1024;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,13 @@ pub enum MsgType {
     PromptToken = 10,
     OutputToken = 11,
     EndOfStream = 12,
+    ModelInit = 20,
+    ModelAck = 21,
+    ModelChunk = 22,
+    ModelFinalize = 23,
+    SessionReset = 24,
+    TokenStep = 25,
+    ErrorResponse = 26,
     Shutdown = 0xFF,
 }
 
@@ -89,6 +100,13 @@ impl MsgType {
             10 => Self::PromptToken,
             11 => Self::OutputToken,
             12 => Self::EndOfStream,
+            20 => Self::ModelInit,
+            21 => Self::ModelAck,
+            22 => Self::ModelChunk,
+            23 => Self::ModelFinalize,
+            24 => Self::SessionReset,
+            25 => Self::TokenStep,
+            26 => Self::ErrorResponse,
             0xFF => Self::Shutdown,
             _ => Self::Invalid,
         }

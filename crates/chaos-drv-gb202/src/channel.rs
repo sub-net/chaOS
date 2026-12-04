@@ -51,6 +51,7 @@ pub const HOST_SEM_EXECUTE: u32 = 0x6C;
 pub const HOST_SEM_RELEASE_WFI_64BIT: u32 = 0x0110_0001;
 
 /// Compute (`BLACKWELL_COMPUTE_B` `0xCEC0` / `AMPERE_COMPUTE_A` `0xC6C0`) method offsets.
+pub const COMPUTE_WAIT_FOR_IDLE: u32 = 0x0110;
 pub const COMPUTE_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02A0;
 pub const COMPUTE_SET_SHADER_SHARED_MEMORY_WINDOW_B: u32 = 0x02A4;
 pub const COMPUTE_SEND_PCAS_A: u32 = 0x02B4;
@@ -198,6 +199,36 @@ impl<const N: usize> PushBuffer<N> {
         self.push_word(len_bytes);
         self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_LAUNCH_DMA, 1));
         self.push_word(CE_LAUNCH_MEMCOPY_PIPELINED);
+        true
+    }
+
+    /// Emit a 32-bit pattern Copy Engine (`0xCAB5`) memset over `num_u32s * 4` bytes.
+    pub fn push_ce_memset_u32(&mut self, dst: u64, num_u32s: u32, val: u32) -> bool {
+        if N.saturating_sub(self.len) < 11 {
+            return false;
+        }
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_SET_REMAP_CONST_A, 1));
+        self.push_word(val);
+        // DST_X = CONST_A (4), COMPONENT_SIZE = FOUR (3 -> 4 bytes/elem), NUM_DST_COMPONENTS = 1 (0)
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_SET_REMAP_COMPONENTS, 1));
+        self.push_word(0x0003_0004);
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_OFFSET_OUT_UPPER, 2));
+        self.push_word((dst >> 32) as u32);
+        self.push_word(dst as u32);
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_LINE_LENGTH_IN, 1));
+        self.push_word(num_u32s);
+        self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_LAUNCH_DMA, 1));
+        self.push_word(CE_LAUNCH_MEMSET_REMAP);
+        true
+    }
+
+    /// Emit `WAIT_FOR_IDLE` (`0x0110`) on `SUBCH_COMPUTE` so all prior CTAs finish
+    /// writing to L2 before the next QMD launches.
+    pub fn push_compute_wait_for_idle(&mut self) -> bool {
+        if N.saturating_sub(self.len) < 1 {
+            return false;
+        }
+        self.push_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0));
         true
     }
 

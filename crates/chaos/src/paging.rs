@@ -9,6 +9,7 @@ use core::arch::asm;
 
 const PAGE_SIZE: usize = 4096;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
+const PAGE_1G: u64 = 1024 * 1024 * 1024;
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_HUGE: u64 = 1 << 7;
@@ -103,8 +104,22 @@ pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
             let pdpt = pdpt_phys as *mut u64;
             let pdpte = core::ptr::read_volatile(pdpt.add(pdpt_idx));
             if (pdpte & PTE_PRESENT) != 0 && (pdpte & PTE_HUGE) != 0 {
-                // Already identity-mapped by a 1 GiB huge page.
-                addr = addr.saturating_add(PAGE_2M);
+                // Already identity-mapped by a 1 GiB huge page; jump to next 1 GiB boundary.
+                let next_1g = (addr & !(PAGE_1G - 1)).saturating_add(PAGE_1G);
+                addr = next_1g.min(end);
+                continue;
+            }
+            if (pdpte & PTE_PRESENT) == 0
+                && (addr & (PAGE_1G - 1)) == 0
+                && end.saturating_sub(addr) >= PAGE_1G
+            {
+                // Map a 1 GiB huge page directly in PDPT so 32+ GiB apertures consume 0 PD pages.
+                core::ptr::write_volatile(
+                    pdpt.add(pdpt_idx),
+                    addr | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE,
+                );
+                modified = true;
+                addr = addr.saturating_add(PAGE_1G);
                 continue;
             }
 

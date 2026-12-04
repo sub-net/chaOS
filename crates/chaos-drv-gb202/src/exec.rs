@@ -417,6 +417,55 @@ pub fn map_range_4k(
     Ok(())
 }
 
+/// Map `[gpu_va .. gpu_va + size)` -> `[phys .. phys + size)` in 2 MiB MMU V3 huge pages
+/// (written directly into `PD0[i0].low` with `PD0[i0].high = 0`). Both `gpu_va`, `phys`,
+/// and `size` must be 2 MiB-aligned.
+#[allow(clippy::too_many_arguments)]
+pub fn map_range_2m(
+    vram: &Bar0Vram<'_>,
+    alloc: &mut VramBumpAlloc,
+    pd4: u64,
+    gpu_va: u64,
+    phys: u64,
+    size: u64,
+    is_vram: bool,
+    priv_only: bool,
+    read_only: bool,
+) -> Result<(), ExecError> {
+    const PAGE_2M: u64 = mmu_v3::PAGE_2M;
+    debug_assert_eq!(gpu_va & (PAGE_2M - 1), 0);
+    debug_assert_eq!(phys & (PAGE_2M - 1), 0);
+    debug_assert_eq!(size & (PAGE_2M - 1), 0);
+
+    let kind = if is_vram {
+        mmu_v3::PTE_KIND_GENERIC_MEMORY as u8
+    } else {
+        PTE_KIND_PITCH as u8
+    };
+    let mut cached_512m = u64::MAX;
+    let mut cached_pd0 = 0u64;
+    let mut off = 0u64;
+    while off < size {
+        let va = gpu_va + off;
+        let bucket_512m = va >> 29;
+        if bucket_512m != cached_512m {
+            let (i4, i3, i2, i1, _, _) = va_indices_4k(va);
+            let pd3 = ensure_single_pde_child(vram, alloc, pd4, i4)?;
+            let pd2 = ensure_single_pde_child(vram, alloc, pd3, i3)?;
+            let pd1 = ensure_single_pde_child(vram, alloc, pd2, i2)?;
+            cached_pd0 = ensure_single_pde_child(vram, alloc, pd1, i1)?;
+            cached_512m = bucket_512m;
+        }
+        let i0 = ((va >> 21) & 0xFF) as u64;
+        let dual_addr = cached_pd0 + i0 * 16;
+        let pte = make_rm_pte(phys + off, !is_vram, kind, priv_only, read_only);
+        vram.wr64(dual_addr, pte);
+        vram.wr64(dual_addr + 8, 0);
+        off += PAGE_2M;
+    }
+    Ok(())
+}
+
 /// Map the 64 KiB Blackwell/Hopper VF doorbell page (`0x0003_0000`, `PTE_KIND_SMSKED_MESSAGE`)
 /// at `BAR1 + 0x0` under GSP-RM's `bar1_pde` (`PD4` root), matching `kfifoConstructUsermodeMemdescs_GH100`.
 pub fn map_bar1_doorbell_at_zero(
@@ -472,7 +521,7 @@ pub fn encode_copy_server_reserved_pdes(pds: [u64; 5], out: &mut [u8; 0xB8]) {
     }
 }
 
-fn put_memdesc(buf: &mut [u8], off: usize, base: u64, size: u64, aperture: u32, cache: u32) {
+pub(crate) fn put_memdesc(buf: &mut [u8], off: usize, base: u64, size: u64, aperture: u32, cache: u32) {
     buf[off..off + 8].copy_from_slice(&base.to_le_bytes());
     buf[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
     buf[off + 16..off + 20].copy_from_slice(&aperture.to_le_bytes());
@@ -1118,22 +1167,22 @@ pub struct ComputeSmokeReport {
 }
 
 /// Persistent GR0 global context buffers allocated once for the lifetime of the GSP session.
-struct GrGlobals {
+pub(crate) struct GrGlobals {
     /// Physical addresses indexed by `NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*` (`0..12`).
-    pa: [u64; 12],
+    pub(crate) pa: [u64; 12],
     /// Aligned byte sizes indexed by `NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*` (`0..12`).
-    size: [u64; 12],
+    pub(crate) size: [u64; 12],
     /// Per-TSG `[MAIN, PM, PATCH]` sizes reported by GSP-RM `0x2080_0A32`.
-    ctx_sizes: [u64; 3],
+    pub(crate) ctx_sizes: [u64; 3],
     /// Keep FECS event sysmem buffer alive for the session.
-    _fecs_buf: Option<DmaBuf>,
+    pub(crate) _fecs_buf: Option<DmaBuf>,
 }
 
 /// Blackwell2 (`GB202`) per-TSG GR context buffer sizes: `[MAIN, PM, PATCH]`.
 const GB202_GR_CTX_SIZES: [u64; 3] = [0x28_0000, 0x2_0000, 0x8000];
 
 #[inline]
-const fn align_up(v: u64, align: u64) -> u64 {
+pub(crate) const fn align_up(v: u64, align: u64) -> u64 {
     let m = align - 1;
     (v + m) & !m
 }
@@ -1141,7 +1190,7 @@ const fn align_up(v: u64, align: u64) -> u64 {
 /// Query GR0 context buffer sizes (`0x2080_0A32`), allocate global GR buffers, and capture
 /// the mandatory GR golden context image via a temporary privileged `GR0` channel +
 /// `BLACKWELL_B` (`0xCE97`) allocation.
-fn capture_gr_golden_context(
+pub(crate) fn capture_gr_golden_context(
     bar0: &MmioRegion,
     vram: &Bar0Vram<'_>,
     valloc: &mut VramBumpAlloc,
