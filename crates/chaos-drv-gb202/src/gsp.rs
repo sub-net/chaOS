@@ -7,7 +7,7 @@ use core::fmt::Write;
 use core::mem::size_of;
 use core::sync::atomic::{Ordering, fence};
 
-use chaos_dma::{DmaAllocator, DmaError, PAGE_SIZE, WPR_ALIGN};
+use chaos_dma::{DmaAllocator, DmaError, PAGE_SIZE};
 use chaos_pci::MmioRegion;
 
 use crate::firmware::FmcAuth;
@@ -74,9 +74,9 @@ pub const fn calculate_gb202_wpr_heap_size(fb_size: u64) -> u64 {
     const MIN_HEAP: u64 = 88 << 20;
     const MAX_HEAP: u64 = 280 << 20;
     const BASE_HEAP: u64 = 0x0600_0000;
-    const EXTRA_BYTES: u64 = 0x0160_0000;
+    const EXTRA_BYTES: u64 = 0x0240_0000;
     let fb_gb = fb_size.saturating_add(0x3FFF_FFFF) >> 30;
-    let fb_scale = (fb_gb.saturating_mul(0x1_8000).saturating_add(0xF_FFFF)) & !0xF_FFFF;
+    let fb_scale = (fb_gb.saturating_mul(0x1_8000).wrapping_add(0xF_FFFF)) & !0xF_FFFF;
     let raw = fb_scale.saturating_add(BASE_HEAP).saturating_add(EXTRA_BYTES);
     if raw < MIN_HEAP {
         MIN_HEAP
@@ -87,8 +87,15 @@ pub const fn calculate_gb202_wpr_heap_size(fb_size: u64) -> u64 {
     }
 }
 
+/// GB202 `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (`dev_fbhub.h`).
+pub const NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO: usize = 0x008A_1D58;
+pub const NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI: usize = 0x008A_1D5C;
+
+/// `memmgrGetFBEndReserveSizeEstimate_GB100` (2 MiB + 128 KiB).
+pub const GB202_FB_END_RESERVE: u64 = 0x0022_0000;
 pub const GB202_NON_WPR_HEAP_SIZE: u64 = 0x0023_0000;
-pub const GB202_PMU_RESERVED_SIZE: u32 = 0x0040_0000;
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 (9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned).
+pub const GB202_PMU_RESERVED_SIZE: u32 = 0x0192_0000;
 pub const GB202_VGA_WORKSPACE_SIZE: u64 = 0x0002_0000;
 
 #[repr(C)]
@@ -144,7 +151,7 @@ pub struct GspTdispParams {
     pub _pad: [u8; 7],
 }
 
-/// Exact 256-byte `GSP_FMC_BOOT_PARAMS` (`gspifpub.h`).
+/// Exact 256-byte R620 `GSP_FMC_BOOT_PARAMS` (`gspifpub.h` on GB20x).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GspFmcBootParams {
@@ -164,6 +171,10 @@ pub struct GspFmcBootParams {
     pub reserved6: [u64; 6],
     pub gsp_tdisp_params: GspTdispParams,
 }
+
+const _: () = {
+    assert!(size_of::<GspFmcBootParams>() == 256);
+};
 
 /// Exact 256-byte `GspFwWprMeta` (`gsp_fw_wpr_meta.h`).
 #[repr(C)]
@@ -459,11 +470,21 @@ impl GspSession {
 }
 
 /// Inputs supplied from locally staged NVIDIA firmware on ESP or PVH `-initrd`.
+/// RISC-V GSP-RM bootloader ucode (`kgspBinArchiveGspRmBoot_GB202`) + `RM_RISCV_UCODE_DESC` offsets.
+#[derive(Clone, Copy)]
+pub struct StagedBootloader<'a> {
+    pub image: &'a [u8],
+    pub code_offset: u64,
+    pub data_offset: u64,
+    pub manifest_offset: u64,
+}
+
 pub struct StagedFirmware<'a> {
     pub fmc_image: &'a [u8],
     pub fmc_auth: FmcAuth,
     pub gsp_elf_image: &'a [u8],
     pub gsp_signature: &'a [u8],
+    pub bootloader: Option<StagedBootloader<'a>>,
     pub fb_size_bytes: u64,
     pub sys_info: GspSystemInfo,
     pub abi: GspAbiVersion,
@@ -510,6 +531,7 @@ pub fn boot_gsp_rm(
     let gsp_args = unsafe { gsp_args_buf.as_mut::<GspArgumentsCached>() }.unwrap();
     gsp_args.magic = GSP_ARGUMENTS_MAGIC;
     gsp_args.size = size_of::<GspArgumentsCached>() as u16;
+    gsp_args.flags = 0x02; // GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
     gsp_args.message_queue_init_arguments = msgq_init_args;
 
     let libos_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
@@ -556,43 +578,48 @@ pub fn boot_gsp_rm(
     let elf_buf = dma.alloc_copy(fw.gsp_elf_image, PAGE_SIZE)?;
     let sig_buf = dma.alloc_copy(fw.gsp_signature, PAGE_SIZE)?;
     let radix3_root = dma.build_radix3(elf_buf.phys, elf_buf.len)?;
+    let boot_buf = if let Some(bl) = fw.bootloader {
+        Some((dma.alloc_copy(bl.image, PAGE_SIZE)?, bl))
+    } else {
+        None
+    };
 
     let fb_size = gpu::read_usable_vram_bytes(bar0).unwrap_or(fw.fb_size_bytes);
     let frts_size: u64 = 1024 * 1024;
     let vga_workspace_size: u64 = GB202_VGA_WORKSPACE_SIZE;
-    let vga_workspace_offset = fb_size.saturating_sub(vga_workspace_size) & !(WPR_ALIGN as u64 - 1);
-    let frts_offset = vga_workspace_offset.saturating_sub(frts_size) & !(WPR_ALIGN as u64 - 1);
-    let gsp_fw_wpr_end = frts_offset;
+    let frts_from_fb_end = ((GB202_FB_END_RESERVE + GB202_PMU_RESERVED_SIZE as u64) + 0x1F_FFFF) & !0x1F_FFFF;
     let gsp_fw_heap_size: u64 = calculate_gb202_wpr_heap_size(fb_size);
-    let elf_aligned = (elf_buf.len as u64 + WPR_ALIGN as u64 - 1) & !(WPR_ALIGN as u64 - 1);
-    let gsp_fw_offset = gsp_fw_wpr_end.saturating_sub(elf_aligned);
-    let gsp_fw_heap_offset = gsp_fw_offset.saturating_sub(gsp_fw_heap_size);
-    let gsp_fw_wpr_start = gsp_fw_heap_offset.saturating_sub(WPR_ALIGN as u64);
     let non_wpr_heap_size: u64 = GB202_NON_WPR_HEAP_SIZE;
-    let non_wpr_heap_offset = gsp_fw_wpr_start.saturating_sub(non_wpr_heap_size);
 
+    // GH100/GB20x WPR2 metadata (`init_wpr_meta_gh100`): leave VRAM offsets zeroed
+    // so GSP-FMC computes WPR2 placement itself from sizes + PMU reserve.
     let mut wpr_meta_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let wpr = unsafe { wpr_meta_buf.as_mut::<GspFwWprMeta>() }.unwrap();
     wpr.magic = GSP_FW_WPR_META_MAGIC;
     wpr.revision = GSP_FW_WPR_META_REVISION;
     wpr.sysmem_addr_of_radix3_elf = radix3_root;
     wpr.size_of_radix3_elf = elf_buf.len as u64;
+    if let Some((ref bbuf, bl)) = boot_buf {
+        wpr.sysmem_addr_of_bootloader = bbuf.phys;
+        wpr.size_of_bootloader = bbuf.len as u64;
+        wpr.bootloader_code_offset = bl.code_offset;
+        wpr.bootloader_data_offset = bl.data_offset;
+        wpr.bootloader_manifest_offset = bl.manifest_offset;
+    }
     wpr.sysmem_addr_of_signature = sig_buf.phys;
     wpr.size_of_signature = sig_buf.len as u64;
-    wpr.gsp_fw_rsvd_start = non_wpr_heap_offset;
-    wpr.non_wpr_heap_offset = non_wpr_heap_offset;
     wpr.non_wpr_heap_size = non_wpr_heap_size;
-    wpr.gsp_fw_wpr_start = gsp_fw_wpr_start;
-    wpr.gsp_fw_heap_offset = gsp_fw_heap_offset;
     wpr.gsp_fw_heap_size = gsp_fw_heap_size;
-    wpr.gsp_fw_offset = gsp_fw_offset;
-    wpr.frts_offset = frts_offset;
     wpr.frts_size = frts_size;
-    wpr.gsp_fw_wpr_end = gsp_fw_wpr_end;
-    wpr.fb_size = fb_size;
-    wpr.vga_workspace_offset = vga_workspace_offset;
     wpr.vga_workspace_size = vga_workspace_size;
     wpr.pmu_reserved_size = GB202_PMU_RESERVED_SIZE;
+
+    // Program GB202 FBHUB0 sysmem flush buffer before FSP launches GSP-FMC.
+    bar0.write32(
+        NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI,
+        ((flush_buf.phys >> 32) as u32) & 0x000F_FFFF,
+    );
+    bar0.write32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO, flush_buf.phys as u32);
 
     let mut boot_params_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let bp = unsafe { boot_params_buf.as_mut::<GspFmcBootParams>() }.unwrap();
@@ -622,7 +649,6 @@ pub fn boot_gsp_rm(
     };
     fence(Ordering::Release);
 
-    let frts_from_fb_end = fb_size.saturating_sub(frts_offset);
     let cot = NvdmPayloadCot::new(
         fmc_buf.phys,
         boot_params_buf.phys,
@@ -647,6 +673,17 @@ pub fn boot_gsp_rm(
         { fsp_resp.task_id },
         { fsp_resp.error_code }
     );
+
+    // Wait briefly for GSP RISC-V core to enter active state, then ring TX doorbell
+    // for pre-enqueued boot RPCs (GSP_SET_SYSTEM_INFO + SET_REGISTRY) in MSGQ v2.0.
+    for _ in 0..500_000 {
+        let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
+        if (cpuctl & 0x80) != 0 && cpuctl != u32::MAX {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    msgq.ring_doorbell(bar0);
 
     let mut rpc_payload = [0u8; 8192];
     for step in 0..max_polls {
@@ -738,10 +775,18 @@ pub fn boot_gsp_rm(
     log_rm.drain_to(log_sink);
     let mb0 = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
     let mb1 = bar0.read32(NV_PGSP_FALCON_MAILBOX1);
+    let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
+    let ch = bar0.read32(NV_PGSP_QUEUE_HEAD_0);
+    let ct = bar0.read32(NV_PGSP_QUEUE_TAIL_0);
+    let qh = bar0.read32(NV_PGSP_MSGQ_HEAD_0);
+    let qt = bar0.read32(NV_PGSP_MSGQ_TAIL_0);
+    let stat_w0 = unsafe {
+        core::ptr::read_volatile(msgq.shared_buf.ptr.add(msgq.stat_queue_offset) as *const u32)
+    };
     let _ = writeln!(
         log_sink,
-        "[gsp]  INIT_DONE timeout (MAILBOX0={:#010x} MAILBOX1={:#010x})",
-        mb0, mb1
+        "[gsp]  INIT_DONE timeout (MB0={:#010x} MB1={:#010x} CPUCTL={:#010x} CMDQ={}/{} MSGQ={}/{} stat_w0={:#010x})",
+        mb0, mb1, cpuctl, ch, ct, qh, qt, stat_w0
     );
     Err(GspBootError::InitDoneTimeout)
 }
@@ -761,8 +806,8 @@ mod tests {
         assert_eq!(libos_id8(b"LOGRM"), 0x0000_004C_4F47_524D);
         assert_eq!(libos_id8(b"RMARGS"), 0x0000_524D_4152_4753);
 
-        assert_eq!(calculate_gb202_wpr_heap_size(32 << 30), 0x0790_0000);
-        assert_eq!(calculate_gb202_wpr_heap_size(96 << 30), 0x07F0_0000);
+        assert_eq!(calculate_gb202_wpr_heap_size(32 << 30), 0x0870_0000);
+        assert_eq!(calculate_gb202_wpr_heap_size(96 << 30), 0x08D0_0000);
 
         let info =
             GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2B85, true);
