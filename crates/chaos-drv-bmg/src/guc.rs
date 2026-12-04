@@ -59,6 +59,20 @@ pub const DMA_CTRL_UOS_START: u32 = masked_bit_enable(UOS_MOVE | START_DMA);
 
 /// `GUC_STATUS` microkernel status value indicating GuC reached READY (`XE_GUC_LOAD_STATUS_READY`).
 pub const GS_UKERNEL_READY: u8 = 0xF0;
+/// GuC host-to-GuC MMIO interrupt doorbell (`GUC_HOST_INTERRUPT`, write 0 to notify GuC).
+pub const GUC_HOST_INTERRUPT: usize = 0x0019_01F0;
+/// GuC MMIO HXG mailbox scratch registers (`VF_SW_FLAG(n) = 0x190240 + n * 4`, 4 dwords).
+pub const VF_SW_FLAG_0: usize = 0x0019_0240;
+/// HXG header bit 31: origin = GuC (`1`) vs host (`0`).
+pub const GUC_HXG_ORIGIN_GUC: u32 = 1 << 31;
+/// HXG header bits 30:28: message type (`REQUEST=0`, `BUSY=3`, `RETRY=5`, `FAILURE=6`, `SUCCESS=7`).
+pub const GUC_HXG_TYPE_SHIFT: u32 = 28;
+pub const GUC_HXG_TYPE_MASK: u32 = 0x7 << GUC_HXG_TYPE_SHIFT;
+pub const GUC_HXG_TYPE_BUSY: u32 = 3;
+pub const GUC_HXG_TYPE_FAILURE: u32 = 6;
+pub const GUC_HXG_TYPE_SUCCESS: u32 = 7;
+/// `XE_GUC_ACTION_GET_HWCONFIG = 0x4100` (query hwconfig table size or copy into GGTT).
+pub const XE_GUC_ACTION_GET_HWCONFIG: u32 = 0x4100;
 /// WOPCM destination offset for GuC uCode (8 KiB reserved below for stack).
 pub const GUC_WOPCM_UCODE_OFFSET: u32 = 0x2000;
 /// GGTT PTE valid/present bit (`XE_PAGE_PRESENT`).
@@ -398,6 +412,110 @@ pub fn boot_guc(
 
     let _ = forcewake::release(bar0, ForcewakeDomain::Gt, 10_000);
     Err(GucBootError::ReadyTimeout(last_diag))
+}
+
+/// Errors returned by synchronous GuC MMIO HXG mailbox RPC (`mmio_send_recv`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GucHxgError {
+    /// GuC did not set `ORIGIN_GUC` before `max_polls` expired.
+    Timeout(u32),
+    /// GuC returned `RESPONSE_FAILURE` (`error` = bits 15:0, `hint` = bits 27:16).
+    Failure { header: u32, error: u16, hint: u16 },
+    /// GuC returned an unexpected HXG response type.
+    UnexpectedHeader(u32),
+}
+
+/// Perform a synchronous Host-to-GuC MMIO HXG mailbox RPC (`xe_guc_mmio_send_recv`).
+///
+/// Writes `req[0..4]` into `VF_SW_FLAG(0..3)` (`0x190240..0x19024C`), issues a posting
+/// read of `VF_SW_FLAG(3)`, rings `GUC_HOST_INTERRUPT` (`0x1901F0`), and polls
+/// `VF_SW_FLAG(0)` until `ORIGIN_GUC` is set and the message is no longer `BUSY`.
+pub fn mmio_send_recv(
+    bar0: &MmioRegion,
+    req: &[u32; 4],
+    max_polls: u32,
+) -> Result<[u32; 4], GucHxgError> {
+    for (i, &w) in req.iter().enumerate() {
+        bar0.write32(VF_SW_FLAG_0 + i * 4, w);
+    }
+    let _ = bar0.read32(VF_SW_FLAG_0 + 3 * 4);
+    bar0.write32(GUC_HOST_INTERRUPT, 0);
+
+    let mut last = 0u32;
+    for _ in 0..max_polls {
+        let hdr = bar0.read32(VF_SW_FLAG_0);
+        last = hdr;
+        if (hdr & GUC_HXG_ORIGIN_GUC) != 0 {
+            let ty = (hdr & GUC_HXG_TYPE_MASK) >> GUC_HXG_TYPE_SHIFT;
+            if ty == GUC_HXG_TYPE_BUSY {
+                core::hint::spin_loop();
+                continue;
+            }
+            if ty == GUC_HXG_TYPE_SUCCESS {
+                return Ok([
+                    hdr,
+                    bar0.read32(VF_SW_FLAG_0 + 4),
+                    bar0.read32(VF_SW_FLAG_0 + 8),
+                    bar0.read32(VF_SW_FLAG_0 + 12),
+                ]);
+            }
+            if ty == GUC_HXG_TYPE_FAILURE {
+                return Err(GucHxgError::Failure {
+                    header: hdr,
+                    error: (hdr & 0xFFFF) as u16,
+                    hint: ((hdr >> 16) & 0x0FFF) as u16,
+                });
+            }
+            return Err(GucHxgError::UnexpectedHeader(hdr));
+        }
+        core::hint::spin_loop();
+    }
+    Err(GucHxgError::Timeout(last))
+}
+
+/// Query the Battlemage hardware configuration table size in bytes via
+/// `XE_GUC_ACTION_GET_HWCONFIG` (`0x4100`) over the GuC MMIO HXG mailbox.
+pub fn query_hwconfig_size(bar0: &MmioRegion, max_polls: u32) -> Result<u32, GucHxgError> {
+    let req = [XE_GUC_ACTION_GET_HWCONFIG, 0, 0, 0];
+    let resp = mmio_send_recv(bar0, &req, max_polls)?;
+    // HXG `RESPONSE_SUCCESS` returns `data0` in bits 27:0 (byte size of hwconfig table).
+    Ok(resp[0] & 0x0FFF_FFFF)
+}
+
+/// Write, fence, read back, and verify `qwords` 64-bit words in GPU BAR2 (`LMEMBAR`) VRAM.
+///
+/// Returns an FNV-1a 64-bit checksum on success, or the failing qword index on mismatch.
+///
+/// # Safety
+/// `bar2_addr + offset .. bar2_addr + offset + qwords * 8` must be identity-mapped
+/// host-accessible GPU VRAM inside BAR2 (`LMEMBAR`).
+pub unsafe fn vram_selftest(
+    bar2_addr: u64,
+    bar2_size: u64,
+    offset: u64,
+    qwords: usize,
+) -> Result<u64, u64> {
+    let bytes = (qwords as u64).saturating_mul(8);
+    if bar2_addr == 0 || offset.saturating_add(bytes) > bar2_size {
+        return Err(u64::MAX);
+    }
+    let base = (bar2_addr + offset) as *mut u64;
+    for i in 0..qwords {
+        let pat = 0xB700_4E46_4100_0000u64 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        unsafe { core::ptr::write_volatile(base.add(i), pat) };
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for i in 0..qwords {
+        let expected = 0xB700_4E46_4100_0000u64 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let got = unsafe { core::ptr::read_volatile(base.add(i)) };
+        if got != expected {
+            return Err(i as u64);
+        }
+        hash ^= got;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(hash)
 }
 
 #[cfg(test)]
