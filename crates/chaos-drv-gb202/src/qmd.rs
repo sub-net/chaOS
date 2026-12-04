@@ -1,0 +1,235 @@
+//! Blackwell (`GB202`, `BLACKWELL_COMPUTE_B` `0xCEC0`) Queue Meta Data v5.0
+//! (`NVCEC0_QMDV05_00`) clean-room MIT encoder.
+//!
+//! Bit positions match NVIDIA's published MIT-licensed `clcec0qmd.h` / Mesa
+//! `nak/qmd.rs` (`Qmd5_0`, 384 bytes = 96 `u32` words, 256-byte aligned).
+
+/// 384-byte (`96 x u32`) Blackwell QMD v5.0 descriptor (`NVCEC0_QMDV05_00`).
+///
+/// Hardware requires the GPU virtual address passed to `SEND_PCAS_A` (`va >> 8`)
+/// to be 256-byte aligned.
+#[repr(C, align(256))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QmdV5 {
+    words: [u32; 96],
+}
+
+/// `NVCEC0_QMDV05_00_QMD_TYPE_GRID_CTA`.
+pub const QMD_TYPE_GRID_CTA: u32 = 0x2;
+/// Standard compute group ID (`NVCEC0_QMDV05_00_QMD_GROUP_ID`).
+pub const QMD_GROUP_ID_DEFAULT: u32 = 0x1F;
+/// `NVCEC0_QMDV05_00_CWD_MEMBAR_TYPE_L1_SYSMEMBAR`.
+pub const CWD_MEMBAR_L1_SYSMEMBAR: u32 = 0x1;
+/// `NVCEC0_QMDV05_00_RELEASE_STRUCTURE_SIZE_FOUR_WORDS` (16 B: payload + timestamp).
+pub const RELEASE_STRUCT_FOUR_WORDS: u32 = 0x0;
+/// `NVCEC0_QMDV05_00_RELEASE_MEMBAR_TYPE_FE_SYSMEMBAR`.
+pub const RELEASE_MEMBAR_FE_SYSMEMBAR: u32 = 0x1;
+
+impl Default for QmdV5 {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl QmdV5 {
+    /// Create an all-zero 384-byte QMD v5.0 buffer.
+    pub const fn zeroed() -> Self {
+        Self { words: [0; 96] }
+    }
+
+    /// Write an inclusive bitfield `MW(high:low)` into the 96-word QMD array.
+    #[inline]
+    pub fn set_bits(&mut self, low: usize, high: usize, val: u32) {
+        debug_assert!(low <= high && high < 96 * 32);
+        let width = high - low + 1;
+        debug_assert!(width <= 32);
+        let mask: u32 = if width == 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        let v = val & mask;
+        let w = low / 32;
+        let shift = low % 32;
+        let low_bits = 32 - shift;
+        if width <= low_bits {
+            self.words[w] = (self.words[w] & !(mask << shift)) | (v << shift);
+        } else {
+            let lo_mask = (1u32 << low_bits) - 1;
+            self.words[w] = (self.words[w] & !(lo_mask << shift)) | ((v & lo_mask) << shift);
+            let hi_bits = width - low_bits;
+            let hi_mask = (1u32 << hi_bits) - 1;
+            self.words[w + 1] = (self.words[w + 1] & !hi_mask) | ((v >> low_bits) & hi_mask);
+        }
+    }
+
+    /// Read an inclusive bitfield `MW(high:low)` from the 96-word QMD array.
+    #[inline]
+    pub fn get_bits(&self, low: usize, high: usize) -> u32 {
+        debug_assert!(low <= high && high < 96 * 32);
+        let width = high - low + 1;
+        let mask: u32 = if width == 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        let w = low / 32;
+        let shift = low % 32;
+        let low_bits = 32 - shift;
+        if width <= low_bits {
+            (self.words[w] >> shift) & mask
+        } else {
+            let lo = self.words[w] >> shift;
+            let hi = self.words[w + 1] << low_bits;
+            (lo | hi) & mask
+        }
+    }
+
+    /// Build a Blackwell `QMD v5.0` CTA compute grid dispatch descriptor.
+    ///
+    /// - `program_va`: 16-byte-aligned GPU VA of the `sm_120a` shader entry point.
+    /// - `grid`: `(width, height, depth)` in CTAs (`>= 1`).
+    /// - `block`: `(x, y, z)` threads per CTA (`>= 1`).
+    /// - `registers`: per-thread 32-bit register count (clamped to `[8, 255]`).
+    /// - `smem_bytes`: dynamic + static shared memory bytes per CTA.
+    pub fn new_cta(
+        program_va: u64,
+        grid: [u32; 3],
+        block: [u16; 3],
+        registers: u16,
+        smem_bytes: u32,
+    ) -> Self {
+        let mut q = Self::zeroed();
+
+        // Core header & QMD v5.0 version.
+        q.set_bits(144, 149, QMD_GROUP_ID_DEFAULT);
+        q.set_bits(151, 153, QMD_TYPE_GRID_CTA);
+        q.set_bits(456, 456, 1); // API_VISIBLE_CALL_LIMIT_NO_CHECK
+        q.set_bits(457, 457, 0); // SAMPLER_INDEX_INDEPENDENTLY
+        q.set_bits(464, 467, 0); // QMD_MINOR_VERSION = 0
+        q.set_bits(468, 471, 5); // QMD_MAJOR_VERSION = 5
+        q.set_bits(475, 475, 1); // INVALIDATE_SHADER_DATA_CACHE
+        q.set_bits(477, 477, 1); // INVALIDATE_SHADER_CONSTANT_CACHE
+        q.set_bits(624, 625, CWD_MEMBAR_L1_SYSMEMBAR);
+
+        // 57-bit program entry address shifted right by 4 (16-byte aligned).
+        debug_assert_eq!(program_va & 0xF, 0);
+        let prog_s4 = program_va >> 4;
+        q.set_bits(1024, 1055, prog_s4 as u32);
+        q.set_bits(1056, 1076, (prog_s4 >> 32) as u32);
+
+        // CTA thread block dimensions & register/barrier allocation.
+        q.set_bits(1088, 1103, block[0] as u32);
+        q.set_bits(1104, 1119, block[1] as u32);
+        q.set_bits(1120, 1127, (block[2] as u32) & 0xFF);
+        let regs = (registers as u32).clamp(8, 255);
+        q.set_bits(1128, 1136, regs);
+        q.set_bits(1137, 1141, 0); // BARRIER_COUNT = 0
+
+        // Shared memory size (rounded to 256 B, stored >> 7) + SM config carveout.
+        let smem_aligned = (smem_bytes + 0xFF) & !0xFF;
+        q.set_bits(1152, 1162, smem_aligned >> 7);
+        let smem_kb = smem_aligned.div_ceil(1024);
+        let hw_min = Self::smem_kb_to_hw(smem_kb);
+        let hw_target = Self::smem_kb_to_hw(smem_kb.max(8));
+        let hw_max = Self::smem_kb_to_hw(100);
+        q.set_bits(1163, 1168, hw_min);
+        q.set_bits(1169, 1174, hw_max);
+        q.set_bits(1175, 1180, hw_target);
+
+        // Grid dimensions.
+        q.set_bits(1248, 1279, grid[0].max(1));
+        q.set_bits(1280, 1295, grid[1].max(1));
+        q.set_bits(1312, 1327, grid[2].max(1));
+
+        q
+    }
+
+    /// Encode Blackwell/Volta+ SM shared-memory carveout enum (`(kb / 4) + 1`).
+    #[inline]
+    const fn smem_kb_to_hw(kb: u32) -> u32 {
+        let rounded = (kb + 3) & !3;
+        (rounded / 4) + 1
+    }
+
+    /// Bind constant buffer slot `idx` (`0..8`) with 64-byte-aligned `va` and
+    /// 16-byte-aligned `size_bytes` (`<= 64 KiB`).
+    pub fn set_cbuf(&mut self, idx: usize, va: u64, size_bytes: u32) {
+        debug_assert!(idx < 8);
+        debug_assert_eq!(va & 0x3F, 0);
+        debug_assert_eq!(size_bytes & 0xF, 0);
+        let addr_s6 = va >> 6;
+        let base = 1344 + idx * 64;
+        self.set_bits(base, base + 31, addr_s6 as u32);
+        self.set_bits(base + 32, base + 50, (addr_s6 >> 32) as u32);
+        self.set_bits(base + 51, base + 63, size_bytes >> 4);
+        let valid_bit = 1856 + idx * 4;
+        self.set_bits(valid_bit, valid_bit, 1);
+    }
+
+    /// Configure QMD completion semaphore release 0 (`64-bit` payload + `FE_SYSMEMBAR`
+    /// + 4-word structure `[payload_lo, payload_hi, ts_lo, ts_hi]`).
+    pub fn set_release0_64(&mut self, sem_va: u64, payload: u64) {
+        self.set_bits(288, 288, 1); // RELEASE_ENABLE(0)
+        self.set_bits(289, 290, RELEASE_STRUCT_FOUR_WORDS);
+        self.set_bits(291, 291, RELEASE_MEMBAR_FE_SYSMEMBAR);
+        self.set_bits(300, 300, 1); // RELEASE_PAYLOAD64B(0)
+        self.set_bits(480, 511, sem_va as u32);
+        self.set_bits(512, 536, (sem_va >> 32) as u32);
+        self.set_bits(544, 575, payload as u32);
+        self.set_bits(576, 607, (payload >> 32) as u32);
+    }
+
+    #[inline]
+    pub const fn as_words(&self) -> &[u32; 96] {
+        &self.words
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qmd_v5_bitfields_match_clcec0qmd_layout() {
+        let mut q = QmdV5::new_cta(0x0000_0002_0003_0000, [4, 1, 1], [256, 1, 1], 12, 0);
+        q.set_cbuf(0, 0x0000_0002_0004_0000, 0x1000);
+        q.set_release0_64(0x0000_0002_0005_0000, 0xDEAD_BEEF_1234_5678);
+
+        assert_eq!(core::mem::size_of_val(q.as_words()), 384);
+        assert_eq!(core::mem::align_of::<QmdV5>(), 256);
+
+        assert_eq!(q.get_bits(144, 149), 0x1F);
+        assert_eq!(q.get_bits(151, 153), 0x2);
+        assert_eq!(q.get_bits(464, 467), 0);
+        assert_eq!(q.get_bits(468, 471), 5);
+        assert_eq!(q.get_bits(456, 456), 1);
+        assert_eq!(q.get_bits(475, 475), 1);
+        assert_eq!(q.get_bits(477, 477), 1);
+        assert_eq!(q.get_bits(624, 625), 1);
+
+        let prog_s4 =
+            (q.get_bits(1024, 1055) as u64) | ((q.get_bits(1056, 1076) as u64) << 32);
+        assert_eq!(prog_s4 << 4, 0x0000_0002_0003_0000);
+        assert_eq!(q.get_bits(1088, 1103), 256);
+        assert_eq!(q.get_bits(1104, 1119), 1);
+        assert_eq!(q.get_bits(1120, 1127), 1);
+        assert_eq!(q.get_bits(1128, 1136), 12);
+        assert_eq!(q.get_bits(1248, 1279), 4);
+        assert_eq!(q.get_bits(1280, 1295), 1);
+        assert_eq!(q.get_bits(1312, 1327), 1);
+
+        let cb0_s6 =
+            (q.get_bits(1344, 1375) as u64) | ((q.get_bits(1376, 1394) as u64) << 32);
+        assert_eq!(cb0_s6 << 6, 0x0000_0002_0004_0000);
+        assert_eq!(q.get_bits(1395, 1407) << 4, 0x1000);
+        assert_eq!(q.get_bits(1856, 1856), 1);
+
+        assert_eq!(q.get_bits(288, 288), 1);
+        assert_eq!(q.get_bits(300, 300), 1);
+        assert_eq!(q.get_bits(480, 511), 0x0005_0000);
+        assert_eq!(q.get_bits(512, 536), 0x2);
+        assert_eq!(q.get_bits(544, 575), 0x1234_5678);
+        assert_eq!(q.get_bits(576, 607), 0xDEAD_BEEF);
+    }
+}

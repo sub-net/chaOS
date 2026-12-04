@@ -45,6 +45,8 @@ pub mod classes {
     pub const HOPPER_USERMODE_A: u32 = 0xC661;
     pub const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xCA6F;
     pub const BLACKWELL_DMA_COPY_B: u32 = 0xCAB5;
+    pub const BLACKWELL_A: u32 = 0xCD97;
+    pub const BLACKWELL_COMPUTE_A: u32 = 0xCDC0;
     pub const BLACKWELL_B: u32 = 0xCE97;
     pub const BLACKWELL_COMPUTE_B: u32 = 0xCEC0;
 }

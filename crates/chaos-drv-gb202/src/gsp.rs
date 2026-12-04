@@ -628,10 +628,7 @@ pub fn boot_gsp_rm(
     let mut log_rm = GspLogRing::alloc("LOGRM", dma)?;
     let (mut msgq, msgq_init_args) = GspMsgq::alloc(dma, fw.abi)?;
 
-    let default_reg = [
-        ("RMDisableFeatureDisablement", 1u32),
-        ("RMDynBar1P2PEnable", 1u32),
-    ];
+    let default_reg: [(&str, u32); 0] = [];
 
     if fw.abi == GspAbiVersion::R580 {
         let mut sysinfo_wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];

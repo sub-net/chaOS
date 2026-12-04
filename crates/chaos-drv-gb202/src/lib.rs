@@ -15,5 +15,6 @@ pub mod gpu;
 pub mod gsp;
 pub mod mmu_v3;
 pub mod msgq;
+pub mod qmd;
 pub mod rpc;
 pub mod sequencer;

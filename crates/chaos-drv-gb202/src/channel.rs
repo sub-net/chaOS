@@ -50,6 +50,17 @@ pub const HOST_SEM_EXECUTE: u32 = 0x6C;
 /// `OPERATION_RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_64BIT | TIMESTAMP_DIS`.
 pub const HOST_SEM_RELEASE_WFI_64BIT: u32 = 0x0110_0001;
 
+/// Compute (`BLACKWELL_COMPUTE_B` `0xCEC0` / `AMPERE_COMPUTE_A` `0xC6C0`) method offsets.
+pub const COMPUTE_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02A0;
+pub const COMPUTE_SET_SHADER_SHARED_MEMORY_WINDOW_B: u32 = 0x02A4;
+pub const COMPUTE_SEND_PCAS_A: u32 = 0x02B4;
+pub const COMPUTE_SEND_SIGNALING_PCAS2_B: u32 = 0x02C0;
+pub const COMPUTE_SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07B0;
+pub const COMPUTE_SET_SHADER_LOCAL_MEMORY_WINDOW_B: u32 = 0x07B4;
+
+/// `NVC6C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE`.
+pub const COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE: u32 = 0x3;
+
 /// Usermode BAR0 register offsets relative to `NV_USERMODE_BAR0_BASE` (`0x00BB_0000`).
 pub const NV_USERMODE_TIME_0: usize = 0x80;
 pub const NV_USERMODE_TIME_1: usize = 0x84;
@@ -203,6 +214,45 @@ impl<const N: usize> PushBuffer<N> {
         self.push_word(HOST_SEM_RELEASE_WFI_64BIT);
         true
     }
+
+    /// Program the 4 GiB-aligned SM shared-memory and local-memory virtual apertures
+    /// required by Hopper/Blackwell compute channels before dispatching QMDs.
+    pub fn push_compute_shader_windows(&mut self, smem_window: u64, lmem_window: u64) -> bool {
+        if N.saturating_sub(self.len) < 6 {
+            return false;
+        }
+        self.push_word(method_inc(
+            SUBCH_COMPUTE,
+            COMPUTE_SET_SHADER_SHARED_MEMORY_WINDOW_A,
+            2,
+        ));
+        self.push_word((smem_window >> 32) as u32);
+        self.push_word(smem_window as u32);
+        self.push_word(method_inc(
+            SUBCH_COMPUTE,
+            COMPUTE_SET_SHADER_LOCAL_MEMORY_WINDOW_A,
+            2,
+        ));
+        self.push_word((lmem_window >> 32) as u32);
+        self.push_word(lmem_window as u32);
+        true
+    }
+
+    /// Dispatch a 256-byte-aligned QMD v5.0 (`qmd_va`) on `SUBCH_COMPUTE` (`0xCEC0`)
+    /// using `SEND_PCAS_A` + `SEND_SIGNALING_PCAS2_B(INVALIDATE_COPY_SCHEDULE)`.
+    pub fn push_compute_send_pcas(&mut self, qmd_va: u64) -> bool {
+        if (qmd_va & 0xFF) != 0 || N.saturating_sub(self.len) < 3 {
+            return false;
+        }
+        self.push_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1));
+        self.push_word((qmd_va >> 8) as u32);
+        self.push_word(method_immd(
+            SUBCH_COMPUTE,
+            COMPUTE_SEND_SIGNALING_PCAS2_B,
+            COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE,
+        ));
+        true
+    }
 }
 
 /// Compute the 32-bit doorbell token written to `NV_USERMODE_NOTIFY_CHANNEL_PENDING`
@@ -267,5 +317,17 @@ mod tests {
         assert_eq!(gp[1], 0x01 | ((pb.len_words() as u32) << 10));
         assert_eq!(work_submit_token(2, 5), 0x0002_0005);
         assert_eq!(work_submit_token_gb202(2, 5), 0x4002_0005);
+
+        let mut cpb = PushBuffer::<16>::new();
+        assert!(cpb.push_set_object(SUBCH_COMPUTE, classes::BLACKWELL_COMPUTE_B));
+        assert!(cpb.push_compute_shader_windows(0x4_0000_0000, 0x8_0000_0000));
+        assert!(cpb.push_compute_send_pcas(0x2_0005_0000));
+        assert_eq!(cpb.len_words(), 2 + 6 + 3);
+        assert_eq!(cpb.as_slice()[1], 0xCEC0);
+        assert_eq!(cpb.as_slice()[9], 0x0200_0500);
+        assert_eq!(
+            cpb.as_slice()[10],
+            method_immd(SUBCH_COMPUTE, COMPUTE_SEND_SIGNALING_PCAS2_B, 0x3)
+        );
     }
 }
