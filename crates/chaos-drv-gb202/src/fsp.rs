@@ -36,6 +36,7 @@ pub const MCTP_VENDOR_ID_NVIDIA: u32 = 0x10DE;
 pub const NVDM_TYPE_COT: u8 = 0x14;
 pub const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
 pub const NVDM_TYPE_RM_RPC: u8 = 0x25;
+pub const NVDM_TYPE_GMCAPI: u8 = 0x26;
 
 /// Construct MCTP transport header (DWORD 0).
 #[inline]

@@ -17,16 +17,20 @@ use crate::sequencer::{self, Bar0SeqBus, SequencerError};
 
 pub use crate::msgq::{GspLogRing, GspMsgq, LOG_BUF_SIZE, MsgqTxHeader};
 pub use crate::rpc::{
-    GSP_SET_SYSTEM_INFO_BYTES, GspAbiVersion, GspMsgQueueElementHeader,
-    GspMsgQueueElementHeader580, GspStaticInfo, GspSystemInfo, MCTP_MAGIC, MCTP_MAGIC_SEEN,
-    NV_VGPU_MSG_EVENT_GSP_INIT_DONE, NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
-    NV_VGPU_MSG_HEADER_VERSION_3_0, NV_VGPU_MSG_SIGNATURE_VALID, RpcMessageHeaderV3, RxRpcHeader,
+    GMCAPI_CMD_GSP_INIT, GMCAPI_CMD_GSP_SUSPEND, GSP_SET_SYSTEM_INFO_BYTES, GmcApiHeader,
+    GspAbiVersion, GspMsgQueueElementHeader, GspMsgQueueElementHeader580, GspStaticInfo,
+    GspSystemInfo, MCTP_MAGIC, MCTP_MAGIC_SEEN, NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+    NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO, NV_VGPU_MSG_HEADER_VERSION_3_0,
+    NV_VGPU_MSG_SIGNATURE_VALID, RpcMessageHeaderV3, RxGmcApiHeader, RxMessage, RxRpcHeader,
     encode_packed_registry_dwords, rpc_fn,
 };
 
-/// GSP BAR0 queue and mailbox registers (`dev_gsp.h`).
+/// GSP BAR0 queue and mailbox registers (`dev_gsp.h`, `dev_falcon_v4.h`).
 pub const NV_PGSP_FALCON_MAILBOX0: usize = 0x0011_0040;
 pub const NV_PGSP_FALCON_MAILBOX1: usize = 0x0011_0044;
+pub const NV_PGSP_FALCON_OS: usize = 0x0011_0080;
+pub const NV_PGSP_FALCON_HWCFG2: usize = 0x0011_00F4;
+pub const NV_PGSP_FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN_MASK: u32 = 1 << 13;
 pub const NV_PGSP_QUEUE_HEAD_0: usize = 0x0011_0C00;
 pub const NV_PGSP_QUEUE_TAIL_0: usize = 0x0011_0C04;
 pub const NV_PGSP_MSGQ_HEAD_0: usize = 0x0011_0C80;
@@ -68,16 +72,19 @@ pub const fn libos_id8(tag: &[u8]) -> u64 {
     out
 }
 
-/// Compute GB202 WPR2 heap size matching OpenRM / `nvdriver` (`wpr_params_for_profile`):
-/// scales with VRAM, adds `0x160_0000` non-vGPU extra bytes, and clamps to `[88 MiB, 280 MiB]`.
+/// Compute GB202 WPR2 heap size matching R620 OpenRM (`gsp_fw_heap.h`, `_kgspCalculateFwHeapSize`):
+/// `OS(7 MiB) + BASE_GH100(18 MiB) + CLIENT_ALLOC(96 MiB) + UCODE_RECLAIM_GA10X(55 MiB) + align_1M(96 KiB * fb_gb)`,
+/// yielding `179 MiB` (`0x0B30_0000`) for 32 GiB RTX 5090 and `185 MiB` (`0x0B90_0000`) for 96 GiB RTX PRO 6000.
 pub const fn calculate_gb202_wpr_heap_size(fb_size: u64) -> u64 {
-    const MIN_HEAP: u64 = 88 << 20;
+    const MIN_HEAP: u64 = 128 << 20;
     const MAX_HEAP: u64 = 280 << 20;
-    const BASE_HEAP: u64 = 0x0600_0000;
-    const EXTRA_BYTES: u64 = 0x0240_0000;
+    const OS_CARVEOUT: u64 = 7 << 20;
+    const BASE_RM_GH100: u64 = 18 << 20;
+    const CLIENT_ALLOC: u64 = 96 << 20;
+    const UCODE_RECLAIM_GA10X: u64 = 55 << 20;
     let fb_gb = fb_size.saturating_add(0x3FFF_FFFF) >> 30;
-    let fb_scale = (fb_gb.saturating_mul(0x1_8000).wrapping_add(0xF_FFFF)) & !0xF_FFFF;
-    let raw = fb_scale.saturating_add(BASE_HEAP).saturating_add(EXTRA_BYTES);
+    let fb_scale = (fb_gb.saturating_mul(96 << 10).wrapping_add(0xF_FFFF)) & !0xF_FFFF;
+    let raw = OS_CARVEOUT + BASE_RM_GH100 + CLIENT_ALLOC + UCODE_RECLAIM_GA10X + fb_scale;
     if raw < MIN_HEAP {
         MIN_HEAP
     } else if raw > MAX_HEAP {
@@ -93,9 +100,12 @@ pub const NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI: usize = 0x008A_1D5C;
 
 /// `memmgrGetFBEndReserveSizeEstimate_GB100` (2 MiB + 128 KiB).
 pub const GB202_FB_END_RESERVE: u64 = 0x0022_0000;
-pub const GB202_NON_WPR_HEAP_SIZE: u64 = 0x0023_0000;
-/// `kpmuReservedMemorySizeGet` on GB202..GB207 (9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned).
-pub const GB202_PMU_RESERVED_SIZE: u32 = 0x0192_0000;
+/// R620 `kgspGetNonWprHeapSize` on GB202:
+/// `kgspGetNonWprHeapSizePortionForGsp (3 MiB)` + `gpuGetPmuReservedMemorySurfacesSize (0x0104_0000)`
+/// + `gpuGetPmuReservedMemoryMiscSize (4 KiB)` = `0x0134_1000`, aligned up to 128 KiB = `0x0136_0000`.
+pub const GB202_NON_WPR_HEAP_SIZE: u64 = 0x0136_0000;
+/// R620 `kpmuReservedMemorySizeGet` on GB202 (`kpmuReservedMemoryBackingStoreSizeGet_bdab1d` = 9 MiB).
+pub const GB202_PMU_RESERVED_SIZE: u32 = 0x0090_0000;
 pub const GB202_VGA_WORKSPACE_SIZE: u64 = 0x0002_0000;
 
 #[repr(C)]
@@ -451,14 +461,22 @@ impl GspSession {
         Ok(())
     }
 
-    /// Cleanly shut down GSP-RM (`UNLOADING_GUEST_DRIVER = 0x2F`) and reset the GSP Falcon.
+    /// Wait for `GMCAPI_CMD_GSP_SUSPEND` (R620) or `UNLOADING_GUEST_DRIVER` (R580) to halt GSP,
+    /// then reset the GSP Falcon.
     pub fn unload_driver(&mut self, bar0: &MmioRegion, max_polls: u32) -> Result<(), GspBootError> {
         let req = [0u8; 8];
-        let _ = self.msgq.send_rpc(bar0, rpc_fn::UNLOADING_GUEST_DRIVER, &req)?;
-        for _ in 0..max_polls {
+        match self.msgq.abi {
+            GspAbiVersion::R620 => {
+                let _ = self.msgq.send_gmcapi(bar0, GMCAPI_CMD_GSP_SUSPEND, &req, 0)?;
+            }
+            GspAbiVersion::R580 => {
+                let _ = self.msgq.send_rpc(bar0, rpc_fn::UNLOADING_GUEST_DRIVER, &req)?;
+            }
+        }
+        for _ in 0..max_polls.min(500_000) {
             let mb0 = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
             let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
-            if mb0 == 0x8000_0000 || (cpuctl & 0x80) == 0 {
+            if mb0 == 0x8000_0000 || (cpuctl & 0x10) != 0 || (cpuctl & 0x80) == 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -485,9 +503,35 @@ pub struct StagedFirmware<'a> {
     pub gsp_elf_image: &'a [u8],
     pub gsp_signature: &'a [u8],
     pub bootloader: Option<StagedBootloader<'a>>,
+    /// R620 external ucodes container (`ucodes_ga10x.bin`), passed via `GspArgumentsCached.bindataArgs`.
+    pub external_bindata: Option<&'a [u8]>,
     pub fb_size_bytes: u64,
     pub sys_info: GspSystemInfo,
     pub abi: GspAbiVersion,
+}
+
+impl GspFwWprMeta {
+    /// Populate the CrashCat sysmem queue fields (`+0xC0` phys, `+0xC8` size) which alias
+    /// `elfDataOffset`, `elfCodeSize`, and `elfDataSize` in the GH100+/GB202 union (`gsp_fw_wpr_meta.h`).
+    pub fn set_crashcat_queue(&mut self, phys: u64, size: u32) {
+        self.elf_data_offset = phys as u32;
+        self.elf_code_size = (phys >> 32) as u32;
+        self.elf_data_size = size;
+    }
+}
+
+fn dump_crashcat_if_present(crashcat_buf: &chaos_dma::DmaBuf, log_sink: &mut impl Write) {
+    fence(Ordering::Acquire);
+    let words = unsafe {
+        core::slice::from_raw_parts(crashcat_buf.ptr as *const u32, (crashcat_buf.len / 4).min(64))
+    };
+    if words.iter().any(|&w| w != 0) {
+        let _ = write!(log_sink, "[gsp]  CrashCat queue non-zero:");
+        for &w in words.iter().take(24) {
+            let _ = write!(log_sink, " {:#010x}", w);
+        }
+        let _ = writeln!(log_sink);
+    }
 }
 
 /// Execute the complete GB202 FSP → FMC → GSP-RM bring-up sequence.
@@ -513,19 +557,27 @@ pub fn boot_gsp_rm(
     let mut log_rm = GspLogRing::alloc("LOGRM", dma)?;
     let (mut msgq, msgq_init_args) = GspMsgq::alloc(dma, fw.abi)?;
 
-    // Pre-enqueue GSP_SET_SYSTEM_INFO (0x48) + SET_REGISTRY (0x49) before FMC boots GSP-RM.
-    let mut sysinfo_wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
-    if let Some(n) = fw.sys_info.encode(&mut sysinfo_wire) {
-        msgq.enqueue_rpc(None, rpc_fn::GSP_SET_SYSTEM_INFO, &sysinfo_wire[..n])?;
-    }
-    let mut reg_wire = [0u8; 512];
     let default_reg = [
         ("RMDisableFeatureDisablement", 1u32),
         ("RMDynBar1P2PEnable", 1u32),
     ];
-    if let Some(n) = encode_packed_registry_dwords(&default_reg, &mut reg_wire) {
-        msgq.enqueue_rpc(None, rpc_fn::SET_REGISTRY, &reg_wire[..n])?;
+
+    if fw.abi == GspAbiVersion::R580 {
+        let mut sysinfo_wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        if let Some(n) = fw.sys_info.encode(&mut sysinfo_wire) {
+            msgq.enqueue_rpc(None, rpc_fn::GSP_SET_SYSTEM_INFO, &sysinfo_wire[..n])?;
+        }
+        let mut reg_wire = [0u8; 512];
+        if let Some(n) = encode_packed_registry_dwords(&default_reg, &mut reg_wire) {
+            msgq.enqueue_rpc(None, rpc_fn::SET_REGISTRY, &reg_wire[..n])?;
+        }
+    } else {
+        // R620 `msgqTxCreate`: initialize TX doorbell to 0 before FSP boots FMC.
+        msgq.init_tx_doorbell(bar0);
     }
+
+    let rm_state_monitor_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
+    let crashcat_buf = dma.alloc_zeroed(64 * 1024, PAGE_SIZE)?;
 
     let mut gsp_args_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let gsp_args = unsafe { gsp_args_buf.as_mut::<GspArgumentsCached>() }.unwrap();
@@ -533,6 +585,24 @@ pub fn boot_gsp_rm(
     gsp_args.size = size_of::<GspArgumentsCached>() as u16;
     gsp_args.flags = 0x02; // GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
     gsp_args.message_queue_init_arguments = msgq_init_args;
+    gsp_args.rm_state_monitor_buffer_args = PaSize {
+        pa: rm_state_monitor_buf.phys,
+        size: rm_state_monitor_buf.len as u64,
+    };
+    if let Some(ucodes) = fw.external_bindata {
+        let ucodes_buf = dma.alloc_copy(ucodes, PAGE_SIZE)?;
+        let bindata_radix3 = dma.build_radix3(ucodes_buf.phys, ucodes_buf.len)?;
+        gsp_args.bindata_args = PaSize {
+            pa: bindata_radix3,
+            size: ucodes_buf.len as u64,
+        };
+        let _ = writeln!(
+            log_sink,
+            "[fw]   staged external bindata ({} KiB, radix3={:#x})",
+            ucodes_buf.len >> 10,
+            bindata_radix3
+        );
+    }
 
     let libos_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let entries = unsafe {
@@ -587,11 +657,12 @@ pub fn boot_gsp_rm(
     let fb_size = gpu::read_usable_vram_bytes(bar0).unwrap_or(fw.fb_size_bytes);
     let frts_size: u64 = 1024 * 1024;
     let vga_workspace_size: u64 = GB202_VGA_WORKSPACE_SIZE;
-    let frts_from_fb_end = ((GB202_FB_END_RESERVE + GB202_PMU_RESERVED_SIZE as u64) + 0x1F_FFFF) & !0x1F_FFFF;
+    let frts_from_fb_end =
+        ((GB202_FB_END_RESERVE + GB202_PMU_RESERVED_SIZE as u64) + 0x1F_FFFF) & !0x1F_FFFF;
     let gsp_fw_heap_size: u64 = calculate_gb202_wpr_heap_size(fb_size);
     let non_wpr_heap_size: u64 = GB202_NON_WPR_HEAP_SIZE;
 
-    // GH100/GB20x WPR2 metadata (`init_wpr_meta_gh100`): leave VRAM offsets zeroed
+    // GH100/GB20x WPR2 metadata (`kgspPopulateWprMeta_GH100`): leave VRAM offsets zeroed
     // so GSP-FMC computes WPR2 placement itself from sizes + PMU reserve.
     let mut wpr_meta_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let wpr = unsafe { wpr_meta_buf.as_mut::<GspFwWprMeta>() }.unwrap();
@@ -613,6 +684,7 @@ pub fn boot_gsp_rm(
     wpr.frts_size = frts_size;
     wpr.vga_workspace_size = vga_workspace_size;
     wpr.pmu_reserved_size = GB202_PMU_RESERVED_SIZE;
+    wpr.set_crashcat_queue(crashcat_buf.phys, crashcat_buf.len as u32);
 
     // Program GB202 FBHUB0 sysmem flush buffer before FSP launches GSP-FMC.
     bar0.write32(
@@ -643,10 +715,8 @@ pub fn boot_gsp_rm(
         reserved: 0,
         boot_args_offset: libos_buf.phys,
     };
-    bp.gsp_rm_mem_params = GspRmMemParams {
-        flush_sysmem_addr_lo: (flush_buf.phys >> 8) as u32,
-        flush_sysmem_addr_hi: (flush_buf.phys >> 40) as u32,
-    };
+    // Non-CC GB202 leaves `gsp_rm_mem_params` zeroed (`kernel_gsp_gh100.c:504-505`).
+    bp.gsp_rm_mem_params = GspRmMemParams::default();
     fence(Ordering::Release);
 
     let cot = NvdmPayloadCot::new(
@@ -674,25 +744,190 @@ pub fn boot_gsp_rm(
         { fsp_resp.error_code }
     );
 
-    // Wait briefly for GSP RISC-V core to enter active state, then ring TX doorbell
-    // for pre-enqueued boot RPCs (GSP_SET_SYSTEM_INFO + SET_REGISTRY) in MSGQ v2.0.
-    for _ in 0..500_000 {
-        let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
-        if (cpuctl & 0x80) != 0 && cpuctl != u32::MAX {
+    // Wait for FSP target mask release (`0xbadfxxxx` clears) and PRIV lockdown unlock (bit 13 == 0).
+    let mut lockdown_unlocked = false;
+    for _ in 0..5_000_000 {
+        let hwcfg2 = bar0.read32(NV_PGSP_FALCON_HWCFG2);
+        if hwcfg2 != u32::MAX
+            && (hwcfg2 & 0xFFFF_0000) != 0xBADF_0000
+            && (hwcfg2 & NV_PGSP_FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN_MASK) == 0
+        {
+            lockdown_unlocked = true;
             break;
         }
         core::hint::spin_loop();
     }
+    let mb0_post = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+    let hwcfg2_post = bar0.read32(NV_PGSP_FALCON_HWCFG2);
+    let cpuctl_post = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
+    let _ = writeln!(
+        log_sink,
+        "[gsp]  post-FMC unlocked={} HWCFG2={:#010x} MB0={:#010x} CPUCTL={:#010x}",
+        lockdown_unlocked, hwcfg2_post, mb0_post, cpuctl_post
+    );
+    bar0.write32(NV_PGSP_FALCON_OS, 0);
+
+    let mut rpc_resp_buf = dma.alloc_zeroed(48 * 1024, PAGE_SIZE)?;
+
+    if fw.abi == GspAbiVersion::R620 {
+        // R620: `GspStatusQueueInit` — wait for GSP-RM to initialize the 512 KiB status queue header.
+        let mut linked = false;
+        for _ in 0..max_polls {
+            if msgq.try_link_status_queue(bar0) {
+                linked = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !linked {
+            log_init.drain_to(log_sink);
+            log_intr.drain_to(log_sink);
+            log_rm.drain_to(log_sink);
+            dump_crashcat_if_present(&crashcat_buf, log_sink);
+            let mb0 = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+            let mb1 = bar0.read32(NV_PGSP_FALCON_MAILBOX1);
+            let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
+            let ch = bar0.read32(NV_PGSP_QUEUE_HEAD_0);
+            let ct = bar0.read32(NV_PGSP_QUEUE_TAIL_0);
+            let qh = bar0.read32(NV_PGSP_MSGQ_HEAD_0);
+            let qt = bar0.read32(NV_PGSP_MSGQ_TAIL_0);
+            let stat_hdr = unsafe {
+                core::ptr::read_volatile(
+                    msgq.shared_buf.ptr.add(msgq.stat_queue_offset) as *const MsgqTxHeader
+                )
+            };
+            let _ = writeln!(
+                log_sink,
+                "[gsp]  StatusQueueInit timeout (MB0={:#010x} MB1={:#010x} CPUCTL={:#010x} CMDQ={}/{} MSGQ={}/{} stat={:?})",
+                mb0, mb1, cpuctl, ch, ct, qh, qt, stat_hdr
+            );
+            return Err(GspBootError::InitDoneTimeout);
+        }
+        let _ = writeln!(log_sink, "[gsp]  R620 status queue linked (MSGQ v2.0 512 KiB)");
+
+        // R620: `kgspSendInitRpcs` — send `GMCAPI_CMD_GSP_INIT` with NVKV system info.
+        let mut kv_req = [0u8; 4096];
+        let kv_len = fw
+            .sys_info
+            .encode_nvkv(&default_reg, &mut kv_req)
+            .ok_or(GspBootError::PayloadTooLarge)?;
+        let init_seq = msgq.send_gmcapi(
+            bar0,
+            GMCAPI_CMD_GSP_INIT,
+            &kv_req[..kv_len],
+            rpc_resp_buf.len as u32,
+        )?;
+        let _ = writeln!(
+            log_sink,
+            "[gsp]  sent GMCAPI_CMD_GSP_INIT (seq={}, {} bytes NVKV)",
+            init_seq, kv_len
+        );
+
+        let resp_slice = rpc_resp_buf.as_mut_slice();
+        for _ in 0..max_polls {
+            if let Some(msg) = msgq.try_recv_msg(bar0, resp_slice) {
+                match msg {
+                    RxMessage::GmcApi(gmc) => {
+                        if gmc.is_response
+                            && gmc.command == GMCAPI_CMD_GSP_INIT
+                            && gmc.sequence == init_seq
+                        {
+                            if gmc.status != 0 {
+                                log_init.drain_to(log_sink);
+                                log_rm.drain_to(log_sink);
+                                dump_crashcat_if_present(&crashcat_buf, log_sink);
+                                return Err(GspBootError::RpcFailed {
+                                    function: GMCAPI_CMD_GSP_INIT,
+                                    status: gmc.status,
+                                });
+                            }
+                            let static_info =
+                                GspStaticInfo::decode_nvkv(&resp_slice[..gmc.payload_len as usize]);
+                            let mut actual_fb = fb_size;
+                            if let Some(info) = static_info {
+                                if info.fb_length > 0 {
+                                    actual_fb = info.fb_length;
+                                }
+                                let _ = writeln!(
+                                    log_sink,
+                                    "[gsp]  GSP_INIT READY fb={} MiB bar1_pde={:#x} bar2_pde={:#x} client={:#x} ({} B NVKV)",
+                                    actual_fb >> 20,
+                                    info.bar1_pde,
+                                    info.bar2_pde,
+                                    info.internal_client,
+                                    gmc.payload_len
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    log_sink,
+                                    "[gsp]  GSP_INIT READY ({} bytes NVKV, fb={} MiB)",
+                                    gmc.payload_len,
+                                    actual_fb >> 20
+                                );
+                            }
+                            return Ok(GspSession {
+                                msgq,
+                                log_init,
+                                log_intr,
+                                log_rm,
+                                libos_dma: libos_buf.phys,
+                                fb_size_bytes: actual_fb,
+                                static_info,
+                                fsp_ucode_major: diag.ucode_major,
+                                fsp_ucode_minor: diag.ucode_minor,
+                            });
+                        }
+                    }
+                    RxMessage::Rpc(hdr) => {
+                        if hdr.function == rpc_fn::EVENT_GSP_RUN_CPU_SEQUENCER {
+                            let mut bus = Bar0SeqBus { bar0 };
+                            let out = sequencer::run_cpu_sequencer(
+                                &mut bus,
+                                &resp_slice[..hdr.payload_len as usize],
+                                libos_buf.phys,
+                            )?;
+                            let _ = writeln!(
+                                log_sink,
+                                "[gsp]  sequencer executed {} commands",
+                                out.commands_executed
+                            );
+                        }
+                    }
+                }
+            }
+            core::hint::spin_loop();
+        }
+
+        log_init.drain_to(log_sink);
+        log_intr.drain_to(log_sink);
+        log_rm.drain_to(log_sink);
+        dump_crashcat_if_present(&crashcat_buf, log_sink);
+        let mb0 = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+        let mb1 = bar0.read32(NV_PGSP_FALCON_MAILBOX1);
+        let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
+        let ch = bar0.read32(NV_PGSP_QUEUE_HEAD_0);
+        let ct = bar0.read32(NV_PGSP_QUEUE_TAIL_0);
+        let qh = bar0.read32(NV_PGSP_MSGQ_HEAD_0);
+        let qt = bar0.read32(NV_PGSP_MSGQ_TAIL_0);
+        let _ = writeln!(
+            log_sink,
+            "[gsp]  GMCAPI_CMD_GSP_INIT timeout (MB0={:#010x} MB1={:#010x} CPUCTL={:#010x} CMDQ={}/{} MSGQ={}/{})",
+            mb0, mb1, cpuctl, ch, ct, qh, qt
+        );
+        return Err(GspBootError::InitDoneTimeout);
+    }
+
+    // Legacy R580 flow: ring doorbell for pre-enqueued GSP_SET_SYSTEM_INFO + SET_REGISTRY.
     msgq.ring_doorbell(bar0);
 
-    let mut rpc_payload = [0u8; 8192];
+    let rpc_payload = rpc_resp_buf.as_mut_slice();
     for step in 0..max_polls {
         if step % 4096 == 0 {
             log_init.drain_to(log_sink);
             log_intr.drain_to(log_sink);
             log_rm.drain_to(log_sink);
         }
-        if let Some(hdr) = msgq.try_recv_rpc(bar0, &mut rpc_payload) {
+        if let Some(hdr) = msgq.try_recv_rpc(bar0, rpc_payload) {
             let _ = writeln!(
                 log_sink,
                 "[gsp]  rx RPC fn={:#x} seq={} res={:#x} len={}",
@@ -732,7 +967,7 @@ pub fn boot_gsp_rm(
                         bar0,
                         rpc_fn::GET_GSP_STATIC_INFO,
                         &[],
-                        &mut rpc_payload,
+                        rpc_payload,
                         max_polls,
                     ) && let Some(info) =
                         GspStaticInfo::decode(&rpc_payload[..shdr.payload_len as usize])
@@ -754,7 +989,7 @@ pub fn boot_gsp_rm(
                         bar0,
                         rpc_fn::GSP_INIT_POST_OBJGPU,
                         &[],
-                        &mut rpc_payload,
+                        rpc_payload,
                         max_polls,
                     );
                     let _ = writeln!(
@@ -773,6 +1008,7 @@ pub fn boot_gsp_rm(
     log_init.drain_to(log_sink);
     log_intr.drain_to(log_sink);
     log_rm.drain_to(log_sink);
+    dump_crashcat_if_present(&crashcat_buf, log_sink);
     let mb0 = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
     let mb1 = bar0.read32(NV_PGSP_FALCON_MAILBOX1);
     let cpuctl = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
@@ -780,13 +1016,10 @@ pub fn boot_gsp_rm(
     let ct = bar0.read32(NV_PGSP_QUEUE_TAIL_0);
     let qh = bar0.read32(NV_PGSP_MSGQ_HEAD_0);
     let qt = bar0.read32(NV_PGSP_MSGQ_TAIL_0);
-    let stat_w0 = unsafe {
-        core::ptr::read_volatile(msgq.shared_buf.ptr.add(msgq.stat_queue_offset) as *const u32)
-    };
     let _ = writeln!(
         log_sink,
-        "[gsp]  INIT_DONE timeout (MB0={:#010x} MB1={:#010x} CPUCTL={:#010x} CMDQ={}/{} MSGQ={}/{} stat_w0={:#010x})",
-        mb0, mb1, cpuctl, ch, ct, qh, qt, stat_w0
+        "[gsp]  INIT_DONE timeout (MB0={:#010x} MB1={:#010x} CPUCTL={:#010x} CMDQ={}/{} MSGQ={}/{})",
+        mb0, mb1, cpuctl, ch, ct, qh, qt
     );
     Err(GspBootError::InitDoneTimeout)
 }
@@ -806,8 +1039,8 @@ mod tests {
         assert_eq!(libos_id8(b"LOGRM"), 0x0000_004C_4F47_524D);
         assert_eq!(libos_id8(b"RMARGS"), 0x0000_524D_4152_4753);
 
-        assert_eq!(calculate_gb202_wpr_heap_size(32 << 30), 0x0870_0000);
-        assert_eq!(calculate_gb202_wpr_heap_size(96 << 30), 0x08D0_0000);
+        assert_eq!(calculate_gb202_wpr_heap_size(32 << 30), 0x0B30_0000);
+        assert_eq!(calculate_gb202_wpr_heap_size(96 << 30), 0x0B90_0000);
 
         let info =
             GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2B85, true);
@@ -825,7 +1058,7 @@ mod tests {
 
     #[test]
     fn msgq_init_pre_enqueue_and_libos_log_ring_drain() {
-        let total = 1024 * 1024;
+        let total = 2 * 1024 * 1024;
         let layout = Layout::from_size_align(total, PAGE_SIZE).unwrap();
         let raw = unsafe { alloc_zeroed(layout) };
         let mut dma = unsafe { DmaAllocator::new(raw as u64, total as u64) };

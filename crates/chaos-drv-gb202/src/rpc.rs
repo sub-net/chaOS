@@ -94,6 +94,22 @@ pub struct RpcMessageHeaderV3 {
     pub cpu_rm_gfid: u32,
 }
 
+/// R620 `GMCAPI_HEADER` (`gmcapi_base.h`, 40 bytes) sent under `NVDM_TYPE_GMCAPI` (`0x26`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GmcApiHeader {
+    pub command: u32,
+    pub size: u32,
+    pub sequence: u64,
+    pub status_or_max_resp: u32,
+    pub reserved: [u32; 5],
+}
+
+pub const GMCAPI_CMD_GSP_INIT: u32 = 0x0001_0001;
+pub const GMCAPI_CMD_GSP_SUSPEND: u32 = 0x0001_0004;
+pub const GMCAPI_HEADER_CMD_MASK: u32 = 0x00FF_FFFF;
+pub const GMCAPI_HEADER_FLAG_RESPONSE: u32 = 0x0100_0000;
+
 /// Decoded incoming GSP-RM RPC message from the MSGQ status ring.
 #[derive(Debug, Clone, Copy)]
 pub struct RxRpcHeader {
@@ -104,10 +120,28 @@ pub struct RxRpcHeader {
     pub payload_len: u32,
 }
 
+/// Decoded incoming R620 GMCAPI message from the MSGQ status ring.
+#[derive(Debug, Clone, Copy)]
+pub struct RxGmcApiHeader {
+    pub command: u32,
+    pub is_response: bool,
+    pub sequence: u64,
+    pub status: u32,
+    pub payload_len: u32,
+}
+
+/// Unified decoded status-queue message (`NVDM_TYPE_RM_RPC` vs `NVDM_TYPE_GMCAPI`).
+#[derive(Debug, Clone, Copy)]
+pub enum RxMessage {
+    Rpc(RxRpcHeader),
+    GmcApi(RxGmcApiHeader),
+}
+
 const _: () = {
     assert!(size_of::<GspMsgQueueElementHeader>() == 24);
     assert!(size_of::<GspMsgQueueElementHeader580>() == 48);
     assert!(size_of::<RpcMessageHeaderV3>() == 32);
+    assert!(size_of::<GmcApiHeader>() == 40);
 };
 
 /// `GSP_SET_SYSTEM_INFO` (`0x48`) wire size (`0x3a8` = 936 bytes).
@@ -196,6 +230,141 @@ impl GspSystemInfo {
         wr64(out, 0x398, self.os_wall_clock_ns);
         Some(GSP_SET_SYSTEM_INFO_BYTES)
     }
+
+    /// Encode R620 `GMCAPI_CMD_GSP_INIT` system info in NVIDIA `NVKV` (`nvkv.h`) format,
+    /// matching `_kgspEncodeSystemInfo` in `kernel_gsp.c`.
+    pub fn encode_nvkv(&self, regkeys: &[(&str, u32)], out: &mut [u8]) -> Option<usize> {
+        let mut w = NvkvWriter::new(out);
+        // PCI IDs: DEVICE_ID (0x0001), SUB_DEVICE_ID (0x0002), REVISION_ID (0x0003)
+        w.push_seq32(0x0001, &[self.pci_vendor_device_id, self.pci_sub_id, self.pci_rev_id])?;
+        // GPU physical BARs (0x1010..0x1013): BAR0, BAR1 (FB), BAR2/3 (INST), IO
+        w.push_seq64(
+            0x1010,
+            &[
+                self.gpu_phys_addr,
+                self.gpu_phys_fb_addr,
+                self.gpu_phys_inst_addr,
+                self.gpu_phys_io_addr,
+            ],
+        )?;
+        // Domain/Bus/Dev/Func (0x1020)
+        w.push_seq64(0x1020, &[self.nv_domain_bus_device_func])?;
+        // HOST_ARCH = X86_64 (1), HOST_OS_TYPE = UNIX (1)
+        w.push_imm32(0x0070, 1)?;
+        w.push_imm32(0x0071, 1)?;
+        // PCI config mirror (0x0010..0x0011 = 0 on Blackwell)
+        w.push_seq32(0x0010, &[0, 0])?;
+        // L1SS / PCIe power / link cap / atomics
+        w.push_imm32(0x0031, 0)?;
+        w.push_seq32(0x0050, &[0, 0, 0])?;
+        w.push_seq64(0x1030, &[0])?;
+        w.push_imm32(0x0020, 0)?;
+        // CONSOLE_MEM_SIZE (0x1031), MAX_USER_VA (0x1032)
+        w.push_seq64(0x1031, &[0, self.max_user_va])?;
+        // CL_FLAGS (0x1033), FHB_BUSINFO (0x1090), CHIPSET_BUSINFO (0x1091), REV_IDs, CHIPSET
+        w.push_seq64(0x1033, &[0])?;
+        w.push_seq64(0x1090, &[0, 0])?;
+        w.push_seq32(0x0090, &[0, 0])?;
+        w.push_imm32(0x0030, 0)?;
+        // HOST_PAGE_SIZE (0x0078) = 4096
+        w.push_imm32(0x0078, 4096)?;
+        // Default timeouts (0x00A0..0x00A2): VGPU, GRAPHICS, COMPUTE (4_000_000 us)
+        w.push_seq32(0x00A0, &[4_000_000, 4_000_000, 4_000_000])?;
+        // HYPERVISOR_TYPE (0x0040) = 0 (NONE/KVM), VIRTUAL_CONFIG_BITS (0x0041) = 0
+        w.push_seq32(0x0040, &[0, 0])?;
+        // VF info (0x0080..0x0081, 0x1050..0x1052)
+        w.push_seq32(0x0080, &[0, 0])?;
+        w.push_seq64(0x1050, &[0, 0, 0])?;
+        // SYS_TIMER_OFFSET_NS (0x1040)
+        w.push_seq64(0x1040, &[0])?;
+        // GRID_BUILD_CSP (0x0060)
+        w.push_imm32(0x0060, 0)?;
+        // Flags: PCIE_FLAGS (0x1000), PLATFORM_FLAGS (0x1001), FEATURE_FLAGS (0x1002), VF_FLAGS (0x1003)
+        let pcie_flags = (1u64 << 1) | (1u64 << 2); // FLR_SUPPORTED | 64B_BAR0_SUPPORTED
+        let platform_flags = if self.is_passthru { 1u64 << 1 } else { 0 };
+        let feature_flags = 1u64 << 8; // DEFAULT_CHANNEL_INTERLEAVED_SCHED
+        w.push_seq64(0x1000, &[pcie_flags, platform_flags, feature_flags, 0])?;
+        // Driver identity & unstable interface opt-in
+        w.push_string8(0x1100, b"NVRM")?;
+        w.push_string8(0x1101, b"620.73.04")?;
+        w.push_imm32(0x1102, 0)?;
+        w.push_imm32(0x1110, 0x3)?; // UNSTABLE_INTERFACE_SUPPORT: RPC | EVENTS
+        // Registry key/value pairs (0x3070 = REGKEY_NAME, 0x3071 = REGKEY_VALUE_U32)
+        for &(name, val) in regkeys {
+            w.push_string8(0x3070, name.as_bytes())?;
+            w.push_imm32(0x3071, val)?;
+        }
+        Some(w.finish())
+    }
+}
+
+struct NvkvWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> NvkvWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn push_u64(&mut self, v: u64) -> Option<()> {
+        if self.pos + 8 > self.buf.len() {
+            return None;
+        }
+        self.buf[self.pos..self.pos + 8].copy_from_slice(&v.to_le_bytes());
+        self.pos += 8;
+        Some(())
+    }
+
+    fn push_imm32(&mut self, key: u16, val: u32) -> Option<()> {
+        // opcode=0 (IMM32), idx=0
+        let word = (key as u64) | ((val as u64) << 32);
+        self.push_u64(word)
+    }
+
+    fn push_seq32(&mut self, start_key: u16, vals: &[u32]) -> Option<()> {
+        // opcode=1 (SEQ32), idx=0, zero-padded to 8 bytes
+        let hdr = (start_key as u64) | (1u64 << 28) | ((vals.len() as u64) << 32);
+        self.push_u64(hdr)?;
+        let mut i = 0;
+        while i < vals.len() {
+            let lo = vals[i] as u64;
+            let hi = vals.get(i + 1).copied().unwrap_or(0) as u64;
+            self.push_u64(lo | (hi << 32))?;
+            i += 2;
+        }
+        Some(())
+    }
+
+    fn push_seq64(&mut self, start_key: u16, vals: &[u64]) -> Option<()> {
+        // opcode=2 (SEQ64), idx=0
+        let hdr = (start_key as u64) | (2u64 << 28) | ((vals.len() as u64) << 32);
+        self.push_u64(hdr)?;
+        for &v in vals {
+            self.push_u64(v)?;
+        }
+        Some(())
+    }
+
+    fn push_string8(&mut self, key: u16, s: &[u8]) -> Option<()> {
+        // opcode=3 (ARRAY8), NUL-terminated, zero-padded to 8 bytes
+        let count = s.len() + 1;
+        let padded = (count + 7) & !7;
+        if self.pos + 8 + padded > self.buf.len() {
+            return None;
+        }
+        let hdr = (key as u64) | (3u64 << 28) | ((count as u64) << 32);
+        self.push_u64(hdr)?;
+        self.buf[self.pos..self.pos + padded].fill(0);
+        self.buf[self.pos..self.pos + s.len()].copy_from_slice(s);
+        self.pos += padded;
+        Some(())
+    }
+
+    fn finish(self) -> usize {
+        self.pos
+    }
 }
 
 /// Encode a `PACKED_REGISTRY_TABLE` (`SET_REGISTRY = 0x49`) of DWORD entries.
@@ -255,6 +424,98 @@ impl GspStaticInfo {
             internal_device: rd32(0x6C4),
             internal_subdevice: rd32(0x6C8),
         })
+    }
+
+    /// Decode R620 `GMCAPI_CMD_GSP_INIT` static config response in `NVKV` format (`gmcapi_gsp_config.h`).
+    pub fn decode_nvkv(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 8 {
+            return None;
+        }
+        let mut info = Self::default();
+        let mut seen = false;
+        let mut pos = 0usize;
+        let apply_u32 = |info: &mut Self, seen: &mut bool, key: u16, val: u32| match key {
+            0x0FF0 => {
+                info.internal_client = val;
+                *seen = true;
+            }
+            0x0FF1 => info.internal_device = val,
+            0x0FF2 => info.internal_subdevice = val,
+            _ => {}
+        };
+        let apply_u64 = |info: &mut Self, seen: &mut bool, key: u16, val: u64| match key {
+            0x1001 => info.split_vas = (val & (1u64 << 7)) != 0,
+            0x1010 => {
+                info.fb_length = val;
+                *seen = true;
+            }
+            0x1020 => {
+                info.bar1_pde = val;
+                *seen = true;
+            }
+            0x1021 => info.bar2_pde = val,
+            _ => {}
+        };
+
+        while pos + 8 <= bytes.len() {
+            let hdr = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            pos += 8;
+            let key = (hdr & 0xFFFF) as u16;
+            let opcode = ((hdr >> 28) & 0xF) as u8;
+            let count = (hdr >> 32) as u32;
+            match opcode {
+                0x0 => apply_u32(&mut info, &mut seen, key, count),
+                0x1 => {
+                    let n = count as usize;
+                    let padded = (n.checked_mul(4)?.checked_add(7)?) & !7;
+                    if pos + padded > bytes.len() {
+                        break;
+                    }
+                    for i in 0..n {
+                        let o = pos + i * 4;
+                        let v = u32::from_le_bytes(bytes[o..o + 4].try_into().ok()?);
+                        apply_u32(&mut info, &mut seen, key.wrapping_add(i as u16), v);
+                    }
+                    pos += padded;
+                }
+                0x2 => {
+                    let n = count as usize;
+                    let byte_len = n.checked_mul(8)?;
+                    if pos + byte_len > bytes.len() {
+                        break;
+                    }
+                    for i in 0..n {
+                        let o = pos + i * 8;
+                        let v = u64::from_le_bytes(bytes[o..o + 8].try_into().ok()?);
+                        apply_u64(&mut info, &mut seen, key.wrapping_add(i as u16), v);
+                    }
+                    pos += byte_len;
+                }
+                0x3 => {
+                    let padded = (count as usize).checked_add(7)? & !7;
+                    if pos + padded > bytes.len() {
+                        break;
+                    }
+                    pos += padded;
+                }
+                0x4 => {
+                    let padded = ((count as usize).checked_mul(4)?.checked_add(7)?) & !7;
+                    if pos + padded > bytes.len() {
+                        break;
+                    }
+                    pos += padded;
+                }
+                0x5 => {
+                    let byte_len = (count as usize).checked_mul(8)?;
+                    if pos + byte_len > bytes.len() {
+                        break;
+                    }
+                    pos += byte_len;
+                }
+                _ => break,
+            }
+        }
+        seen.then_some(info)
     }
 }
 

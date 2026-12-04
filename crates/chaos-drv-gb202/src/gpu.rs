@@ -146,6 +146,10 @@ pub struct ProbedGpu {
     pub pci: PciDevice,
     pub bar0: PciBar,
     pub bar1: Option<PciBar>,
+    /// BAR2/3 (`gpuPhysInstAddr`, 32 MiB 64-bit BAR on Blackwell).
+    pub bar2: Option<PciBar>,
+    /// PCI Subsystem ID (`(subdevice_id << 16) | subvendor_id` at config offset `0x2C`).
+    pub subsystem_id: u32,
     pub chip: ChipId,
 }
 
@@ -167,6 +171,8 @@ pub unsafe fn probe_nvidia_gpu(ecam: &Ecam, pci: PciDevice) -> Result<ProbedGpu,
         return Err(ProbeError::Bar0TooSmall);
     }
     let bar1 = ecam.probe_bar(pci.addr, 1);
+    let bar2 = ecam.probe_bar(pci.addr, 3);
+    let subsystem_id = ecam.read32(pci.addr, 0x2C);
 
     ecam.enable_mmio_and_bus_master(pci.addr);
 
@@ -184,6 +190,8 @@ pub unsafe fn probe_nvidia_gpu(ecam: &Ecam, pci: PciDevice) -> Result<ProbedGpu,
         pci,
         bar0,
         bar1,
+        bar2,
+        subsystem_id,
         chip,
     })
 }
