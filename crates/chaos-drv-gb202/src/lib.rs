@@ -8,6 +8,7 @@
 //! streaming.
 
 pub mod channel;
+pub mod exec;
 pub mod firmware;
 pub mod fsp;
 pub mod gpu;

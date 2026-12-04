@@ -356,7 +356,10 @@ impl GspSession {
     ) -> Result<RxRpcHeader, GspBootError> {
         let _seq = self.msgq.send_rpc(bar0, function, req_payload)?;
         for _ in 0..max_polls {
-            if let Some(hdr) = self.msgq.try_recv_rpc(bar0, resp_buf) {
+            if let Some(msg) = self.msgq.try_recv_msg(bar0, resp_buf) {
+                let RxMessage::Rpc(hdr) = msg else {
+                    continue;
+                };
                 if hdr.function == rpc_fn::EVENT_GSP_RUN_CPU_SEQUENCER {
                     let mut bus = Bar0SeqBus { bar0 };
                     let _ = sequencer::run_cpu_sequencer(
@@ -414,6 +417,45 @@ impl GspSession {
         )
     }
 
+    /// Issue `GSP_RM_ALLOC` (`0x67`), copy any returned parameter bytes back into
+    /// `params`, and return the inner RM status (`+0x10` in the RPC response).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_alloc_inout(
+        &mut self,
+        bar0: &MmioRegion,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class_id: u32,
+        params: &mut [u8],
+        max_polls: u32,
+    ) -> Result<u32, GspBootError> {
+        let mut resp = [0u8; 0x20 + 512];
+        let hdr = self.rm_alloc(
+            bar0,
+            client,
+            parent,
+            object,
+            class_id,
+            params,
+            &mut resp,
+            max_polls,
+        )?;
+        let plen = hdr.payload_len as usize;
+        if plen < 0x18 {
+            return Err(GspBootError::RpcFailed {
+                function: rpc_fn::GSP_RM_ALLOC,
+                status: 0xFFFF_FFFF,
+            });
+        }
+        let status = u32::from_le_bytes(resp[0x10..0x14].try_into().unwrap());
+        let out_avail = plen.saturating_sub(0x20).min(params.len());
+        if out_avail > 0 {
+            params[..out_avail].copy_from_slice(&resp[0x20..0x20 + out_avail]);
+        }
+        Ok(status)
+    }
+
     /// Issue `GSP_RM_CONTROL` (`0x4C`) against an allocated RM object.
     #[allow(clippy::too_many_arguments)]
     pub fn rm_control(
@@ -426,8 +468,8 @@ impl GspSession {
         resp_buf: &mut [u8],
         max_polls: u32,
     ) -> Result<RxRpcHeader, GspBootError> {
-        let mut req = [0u8; 0x28 + 1024];
-        if params.len() > 1024 {
+        let mut req = [0u8; 0x28 + 4096];
+        if params.len() > 4096 {
             return Err(GspBootError::PayloadTooLarge);
         }
         req[0x00..0x04].copy_from_slice(&client.to_le_bytes());
@@ -443,6 +485,35 @@ impl GspSession {
             resp_buf,
             max_polls,
         )
+    }
+
+    /// Issue `GSP_RM_CONTROL` (`0x4C`), copy output parameter bytes back into
+    /// `params`, and return the inner RM status (`+0x0C` in the RPC response).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_control_inout(
+        &mut self,
+        bar0: &MmioRegion,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        max_polls: u32,
+    ) -> Result<u32, GspBootError> {
+        let mut resp = [0u8; 0x28 + 4096];
+        let hdr = self.rm_control(bar0, client, object, cmd, params, &mut resp, max_polls)?;
+        let plen = hdr.payload_len as usize;
+        if plen < 0x14 {
+            return Err(GspBootError::RpcFailed {
+                function: rpc_fn::GSP_RM_CONTROL,
+                status: 0xFFFF_FFFF,
+            });
+        }
+        let status = u32::from_le_bytes(resp[0x0C..0x10].try_into().unwrap());
+        let out_avail = plen.saturating_sub(0x28).min(params.len());
+        if out_avail > 0 {
+            params[..out_avail].copy_from_slice(&resp[0x28..0x28 + out_avail]);
+        }
+        Ok(status)
     }
 
     /// Issue `FREE` (`0x0A`) to destroy an allocated RM object.

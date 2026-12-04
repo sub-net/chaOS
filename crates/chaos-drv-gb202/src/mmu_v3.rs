@@ -154,6 +154,27 @@ pub const fn make_pte(
         | peer_bits
 }
 
+/// Encode an MMU V3 PTE matching NVIDIA's kernel-side `kgmmuTranslatePtePcfFromSw_GH100`
+/// (supports explicit `kind`, e.g. `PTE_KIND_SMSKED_MESSAGE = 0xF` for the Blackwell BAR1 doorbell).
+#[inline]
+pub const fn make_rm_pte(
+    phys: u64,
+    sysmem: bool,
+    kind: u8,
+    privileged: bool,
+    read_only: bool,
+) -> u64 {
+    let pcf: u64 = 0x10
+        | if sysmem { 0x1 } else { 0 }
+        | if privileged { 0x2 } else { 0 }
+        | if read_only { 0xC } else { 0 };
+    PTE_VALID_TRUE
+        | if sysmem { 2 << 1 } else { 0 }
+        | (pcf << 3)
+        | (((kind as u64) & 0xF) << 8)
+        | (phys & 0x000F_FFFF_FFFF_F000)
+}
+
 #[inline]
 pub const fn make_sparse_pte() -> u64 {
     PTE_PCF_SPARSE << 3

@@ -205,10 +205,22 @@ impl<const N: usize> PushBuffer<N> {
     }
 }
 
-/// Compute the 32-bit doorbell token written to `NV_USERMODE_NOTIFY_CHANNEL_PENDING`.
+/// Compute the 32-bit doorbell token written to `NV_USERMODE_NOTIFY_CHANNEL_PENDING`
+/// on Hopper (`GH100`) and earlier.
 #[inline]
 pub const fn work_submit_token(runlist_id: u16, chid: u16) -> u32 {
     ((runlist_id as u32) << 16) | ((chid as u32) & 0x0FFF)
+}
+
+/// Blackwell (`GB202`) runlist doorbell bit (`kfifoGenerateWorkSubmitTokenHal_GB202`).
+/// Without bit 30 set, GB202 ignores the doorbell write and never fetches GPFIFO work.
+pub const RUNLIST_DOORBELL_GB202: u32 = 1 << 30;
+
+/// Compute the 32-bit Blackwell (`GB202`) doorbell token written to
+/// `NV_USERMODE_NOTIFY_CHANNEL_PENDING` (`BAR0 + 0x00BB_0090`).
+#[inline]
+pub const fn work_submit_token_gb202(runlist_id: u16, chid: u16) -> u32 {
+    RUNLIST_DOORBELL_GB202 | ((runlist_id as u32) << 16) | ((chid as u32) & 0x0FFF)
 }
 
 /// Read the GPU monotonic nanosecond timer (`PTIMER`) from `BAR0 + 0x00BB_0080/84`
@@ -254,5 +266,6 @@ mod tests {
         assert_eq!(gp[0], 0x0000_1000);
         assert_eq!(gp[1], 0x01 | ((pb.len_words() as u32) << 10));
         assert_eq!(work_submit_token(2, 5), 0x0002_0005);
+        assert_eq!(work_submit_token_gb202(2, 5), 0x4002_0005);
     }
 }
