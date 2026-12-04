@@ -63,12 +63,12 @@ pub const GS_UKERNEL_READY: u8 = 0xF0;
 pub const GUC_WOPCM_UCODE_OFFSET: u32 = 0x2000;
 /// GGTT PTE valid/present bit (`XE_PAGE_PRESENT`).
 pub const GGTT_PTE_PRESENT: u64 = 1 << 0;
-/// Default GGTT virtual offset used for staging GuC firmware (1 MiB).
-const GUC_FW_GGTT_OFFSET: u64 = 0x0010_0000;
-/// GGTT virtual offset for minimal GuC log buffer (2 MiB, 16 KiB = 4 pages).
-const GUC_LOG_GGTT_OFFSET: u64 = 0x0020_0000;
-/// GGTT virtual offset for minimal GuC ADS buffer (2.25 MiB, 256 KiB = 64 pages).
-const GUC_ADS_GGTT_OFFSET: u64 = 0x0024_0000;
+/// Default GGTT virtual offset used for staging GuC firmware (16 MiB, above WOPCM).
+const GUC_FW_GGTT_OFFSET: u64 = 0x0100_0000;
+/// GGTT virtual offset for minimal GuC log buffer (17 MiB, 16 KiB = 4 pages).
+const GUC_LOG_GGTT_OFFSET: u64 = 0x0110_0000;
+/// GGTT virtual offset for minimal GuC ADS buffer (32 MiB, holds ADS + private_data).
+const GUC_ADS_GGTT_OFFSET: u64 = 0x0200_0000;
 /// Default 2 MiB WOPCM partition if unlocked.
 const DEFAULT_GUC_WOPCM_SIZE: u32 = 2 * 1024 * 1024;
 const DEFAULT_GUC_WOPCM_OFFSET: u32 = 0x0008_0000;
@@ -241,8 +241,13 @@ pub fn boot_guc(
     let log_buf = dma
         .alloc_zeroed(PAGE_SIZE * 4, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
+    const ADS_POLICIES_OFF: usize = 0x2000;
+    const ADS_SYSINFO_OFF: usize = 0x3000;
+    const ADS_PRIVATE_OFF: usize = 0x4000;
+    let private_data_len = fw.private_data_size.max(PAGE_SIZE * 64);
+    let ads_total_len = (ADS_PRIVATE_OFF + private_data_len).next_multiple_of(PAGE_SIZE);
     let mut ads_buf = dma
-        .alloc_zeroed(PAGE_SIZE * 64, PAGE_SIZE)
+        .alloc_zeroed(ads_total_len, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
 
     // Populate minimal pre-hwconfig GuC Additional Data Struct (ADS) in `ads_buf`
@@ -250,11 +255,8 @@ pub fn boot_guc(
     //   +0x0000: struct guc_ads (reg_state_list[16][32] = 0x1000B, then GGTT pointers)
     //   +0x2000: struct guc_policies (dpc_promote_time=500000, is_valid=1, max_num_wi=15)
     //   +0x3000: struct guc_gt_system_info (mapping_table[16][32] = 32 invalid sentinel)
-    //   +0x4000: 240 KiB zeroed GuC private_data region
+    //   +0x4000: zeroed GuC private_data region (sized from CSS `private_data_size`)
     {
-        const ADS_POLICIES_OFF: usize = 0x2000;
-        const ADS_SYSINFO_OFF: usize = 0x3000;
-        const ADS_PRIVATE_OFF: usize = 0x4000;
         let ads_slice = ads_buf.as_mut_slice();
         let wr32 = |buf: &mut [u8], off: usize, val: u32| {
             buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
@@ -276,7 +278,7 @@ pub fn boot_guc(
         for (base, len) in [
             (fw_buf.phys, fw.raw.len()),
             (log_buf.phys, PAGE_SIZE * 4),
-            (ads_buf.phys, PAGE_SIZE * 64),
+            (ads_buf.phys, ads_total_len),
         ] {
             let mut off = 0usize;
             while off < len {
@@ -296,7 +298,7 @@ pub fn boot_guc(
     // Map firmware (CSS header + uCode + RSA-3072), log buffer, and minimal ADS into GGTT.
     ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys, fw.raw.len())?;
     ggtt_map_sysmem(bar0, GUC_LOG_GGTT_OFFSET, log_buf.phys, PAGE_SIZE * 4)?;
-    ggtt_map_sysmem(bar0, GUC_ADS_GGTT_OFFSET, ads_buf.phys, PAGE_SIZE * 64)?;
+    ggtt_map_sysmem(bar0, GUC_ADS_GGTT_OFFSET, ads_buf.phys, ads_total_len)?;
 
     // Write pre-hwconfig GuC init params into SOFT_SCRATCH(0..15) (xe `guc_init_params`).
     let log_params = (1u32 << 0) | (1u32 << 1) | ((GUC_LOG_GGTT_OFFSET as u32) & !0xFFF);

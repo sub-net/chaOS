@@ -28,6 +28,7 @@ pub struct UcCssView<'a> {
     pub rsa_sig_offset: usize,
     pub ucode_offset: usize,
     pub ucode_size: usize,
+    pub private_data_size: usize,
 }
 
 impl<'a> UcCssView<'a> {
@@ -80,6 +81,8 @@ impl<'a> UcCssView<'a> {
             return Err(FirmwareError::InvalidPayloadBounds);
         }
 
+        let private_data_size = rd32(0x78) as usize;
+
         Ok(Self {
             raw,
             header_bytes,
@@ -90,6 +93,7 @@ impl<'a> UcCssView<'a> {
             rsa_sig_offset,
             ucode_offset,
             ucode_size,
+            private_data_size,
         })
     }
 
