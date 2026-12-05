@@ -3,9 +3,9 @@
 //! Shares a single 57-bit MMU V3 VASpace (`FERMI_VASPACE_A`) across:
 //! - One async Copy Engine channel (`0xCAB5`) with an 8 MiB 2 MiB-hugepage sysmem
 //!   DMA bounce buffer for multi-gigabyte weight uploads and VRAM zeroing.
-//! - One `GR0` compute channel (`BLACKWELL_COMPUTE_B` `0xCEC0`) with sysmem-resident
-//!   QMD v5.0, constant-buffer `c[0x0]`, and pushbuffer rings supporting up to 1024
-//!   chained kernels per doorbell submission.
+//! - One `GR0` compute channel (`BLACKWELL_COMPUTE_B` `0xCEC0`) with GDDR7-resident
+//!   QMD v5.0 and constant-buffer `c[0x0]` rings supporting up to 8192 SKED-chained
+//!   (`DEPENDENT_QMD0`) pre-recorded kernels per session.
 
 use core::fmt::Write;
 use core::sync::atomic::{Ordering, fence};

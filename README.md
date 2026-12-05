@@ -26,7 +26,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 | `nfsv3` | no | Pure-Rust IPv6 TCP NFSv3 client (`chaos-nfsv3`: RPCBIND v3 `tcp6`, MOUNT v3, privileged ports `< 1024`, symlink-aware `lookup_path`, `READDIRPLUS`, and pipelined `stream_file` for multi-GiB LLM weight loading) |
 | `l2-fabric` | no | Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType `0x88B5`, CRC32, MTU 1500..=9000, up to 8,980 B/frame) for dedicated switch-ASIC L2 VLAN replication/RPC |
 | `virtio-pmem` | no | `virtio-pmem` zero-copy mapped `&'static [u8]` host aperture driver |
-| `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, LIBOS logs) |
+| `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, async Copy Engine `0xCAB5`, Compute `0xCEC0`, 8,192-slot GDDR7 SKED-chained QMD v5.0 graphs) |
 | `gpu-bmg` | no | Clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (`chaos-drv-bmg`: `GMD_ID`, Forcewake, GuC WOPCM/DMA, CTB) |
 
 ## Write a Module

@@ -117,6 +117,7 @@ struct FirmwareHandoff {
     #[cfg(any(feature = "alloc", feature = "dma"))]
     ram_len: u64,
     #[cfg(feature = "acpi")]
+    #[allow(dead_code)]
     acpi_tables: Option<crate::acpi::AcpiTables>,
     #[cfg(feature = "esp-fs")]
     staged_files: crate::esp_fs::StagedFileTable,
