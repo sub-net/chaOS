@@ -88,12 +88,36 @@ const CHID_CE: u16 = 17;
 
 const NV2080_CTRL_CMD_PERF_BOOST: u32 = 0x2080_200A;
 const NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+const NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
+const NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS: u32 = 0x2080_8513;
+const NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE: u32 = 0x0000_1500;
+const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_A607;
+const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS_ALT: u32 = 0x2080_2607;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET: u32 = 0x2080_A61D;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET: u32 = 0x2080_E61E;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET_ALT: u32 = 0x2080_261D;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET_ALT: u32 = 0x2080_261E;
 const PMGR_PWR_POLICY_IDX_TGP: u8 = 0x01;
 const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
+
+/// Live Ring-0 GB202 hardware telemetry snapshot queried via GSP-RM.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuTelemetry {
+    /// Primary GPU die temperature in millidegrees Celsius (e.g. `54000` = `54.0 °C`, `0` if unavailable).
+    pub temp_mc: u32,
+    /// Instantaneous Total GPU Power draw in milliwatts (`0` if unavailable).
+    pub power_mw: u32,
+    /// Enforced Total GPU Power (TGP) cap in milliwatts.
+    pub power_limit_mw: u32,
+    /// Current performance P-state bitmask (`1` = P0).
+    pub pstate: u32,
+    /// Allocated GDDR7 VRAM in MiB.
+    pub vram_used_mib: u32,
+    /// Raw sensor reading returned by GSP-RM (for boot diagnostics).
+    pub raw_temp: i32,
+    /// RM status code of the thermal query (`0` = `NV_OK`).
+    pub temp_status: u32,
+}
 
 /// Default Total GPU Power (TGP) cap in milliwatts (450 W) enforced after GSP-RM
 /// boot to keep dual-GPU servers inside PSU/12VHPWR transient budgets under
@@ -115,6 +139,8 @@ const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0180_0000; // 16 MiB in GDDR7 V
 pub struct BlackwellRuntime {
     pd4: u64,
     valloc: VramBumpAlloc,
+    vram_total_bytes: u64,
+    power_limit_mw: u32,
     next_vram_va: u64,
     _globals: GrGlobals,
 
@@ -425,6 +451,8 @@ impl BlackwellRuntime {
         let mut rt = Self {
             pd4,
             valloc,
+            vram_total_bytes,
+            power_limit_mw: DEFAULT_POWER_LIMIT_MW,
             next_vram_va: VRAM_ARENA_VA_BASE,
             _globals: globals,
             gr_runlist,
@@ -556,6 +584,7 @@ impl BlackwellRuntime {
         rb_p[1] = PMGR_PWR_POLICY_LIMIT_ID_REQUESTED;
         let _ = session.rm_control_inout(bar0, H_CLIENT, H_SUBDEV, get_cmd, &mut rb_p, MAX_POLLS);
         let pwr_after_mw = u32::from_le_bytes([rb_p[4], rb_p[5], rb_p[6], rb_p[7]]);
+        rt.power_limit_mw = if pwr_after_mw > 0 { pwr_after_mw } else { target_mw };
         let _ = writeln!(
             log_sink,
             "[perf] Power limit (TGP): before={}W target={}W set_st={:?} after={}W",
@@ -563,6 +592,18 @@ impl BlackwellRuntime {
             target_mw / 1000,
             pwr_set_st,
             pwr_after_mw / 1000,
+        );
+        let t0_tel = rt.query_telemetry(bar0, session);
+        let _ = writeln!(
+            log_sink,
+            "[perf] Telemetry: temp={}.{}C (raw={} st=0x{:x}) pwr={}W/{}W pstate=0x{:x}",
+            t0_tel.temp_mc / 1000,
+            (t0_tel.temp_mc % 1000) / 100,
+            t0_tel.raw_temp,
+            t0_tel.temp_status,
+            t0_tel.power_mw / 1000,
+            t0_tel.power_limit_mw / 1000,
+            t0_tel.pstate,
         );
 
         // 9. Bind objects once on each persistent channel (`SET_OBJECT` + SMEM/LMEM windows).
@@ -1107,6 +1148,126 @@ impl BlackwellRuntime {
     /// Return unallocated GDDR7 VRAM remaining in the runtime bump allocator.
     pub fn free_vram_bytes(&self) -> u64 {
         self.valloc.remaining_bytes()
+    }
+
+    /// Return allocated GDDR7 VRAM in MiB (excluding the reserved top 512 MiB WPR2 region).
+    pub fn vram_used_mib(&self) -> u32 {
+        let used = self.vram_total_bytes.saturating_sub(self.valloc.remaining_bytes());
+        (used / (1024 * 1024)) as u32
+    }
+
+    /// Query live GPU die temperature, power draw, TGP cap, P-state, and VRAM usage via GSP-RM.
+    pub fn query_telemetry(&self, bar0: &MmioRegion, session: &mut GspSession) -> GpuTelemetry {
+        const POLLS: u32 = 5_000_000;
+        let mut tel = GpuTelemetry {
+            power_limit_mw: self.power_limit_mw,
+            vram_used_mib: self.vram_used_mib(),
+            ..Default::default()
+        };
+
+        // 1. Primary GPU die temperature via `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` (792 B).
+        let mut th = [0u8; 792];
+        th[0..4].copy_from_slice(&1u32.to_le_bytes()); // clientAPIVersion = 1
+        th[4..8].copy_from_slice(&0u32.to_le_bytes()); // clientAPIRevision = 0
+        th[8..12].copy_from_slice(&24u32.to_le_bytes()); // clientInstructionSizeOf = 24
+        th[12..16].copy_from_slice(&0u32.to_le_bytes()); // executeFlags = DEFAULT
+        th[20..24].copy_from_slice(&1u32.to_le_bytes()); // instructionListSize = 1
+        // instructionList[0] at offset 24: [result, executed, opcode, sensorIndex, value, _]
+        th[32..36].copy_from_slice(
+            &NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE.to_le_bytes(),
+        );
+        th[36..40].copy_from_slice(&0u32.to_le_bytes()); // sensorIndex = 0 (GPU die)
+
+        let st = match session.rm_control_inout(
+            bar0,
+            H_CLIENT,
+            H_SUBDEV,
+            NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2,
+            &mut th,
+            POLLS,
+        ) {
+            Ok(0) => 0,
+            _ => {
+                th.fill(0);
+                th[0..4].copy_from_slice(&1u32.to_le_bytes());
+                th[8..12].copy_from_slice(&24u32.to_le_bytes());
+                th[20..24].copy_from_slice(&1u32.to_le_bytes());
+                th[32..36].copy_from_slice(
+                    &NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE.to_le_bytes(),
+                );
+                match session.rm_control_inout(
+                    bar0,
+                    H_CLIENT,
+                    H_SUBDEV,
+                    NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS,
+                    &mut th,
+                    POLLS,
+                ) {
+                    Ok(code) => code,
+                    Err(_) => 0xFFFF_FFFF,
+                }
+            }
+        };
+        tel.temp_status = st;
+        if st == 0 {
+            let instr_res = u32::from_le_bytes([th[24], th[25], th[26], th[27]]);
+            let executed = u32::from_le_bytes([th[28], th[29], th[30], th[31]]);
+            let raw = i32::from_le_bytes([th[40], th[41], th[42], th[43]]);
+            tel.raw_temp = raw;
+            if instr_res == 0 && executed != 0 && raw > 0 {
+                // NVTemp may be signed 24.8 fixed-point (1/256 C) or whole C.
+                tel.temp_mc = if raw > 256 {
+                    ((raw as u64) * 1000 / 256) as u32
+                } else {
+                    (raw as u32) * 1000
+                };
+            }
+        }
+
+        // 2. Best-effort live Total GPU Power draw (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`).
+        let mut pwr = [0u8; 4096];
+        let pwr_ok = matches!(
+            session.rm_control_inout(
+                bar0,
+                H_CLIENT,
+                H_SUBDEV,
+                NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &mut pwr,
+                POLLS,
+            ),
+            Ok(0)
+        ) || matches!(
+            session.rm_control_inout(
+                bar0,
+                H_CLIENT,
+                H_SUBDEV,
+                NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS_ALT,
+                &mut pwr,
+                POLLS,
+            ),
+            Ok(0)
+        );
+        if pwr_ok {
+            let mw = u32::from_le_bytes([pwr[0], pwr[1], pwr[2], pwr[3]]);
+            if mw > 0 && mw <= 1_000_000 {
+                tel.power_mw = mw;
+            }
+        }
+
+        // 3. Current P-state.
+        let mut ps = [0u8; 4];
+        if let Ok(0) = session.rm_control_inout(
+            bar0,
+            H_CLIENT,
+            H_SUBDEV,
+            NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
+            &mut ps,
+            POLLS,
+        ) {
+            tel.pstate = u32::from_le_bytes(ps);
+        }
+
+        tel
     }
 
     /// Fill `len_bytes` (must be a multiple of 4) in GDDR7 VRAM with `val` using CE remap memset.

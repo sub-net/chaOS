@@ -170,7 +170,23 @@ pub struct ShmHeader {
     pub ring_capacity: AtomicU32,
     pub gsp_state: AtomicU32,
     pub dma_pool_mib: AtomicU32,
-    pub _pad: [u32; 3],
+    pub gpu_temp_mc: AtomicU32,
+    pub gpu_power_mw: AtomicU32,
+    pub gpu_power_limit_mw: AtomicU32,
+    pub gpu_pstate: AtomicU32,
+    pub gpu_vram_used_mib: AtomicU32,
+    pub gpu_telemetry_seq: AtomicU32,
+}
+
+/// Snapshot of live Ring-0 GPU telemetry written by the unikernel into `ShmHeader`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShmGpuTelemetry {
+    pub temp_mc: u32,
+    pub power_mw: u32,
+    pub power_limit_mw: u32,
+    pub pstate: u32,
+    pub vram_used_mib: u32,
+    pub seq: u32,
 }
 
 #[repr(C, align(64))]
@@ -364,6 +380,40 @@ impl ShmLayout {
 
     pub fn gsp_state(&self) -> GspState {
         GspState::from_u32(self.header.gsp_state.load(Ordering::Acquire))
+    }
+
+    pub fn record_gpu_telemetry(
+        &self,
+        temp_mc: u32,
+        power_mw: u32,
+        power_limit_mw: u32,
+        pstate: u32,
+        vram_used_mib: u32,
+    ) {
+        self.header.gpu_temp_mc.store(temp_mc, Ordering::Relaxed);
+        self.header.gpu_power_mw.store(power_mw, Ordering::Relaxed);
+        self.header
+            .gpu_power_limit_mw
+            .store(power_limit_mw, Ordering::Relaxed);
+        self.header.gpu_pstate.store(pstate, Ordering::Relaxed);
+        self.header
+            .gpu_vram_used_mib
+            .store(vram_used_mib, Ordering::Relaxed);
+        self.header
+            .gpu_telemetry_seq
+            .fetch_add(1, Ordering::Release);
+    }
+
+    pub fn read_gpu_telemetry(&self) -> ShmGpuTelemetry {
+        let seq = self.header.gpu_telemetry_seq.load(Ordering::Acquire);
+        ShmGpuTelemetry {
+            temp_mc: self.header.gpu_temp_mc.load(Ordering::Relaxed),
+            power_mw: self.header.gpu_power_mw.load(Ordering::Relaxed),
+            power_limit_mw: self.header.gpu_power_limit_mw.load(Ordering::Relaxed),
+            pstate: self.header.gpu_pstate.load(Ordering::Relaxed),
+            vram_used_mib: self.header.gpu_vram_used_mib.load(Ordering::Relaxed),
+            seq,
+        }
     }
 }
 
