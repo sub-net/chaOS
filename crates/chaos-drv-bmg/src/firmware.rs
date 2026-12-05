@@ -59,7 +59,9 @@ impl<'a> UcCssView<'a> {
                     .saturating_add(modulus_size_dwords)
                     .saturating_add(exponent_size_dwords),
             )
-            .ok_or(FirmwareError::InvalidHeaderLength(header_len_dwords * 4))?;
+            .ok_or(FirmwareError::InvalidHeaderLength(
+                header_len_dwords.saturating_mul(4),
+            ))?;
         let header_bytes = fixed_header_dwords.saturating_mul(4);
         if header_bytes != CSS_MIN_HEADER_BYTES {
             return Err(FirmwareError::InvalidHeaderLength(header_bytes));

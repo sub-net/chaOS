@@ -6,9 +6,16 @@
 //! 3. `virtio-rng-pci` (when `pci` + `dma` are enabled and attached)
 //! 4. SplitMix64 seeded from `RDTSC` (non-cryptographic fallback if hardware RNG absent)
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+#[cfg(target_arch = "x86_64")]
+use crate::arch;
+
+#[cfg(target_arch = "x86_64")]
 static HAS_RDSEED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static HAS_RDRAND: AtomicBool = AtomicBool::new(false);
 static SOURCE_TAG: AtomicU8 = AtomicU8::new(0);
 static FALLBACK_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
@@ -16,17 +23,42 @@ static FALLBACK_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 #[cfg(all(feature = "pci", feature = "dma"))]
 mod virtio_rng {
     use core::sync::atomic::{AtomicBool, Ordering};
+
     use chaos_dma::DmaBuf;
     use chaos_pci::{Ecam, PciDevice};
+
+    use super::{RngSource, SOURCE_TAG};
     use crate::virtio::{SplitVirtqueue, VirtioPciTransport};
 
     struct State {
         queue: SplitVirtqueue,
         buf: DmaBuf,
+        faulted: bool,
     }
 
     static LOCK: AtomicBool = AtomicBool::new(false);
+    static FAULTED: AtomicBool = AtomicBool::new(false);
     static mut DEVICE: Option<State> = None;
+
+    #[inline]
+    fn acquire_lock() {
+        loop {
+            if LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+            while LOCK.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline]
+    fn release_lock() {
+        LOCK.store(false, Ordering::Release);
+    }
 
     pub fn attach(ecam: &Ecam, dev: PciDevice, dma: &mut chaos_dma::DmaAllocator) -> bool {
         let Some(transport) = VirtioPciTransport::from_pci(ecam, dev.addr) else {
@@ -43,55 +75,77 @@ mod virtio_rng {
         };
         transport.set_driver_ok();
 
-        while LOCK.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        acquire_lock();
         unsafe {
-            DEVICE = Some(State { queue, buf });
+            DEVICE = Some(State {
+                queue,
+                buf,
+                faulted: false,
+            });
         }
-        LOCK.store(false, Ordering::Release);
+        FAULTED.store(false, Ordering::Release);
+        release_lock();
         true
     }
 
     pub fn fill(dest: &mut [u8]) -> bool {
-        while LOCK.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
+        if dest.is_empty() {
+            return true;
         }
+        if FAULTED.load(Ordering::Acquire) {
+            return false;
+        }
+
+        acquire_lock();
         let ok = unsafe {
             let ptr = core::ptr::addr_of_mut!(DEVICE);
             if let Some(ref mut st) = *ptr {
-                let mut offset = 0usize;
-                let mut success = true;
-                while offset < dest.len() {
-                    let chunk = (dest.len() - offset).min(st.buf.len);
-                    st.queue.push_desc(0, st.buf.phys, chunk as u32, true);
-                    st.queue.notify();
-                    let mut got = None;
-                    for _ in 0..10_000_000u32 {
-                        if let Some((_id, len)) = st.queue.poll_used() {
-                            got = Some(len as usize);
+                if st.faulted {
+                    false
+                } else {
+                    let mut offset = 0usize;
+                    let mut success = true;
+                    while offset < dest.len() {
+                        let chunk = (dest.len() - offset).min(st.buf.len());
+                        st.queue.push_desc(0, st.buf.phys(), chunk as u32, true);
+                        st.queue.notify();
+                        let mut got = None;
+                        for _ in 0..10_000_000u32 {
+                            if let Some((_id, len)) = st.queue.poll_used() {
+                                got = Some(len as usize);
+                                break;
+                            }
+                            core::hint::spin_loop();
+                        }
+                        let Some(n) = got else {
+                            // Descriptor 0 may still be owned by the device; permanently fault
+                            // this instance so we never overwrite an in-flight DMA buffer.
+                            st.faulted = true;
+                            FAULTED.store(true, Ordering::Release);
+                            let _ = SOURCE_TAG.compare_exchange(
+                                RngSource::VirtioRng as u8,
+                                RngSource::TscFallback as u8,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            success = false;
+                            break;
+                        };
+                        if n == 0 {
+                            success = false;
                             break;
                         }
-                        core::hint::spin_loop();
+                        let copy_n = n.min(chunk);
+                        dest[offset..offset + copy_n].copy_from_slice(&st.buf.as_slice()[..copy_n]);
+                        offset += copy_n;
                     }
-                    let Some(n) = got else {
-                        success = false;
-                        break;
-                    };
-                    if n == 0 {
-                        success = false;
-                        break;
-                    }
-                    let copy_n = n.min(chunk);
-                    dest[offset..offset + copy_n].copy_from_slice(&st.buf.as_slice()[..copy_n]);
-                    offset += copy_n;
+                    success
                 }
-                success
             } else {
                 false
             }
         };
-        LOCK.store(false, Ordering::Release);
+        release_lock();
         ok
     }
 }
@@ -140,7 +194,11 @@ pub fn init_cpu() -> RngInfo {
         use core::arch::x86_64::{__cpuid, __cpuid_count};
         let leaf0 = __cpuid(0);
         let leaf1 = __cpuid(1);
-        let has_rdrand = (leaf1.ecx & (1 << 30)) != 0;
+        let has_rdrand = if (leaf1.ecx & (1 << 30)) != 0 {
+            rdrand_self_test()
+        } else {
+            false
+        };
         let has_rdseed = if leaf0.eax >= 7 {
             (__cpuid_count(7, 0).ebx & (1 << 18)) != 0
         } else {
@@ -158,7 +216,7 @@ pub fn init_cpu() -> RngInfo {
         };
         SOURCE_TAG.store(src as u8, Ordering::Release);
 
-        let tsc = read_tsc();
+        let tsc = arch::rdtsc();
         FALLBACK_STATE.store(tsc ^ 0xA076_1D64_78BD_642F, Ordering::Release);
     }
 
@@ -196,16 +254,15 @@ pub fn is_hardware_backed() -> bool {
     info().hardware_backed
 }
 
-/// Generate a 64-bit random value from the strongest available entropy source.
-pub fn next_u64() -> u64 {
+fn next_u64_inner(allow_virtio: bool) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        if HAS_RDSEED.load(Ordering::Relaxed)
+        if HAS_RDSEED.load(Ordering::Acquire)
             && let Some(v) = try_rdseed64()
         {
             return v;
         }
-        if HAS_RDRAND.load(Ordering::Relaxed)
+        if HAS_RDRAND.load(Ordering::Acquire)
             && let Some(v) = try_rdrand64()
         {
             return v;
@@ -213,29 +270,43 @@ pub fn next_u64() -> u64 {
     }
 
     #[cfg(all(feature = "pci", feature = "dma"))]
-    {
+    if allow_virtio {
         let mut buf = [0u8; 8];
         if virtio_rng::fill(&mut buf) {
             return u64::from_le_bytes(buf);
         }
     }
+    #[cfg(not(all(feature = "pci", feature = "dma")))]
+    let _ = allow_virtio;
 
     splitmix64_next()
 }
 
+/// Generate a 64-bit random value from the strongest available entropy source.
+pub fn next_u64() -> u64 {
+    next_u64_inner(true)
+}
+
 /// Fill `dest` with random bytes.
 pub fn fill_bytes(dest: &mut [u8]) {
+    #[allow(unused_mut)]
+    let mut allow_virtio = true;
+
     #[cfg(all(feature = "pci", feature = "dma"))]
-    if SOURCE_TAG.load(Ordering::Relaxed) == RngSource::VirtioRng as u8 && virtio_rng::fill(dest) {
-        return;
+    if SOURCE_TAG.load(Ordering::Acquire) == RngSource::VirtioRng as u8 {
+        if virtio_rng::fill(dest) {
+            return;
+        }
+        // Skip virtio-rng in fallback chunk loop after a bulk fill failure.
+        allow_virtio = false;
     }
 
     let (chunks, rem) = dest.as_chunks_mut::<8>();
     for chunk in chunks {
-        *chunk = next_u64().to_le_bytes();
+        *chunk = next_u64_inner(allow_virtio).to_le_bytes();
     }
     if !rem.is_empty() {
-        let bytes = next_u64().to_le_bytes();
+        let bytes = next_u64_inner(allow_virtio).to_le_bytes();
         rem.copy_from_slice(&bytes[..rem.len()]);
     }
 }
@@ -245,6 +316,15 @@ pub fn seed_32() -> [u8; 32] {
     let mut out = [0u8; 32];
     fill_bytes(&mut out);
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+fn rdrand_self_test() -> bool {
+    let (Some(a), Some(b)) = (try_rdrand64(), try_rdrand64()) else {
+        return false;
+    };
+    // Reject stuck all-zero or all-one outputs (e.g. broken VMM / Zen 2 RDRAND erratum).
+    !((a == 0 && b == 0) || (a == u64::MAX && b == u64::MAX))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -289,16 +369,6 @@ fn try_rdrand64() -> Option<u64> {
         core::hint::spin_loop();
     }
     None
-}
-
-#[cfg(target_arch = "x86_64")]
-fn read_tsc() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
-    }
-    ((hi as u64) << 32) | (lo as u64)
 }
 
 fn splitmix64_next() -> u64 {

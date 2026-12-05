@@ -9,7 +9,7 @@ use chaos_dma::{DmaAllocator, DmaBuf, DmaError, PAGE_SIZE};
 use chaos_pci::MmioRegion;
 
 use crate::fsp::{NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC, mctp_nvdm_header, mctp_transport_header};
-use crate::gsp::{
+use crate::gsp_abi::{
     GspBootError, MessageQueueInitArguments, NV_PGSP_MSGQ_HEAD_0, NV_PGSP_MSGQ_TAIL_0,
     NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
 };
@@ -17,7 +17,7 @@ use crate::rpc::{
     GMCAPI_HEADER_CMD_MASK, GMCAPI_HEADER_FLAG_RESPONSE, GmcApiHeader, GspAbiVersion,
     GspMsgQueueElementHeader, GspMsgQueueElementHeader580, MCTP_MAGIC, MCTP_MAGIC_SEEN,
     NV_VGPU_MSG_HEADER_VERSION_3_0, NV_VGPU_MSG_SIGNATURE_VALID, RpcMessageHeaderV3,
-    RxGmcApiHeader, RxMessage, RxRpcHeader, xor_checksum_580,
+    RxGmcApiHeader, RxMessage, RxRpcHeader, XorChecksum580,
 };
 
 /// `msgqTxHeader` — NVIDIA MSGQ Protocol v2.0 (R620) / v0 (R580) (`msgq_priv.h`, 32 bytes).
@@ -57,6 +57,7 @@ pub(crate) const STAT_MSGQ_MSG_COUNT: usize =
     (STAT_QUEUE_REGION_SIZE - MSGQ_ENTRY_OFFSET) / MSGQ_ELEMENT_SIZE;
 pub(crate) const MSGQ_TOTAL_PAGES: usize =
     1 + (CMD_QUEUE_REGION_SIZE + STAT_QUEUE_REGION_SIZE) / PAGE_SIZE;
+const MAX_TX_ELEMS: usize = 16;
 
 /// Coherent DMA log ring buffer reader for a single LIBOS task (`LOGINIT`/`LOGINTR`/`LOGRM`).
 pub struct GspLogRing {
@@ -75,35 +76,50 @@ impl GspLogRing {
         })
     }
 
+    /// Drain newly written log bytes from the coherent DMA ring into `out`.
+    ///
+    /// Both `put` (stored at offset 0) and `read_pos` are tracked consistently in bytes
+    /// within the circular `[8 .. buf.len())` ring payload.
     pub fn drain_to(&mut self, out: &mut impl Write) -> usize {
-        fence(Ordering::Acquire);
-        let put = unsafe { core::ptr::read_volatile(self.buf.ptr as *const u64) };
-        if put <= self.read_pos {
+        if self.buf.len() <= 8 {
             return 0;
         }
-        let ring_cap = (self.buf.len - 8) as u64;
-        let avail = (put - self.read_pos).min(ring_cap) as usize;
-        let start = if put - self.read_pos > ring_cap {
+        fence(Ordering::Acquire);
+        let put = unsafe { core::ptr::read_volatile(self.buf.ptr() as *const u64) };
+        let Some(delta) = put.checked_sub(self.read_pos) else {
+            return 0;
+        };
+        if delta == 0 {
+            return 0;
+        }
+        let ring_cap_usize = self.buf.len() - 8;
+        let ring_cap = ring_cap_usize as u64;
+        let avail = delta.min(ring_cap) as usize;
+        let start = if delta > ring_cap {
             put - ring_cap
         } else {
             self.read_pos
         };
+        let start_mod = (start % ring_cap) as usize;
 
-        let _ = writeln!(out, "[gsp-log:{}] +{} entries (put={:#x})", self.name, avail, put);
-        let qwords = ((self.buf.len - 8) / 8).min(avail.min(16));
+        let _ = writeln!(out, "[gsp-log:{}] +{} bytes (put={:#x})", self.name, avail, put);
+        let qwords = (avail / 8).min(16);
         let _ = write!(out, "  qwords:");
         for q in 0..qwords {
-            let off = 8 + (((start + q as u64) * 8) % ring_cap) as usize;
-            if off + 8 <= self.buf.len {
-                let v = unsafe { core::ptr::read_volatile(self.buf.ptr.add(off) as *const u64) };
-                let _ = write!(out, " {:#018x}", v);
+            let mut raw = [0u8; 8];
+            let base = (start_mod + q * 8) % ring_cap_usize;
+            for (k, dst) in raw.iter_mut().enumerate() {
+                let off = 8 + ((base + k) % ring_cap_usize);
+                *dst = unsafe { core::ptr::read_volatile(self.buf.ptr().add(off)) };
             }
+            let v = u64::from_le_bytes(raw);
+            let _ = write!(out, " {:#018x}", v);
         }
         let _ = writeln!(out);
         let _ = write!(out, "  ascii: ");
         for i in 0..avail.min(256) {
-            let off = 8 + ((start + i as u64) % ring_cap) as usize;
-            let b = unsafe { core::ptr::read_volatile(self.buf.ptr.add(off)) };
+            let off = 8 + ((start_mod + i) % ring_cap_usize);
+            let b = unsafe { core::ptr::read_volatile(self.buf.ptr().add(off)) };
             if b.is_ascii_graphic() || b == b' ' {
                 let _ = out.write_char(b as char);
             } else if b == b'\n' {
@@ -117,6 +133,64 @@ impl GspLogRing {
         self.read_pos = put;
         avail
     }
+}
+
+/// Streaming zero-copy writer that writes variable-sized slices directly into
+/// wrapped 4 KiB TX queue slots without staging a large stack buffer.
+struct TxSlotWriter {
+    base_ptr: *mut u8,
+    cmd_queue_offset: usize,
+    start_slot: usize,
+    pos: usize,
+}
+
+impl TxSlotWriter {
+    fn new_zeroed(
+        shared_buf: &DmaBuf,
+        cmd_queue_offset: usize,
+        start_slot: usize,
+        elem_count: usize,
+    ) -> Self {
+        for s in 0..elem_count {
+            let slot = (start_slot + s) % CMD_MSGQ_MSG_COUNT;
+            let slot_off = cmd_queue_offset + MSGQ_ENTRY_OFFSET + slot * MSGQ_ELEMENT_SIZE;
+            unsafe {
+                core::ptr::write_bytes(shared_buf.ptr().add(slot_off), 0, MSGQ_ELEMENT_SIZE);
+            }
+        }
+        Self {
+            base_ptr: shared_buf.ptr(),
+            cmd_queue_offset,
+            start_slot,
+            pos: 0,
+        }
+    }
+
+    fn write(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let slot = (self.start_slot + self.pos / MSGQ_ELEMENT_SIZE) % CMD_MSGQ_MSG_COUNT;
+            let page_off = self.pos % MSGQ_ELEMENT_SIZE;
+            let take = data.len().min(MSGQ_ELEMENT_SIZE - page_off);
+            let dst_off =
+                self.cmd_queue_offset + MSGQ_ENTRY_OFFSET + slot * MSGQ_ELEMENT_SIZE + page_off;
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), self.base_ptr.add(dst_off), take);
+            }
+            data = &data[take..];
+            self.pos += take;
+        }
+    }
+}
+
+/// Serialize a `#[repr(C)]` header struct without padding into a stack byte array.
+#[inline]
+fn struct_as_bytes<T: Copy, const N: usize>(val: &T) -> [u8; N] {
+    const { assert!(size_of::<T>() == N) };
+    let mut out = [0u8; N];
+    unsafe {
+        core::ptr::copy_nonoverlapping(val as *const T as *const u8, out.as_mut_ptr(), N);
+    }
+    out
 }
 
 /// Active GSP-RM MSGQ v2.0 bidirectional RPC channel supporting R620 and R580 framing.
@@ -140,10 +214,10 @@ impl GspMsgq {
         let shared_buf = dma.alloc_zeroed(total_size, PAGE_SIZE)?;
 
         let pte_slice = unsafe {
-            core::slice::from_raw_parts_mut(shared_buf.ptr as *mut u64, MSGQ_TOTAL_PAGES)
+            core::slice::from_raw_parts_mut(shared_buf.ptr() as *mut u64, MSGQ_TOTAL_PAGES)
         };
         for (i, slot) in pte_slice.iter_mut().enumerate() {
-            *slot = shared_buf.phys + (i * PAGE_SIZE) as u64;
+            *slot = shared_buf.phys() + (i * PAGE_SIZE) as u64;
         }
 
         let cmd_queue_offset = PAGE_SIZE;
@@ -172,15 +246,15 @@ impl GspMsgq {
                 size: CMD_QUEUE_REGION_SIZE as u32,
                 msg_size: MSGQ_ELEMENT_SIZE as u32,
                 msg_count: CMD_MSGQ_MSG_COUNT as u32,
-                field_10: 0, // writePtr in MSGQ v0
-                field_14: 1, // flags
-                field_18: 0x20, // rxHdrOff
-                field_1c: MSGQ_ENTRY_OFFSET as u32, // entryOff
+                field_10: 0,                         // writePtr in MSGQ v0
+                field_14: 1,                         // flags
+                field_18: 0x20,                      // rxHdrOff
+                field_1c: MSGQ_ENTRY_OFFSET as u32,  // entryOff
             },
         };
         unsafe {
             core::ptr::write_volatile(
-                shared_buf.ptr.add(cmd_queue_offset) as *mut MsgqTxHeader,
+                shared_buf.ptr().add(cmd_queue_offset) as *mut MsgqTxHeader,
                 tx_hdr,
             );
         }
@@ -188,12 +262,12 @@ impl GspMsgq {
 
         let init_args = MessageQueueInitArguments {
             flags: 0,
-            shared_mem_phys_addr: shared_buf.phys,
+            shared_mem_phys_addr: shared_buf.phys(),
             cmd_queue_offset: cmd_queue_offset as u64,
             stat_queue_offset: stat_queue_offset as u64,
             queue_element_hdr_size: elem_hdr_size,
             queue_element_size_min: PAGE_SIZE as u32,
-            queue_element_size_max: (PAGE_SIZE * 16) as u32,
+            queue_element_size_max: (PAGE_SIZE * MAX_TX_ELEMS) as u32,
             queue_header_align: 4,
             queue_element_align: 12, // RM_PAGE_SHIFT (1 << 12 = 4096)
             page_table_entry_count: MSGQ_TOTAL_PAGES as u32,
@@ -228,7 +302,7 @@ impl GspMsgq {
         fence(Ordering::Acquire);
         let hdr = unsafe {
             core::ptr::read_volatile(
-                self.shared_buf.ptr.add(self.stat_queue_offset) as *const MsgqTxHeader
+                self.shared_buf.ptr().add(self.stat_queue_offset) as *const MsgqTxHeader
             )
         };
         let entry_off = match self.abi {
@@ -256,19 +330,18 @@ impl GspMsgq {
     }
 
     #[inline]
-    fn write_cmd_bytes(&mut self, start_slot: usize, data: &[u8]) {
-        let mut remaining = data;
-        let mut slot = start_slot;
-        while !remaining.is_empty() {
-            let chunk = remaining.len().min(MSGQ_ELEMENT_SIZE);
-            let slot_off = self.cmd_queue_offset + MSGQ_ENTRY_OFFSET + slot * MSGQ_ELEMENT_SIZE;
-            unsafe {
-                let dst = self.shared_buf.ptr.add(slot_off);
-                core::ptr::write_bytes(dst, 0, MSGQ_ELEMENT_SIZE);
-                core::ptr::copy_nonoverlapping(remaining.as_ptr(), dst, chunk);
+    fn tx_used_slots(&self, tx_tail: u32) -> usize {
+        match self.abi {
+            GspAbiVersion::R620 => self.tx_write_ptr.wrapping_sub(tx_tail) as usize,
+            GspAbiVersion::R580 => {
+                let wp = (self.tx_write_ptr as usize) % CMD_MSGQ_MSG_COUNT;
+                let tail = (tx_tail as usize) % CMD_MSGQ_MSG_COUNT;
+                if wp >= tail {
+                    wp - tail
+                } else {
+                    CMD_MSGQ_MSG_COUNT - (tail - wp)
+                }
             }
-            remaining = &remaining[chunk..];
-            slot = (slot + 1) % CMD_MSGQ_MSG_COUNT;
         }
     }
 
@@ -280,16 +353,23 @@ impl GspMsgq {
         payload: &[u8],
         max_response_size: u32,
     ) -> Result<u64, GspBootError> {
+        if self.abi != GspAbiVersion::R620 {
+            return Err(GspBootError::UnsupportedAbi);
+        }
         let hdr_size = size_of::<GspMsgQueueElementHeader>();
-        let total_nvdm = size_of::<GmcApiHeader>() + payload.len();
-        let total_elem = hdr_size + total_nvdm;
+        let total_nvdm = size_of::<GmcApiHeader>()
+            .checked_add(payload.len())
+            .ok_or(GspBootError::PayloadTooLarge)?;
+        let total_elem = hdr_size
+            .checked_add(total_nvdm)
+            .ok_or(GspBootError::PayloadTooLarge)?;
         let elem_count = total_elem.div_ceil(MSGQ_ELEMENT_SIZE);
-        if elem_count > 16 || total_elem > 4096 * 4 {
+        if elem_count > MAX_TX_ELEMS || total_elem > MSGQ_ELEMENT_SIZE * MAX_TX_ELEMS {
             return Err(GspBootError::PayloadTooLarge);
         }
 
         let tx_tail = bar0.read32(NV_PGSP_QUEUE_TAIL_0);
-        let used = self.tx_write_ptr.wrapping_sub(tx_tail) as usize;
+        let used = self.tx_used_slots(tx_tail);
         if used + elem_count >= CMD_MSGQ_MSG_COUNT {
             return Err(GspBootError::QueueFull);
         }
@@ -313,21 +393,14 @@ impl GspMsgq {
             reserved: [0; 5],
         };
 
-        let mut frame = [0u8; 4096 * 4];
-        unsafe {
-            core::ptr::write_unaligned(
-                frame.as_mut_ptr() as *mut GspMsgQueueElementHeader,
-                elem_hdr,
-            );
-            core::ptr::write_unaligned(
-                frame.as_mut_ptr().add(hdr_size) as *mut GmcApiHeader,
-                gmc_hdr,
-            );
-        }
-        frame[hdr_size + size_of::<GmcApiHeader>()..total_elem].copy_from_slice(payload);
-
+        let elem_bytes: [u8; 24] = struct_as_bytes(&elem_hdr);
+        let gmc_bytes: [u8; 40] = struct_as_bytes(&gmc_hdr);
         let start_slot = (self.tx_write_ptr as usize) % CMD_MSGQ_MSG_COUNT;
-        self.write_cmd_bytes(start_slot, &frame[..total_elem]);
+        let mut writer =
+            TxSlotWriter::new_zeroed(&self.shared_buf, self.cmd_queue_offset, start_slot, elem_count);
+        writer.write(&elem_bytes);
+        writer.write(&gmc_bytes);
+        writer.write(payload);
 
         self.tx_write_ptr = self.tx_write_ptr.wrapping_add(elem_count as u32);
         fence(Ordering::Release);
@@ -347,16 +420,20 @@ impl GspMsgq {
             GspAbiVersion::R620 => size_of::<GspMsgQueueElementHeader>(),
             GspAbiVersion::R580 => size_of::<GspMsgQueueElementHeader580>(),
         };
-        let total_rpc = size_of::<RpcMessageHeaderV3>() + payload.len();
-        let total_elem = hdr_size + total_rpc;
+        let total_rpc = size_of::<RpcMessageHeaderV3>()
+            .checked_add(payload.len())
+            .ok_or(GspBootError::PayloadTooLarge)?;
+        let total_elem = hdr_size
+            .checked_add(total_rpc)
+            .ok_or(GspBootError::PayloadTooLarge)?;
         let elem_count = total_elem.div_ceil(MSGQ_ELEMENT_SIZE);
-        if elem_count > 16 || total_elem > 4096 * 4 {
+        if elem_count > MAX_TX_ELEMS || total_elem > MSGQ_ELEMENT_SIZE * MAX_TX_ELEMS {
             return Err(GspBootError::PayloadTooLarge);
         }
 
         if let Some(b0) = bar0 {
             let tx_tail = b0.read32(NV_PGSP_QUEUE_TAIL_0);
-            let used = self.tx_write_ptr.wrapping_sub(tx_tail) as usize;
+            let used = self.tx_used_slots(tx_tail);
             if used + elem_count >= CMD_MSGQ_MSG_COUNT {
                 return Err(GspBootError::QueueFull);
             }
@@ -375,8 +452,12 @@ impl GspMsgq {
             sequence: seq,
             cpu_rm_gfid: 0,
         };
+        let rpc_bytes: [u8; 32] = struct_as_bytes(&rpc_hdr);
 
-        let mut frame = [0u8; 4096 * 4];
+        let start_slot = (self.tx_write_ptr as usize) % CMD_MSGQ_MSG_COUNT;
+        let mut writer =
+            TxSlotWriter::new_zeroed(&self.shared_buf, self.cmd_queue_offset, start_slot, elem_count);
+
         match self.abi {
             GspAbiVersion::R620 => {
                 let elem_hdr = GspMsgQueueElementHeader {
@@ -387,15 +468,11 @@ impl GspMsgq {
                     nvdm_payload_size: total_rpc as u32,
                     reserved: 0,
                 };
-                unsafe {
-                    core::ptr::write_unaligned(
-                        frame.as_mut_ptr() as *mut GspMsgQueueElementHeader,
-                        elem_hdr,
-                    );
-                }
+                let elem_bytes: [u8; 24] = struct_as_bytes(&elem_hdr);
+                writer.write(&elem_bytes);
             }
             GspAbiVersion::R580 => {
-                let elem_hdr = GspMsgQueueElementHeader580 {
+                let mut elem_hdr = GspMsgQueueElementHeader580 {
                     auth_tag: [0; 16],
                     aad: [0; 16],
                     checksum: 0,
@@ -403,40 +480,28 @@ impl GspMsgq {
                     elem_count: elem_count as u32,
                     reserved: 0,
                 };
-                unsafe {
-                    core::ptr::write_unaligned(
-                        frame.as_mut_ptr() as *mut GspMsgQueueElementHeader580,
-                        elem_hdr,
-                    );
-                }
+                let mut csum = XorChecksum580::new();
+                let hdr_zero_csum: [u8; 48] = struct_as_bytes(&elem_hdr);
+                csum.update(&hdr_zero_csum);
+                csum.update(&rpc_bytes);
+                csum.update(payload);
+                elem_hdr.checksum = csum.finish();
+                let elem_bytes: [u8; 48] = struct_as_bytes(&elem_hdr);
+                writer.write(&elem_bytes);
             }
         }
-
-        unsafe {
-            core::ptr::write_unaligned(
-                frame.as_mut_ptr().add(hdr_size) as *mut RpcMessageHeaderV3,
-                rpc_hdr,
-            );
-        }
-        frame[hdr_size + size_of::<RpcMessageHeaderV3>()..total_elem].copy_from_slice(payload);
-
-        if self.abi == GspAbiVersion::R580 {
-            let csum = xor_checksum_580(&frame[..total_elem]);
-            frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
-        }
-
-        let start_slot = (self.tx_write_ptr as usize) % CMD_MSGQ_MSG_COUNT;
-        self.write_cmd_bytes(start_slot, &frame[..total_elem]);
+        writer.write(&rpc_bytes);
+        writer.write(payload);
 
         self.tx_write_ptr = match self.abi {
             GspAbiVersion::R620 => self.tx_write_ptr.wrapping_add(elem_count as u32),
             GspAbiVersion::R580 => {
-                (self.tx_write_ptr + elem_count as u32) % (CMD_MSGQ_MSG_COUNT as u32)
+                ((self.tx_write_ptr as usize + elem_count) % CMD_MSGQ_MSG_COUNT) as u32
             }
         };
         if self.abi == GspAbiVersion::R580 {
             unsafe {
-                let wp_ptr = self.shared_buf.ptr.add(self.cmd_queue_offset + 0x10) as *mut u32;
+                let wp_ptr = self.shared_buf.ptr().add(self.cmd_queue_offset + 0x10) as *mut u32;
                 core::ptr::write_volatile(wp_ptr, self.tx_write_ptr);
             }
         }
@@ -467,9 +532,10 @@ impl GspMsgq {
 
     /// Poll `NV_PGSP_MSGQ_HEAD(0)` for one incoming status message (`RM_RPC` or `GMCAPI`).
     pub fn try_recv_msg(&mut self, bar0: &MmioRegion, payload_out: &mut [u8]) -> Option<RxMessage> {
+        fence(Ordering::Acquire);
         let their_hdr = unsafe {
             core::ptr::read_volatile(
-                self.shared_buf.ptr.add(self.stat_queue_offset) as *const MsgqTxHeader
+                self.shared_buf.ptr().add(self.stat_queue_offset) as *const MsgqTxHeader
             )
         };
         let rx_head = match self.abi {
@@ -488,8 +554,23 @@ impl GspMsgq {
         }
         fence(Ordering::Acquire);
 
-        let msg_count = (their_hdr.msg_count as usize).clamp(1, STAT_MSGQ_MSG_COUNT);
-        let msg_size = (their_hdr.msg_size as usize).max(64);
+        let (hdr_size, min_msg_size) = match self.abi {
+            GspAbiVersion::R620 => (
+                size_of::<GspMsgQueueElementHeader>(),
+                size_of::<GspMsgQueueElementHeader>() + size_of::<GmcApiHeader>(),
+            ),
+            GspAbiVersion::R580 => (
+                size_of::<GspMsgQueueElementHeader580>(),
+                size_of::<GspMsgQueueElementHeader580>() + size_of::<RpcMessageHeaderV3>(),
+            ),
+        };
+
+        let msg_size = their_hdr.msg_size as usize;
+        if msg_size < min_msg_size || !msg_size.is_multiple_of(8) || msg_size > STAT_QUEUE_REGION_SIZE
+        {
+            return None;
+        }
+
         let raw_entry_off = match self.abi {
             GspAbiVersion::R620 => their_hdr.field_10,
             GspAbiVersion::R580 => their_hdr.field_1c,
@@ -499,19 +580,36 @@ impl GspMsgq {
         } else {
             raw_entry_off as usize
         };
-
-        let hdr_size = match self.abi {
-            GspAbiVersion::R620 => size_of::<GspMsgQueueElementHeader>(),
-            GspAbiVersion::R580 => size_of::<GspMsgQueueElementHeader580>(),
-        };
-
-        let start_slot = (self.rx_read_ptr as usize) % msg_count;
-        let first_off = self.stat_queue_offset + entry_off + start_slot * msg_size;
-        if first_off + hdr_size + size_of::<GmcApiHeader>() > self.shared_buf.len {
+        if entry_off < size_of::<MsgqTxHeader>()
+            || !entry_off.is_multiple_of(8)
+            || entry_off >= STAT_QUEUE_REGION_SIZE
+        {
             return None;
         }
 
-        let src0 = unsafe { self.shared_buf.ptr.add(first_off) };
+        let msg_count = their_hdr.msg_count as usize;
+        if msg_count == 0 || msg_count > STAT_MSGQ_MSG_COUNT {
+            return None;
+        }
+        let ring_bytes = msg_count.checked_mul(msg_size)?;
+        let stat_end = entry_off.checked_add(ring_bytes)?;
+        if stat_end > STAT_QUEUE_REGION_SIZE {
+            return None;
+        }
+        if self.stat_queue_offset.checked_add(stat_end)? > self.shared_buf.len() {
+            return None;
+        }
+
+        let start_slot = (self.rx_read_ptr as usize) % msg_count;
+        let first_off = self
+            .stat_queue_offset
+            .checked_add(entry_off)?
+            .checked_add(start_slot.checked_mul(msg_size)?)?;
+        if first_off.checked_add(min_msg_size)? > self.shared_buf.len() {
+            return None;
+        }
+
+        let src0 = unsafe { self.shared_buf.ptr().add(first_off) };
         let (nvdm_type, mctp_payload_size) = match self.abi {
             GspAbiVersion::R620 => {
                 let elem =
@@ -524,59 +622,85 @@ impl GspMsgq {
             GspAbiVersion::R580 => (NVDM_TYPE_RM_RPC, 0),
         };
 
-        let (result_msg, body_offset, body_len, total_elem) = if nvdm_type == NVDM_TYPE_GMCAPI {
+        let (mut result_msg, body_offset, body_len, total_elem) = if nvdm_type == NVDM_TYPE_GMCAPI {
+            if self.abi != GspAbiVersion::R620 {
+                return None;
+            }
             let gmc = unsafe {
                 core::ptr::read_volatile(src0.add(hdr_size) as *const GmcApiHeader)
             };
             let payload_len = gmc.size as usize;
-            let total = mctp_payload_size.max(hdr_size + size_of::<GmcApiHeader>() + payload_len);
+            let body_off = hdr_size.checked_add(size_of::<GmcApiHeader>())?;
+            let min_total = body_off.checked_add(payload_len)?;
+            let total = mctp_payload_size.max(min_total);
             let rx = RxMessage::GmcApi(RxGmcApiHeader {
                 command: gmc.command & GMCAPI_HEADER_CMD_MASK,
                 is_response: (gmc.command & GMCAPI_HEADER_FLAG_RESPONSE) != 0,
                 sequence: gmc.sequence,
                 status: gmc.status_or_max_resp,
-                payload_len: payload_len.min(payload_out.len()) as u32,
+                payload_len: 0,
             });
-            (rx, hdr_size + size_of::<GmcApiHeader>(), payload_len.min(payload_out.len()), total)
+            (rx, body_off, payload_len.min(payload_out.len()), total)
         } else {
             let rpc = unsafe {
                 core::ptr::read_volatile(src0.add(hdr_size) as *const RpcMessageHeaderV3)
             };
-            let body_len = (rpc.length as usize)
-                .saturating_sub(size_of::<RpcMessageHeaderV3>())
-                .min(payload_out.len());
-            let total = hdr_size + (rpc.length as usize);
+            let rpc_len = rpc.length as usize;
+            if rpc.signature != NV_VGPU_MSG_SIGNATURE_VALID
+                || rpc_len < size_of::<RpcMessageHeaderV3>()
+            {
+                return None;
+            }
+            let body_off = hdr_size.checked_add(size_of::<RpcMessageHeaderV3>())?;
+            let body_len = (rpc_len - size_of::<RpcMessageHeaderV3>()).min(payload_out.len());
+            let total = hdr_size.checked_add(rpc_len)?;
             let rx = RxMessage::Rpc(RxRpcHeader {
                 nvdm_type,
                 function: rpc.function,
                 sequence: rpc.sequence,
                 result: rpc.rpc_result,
-                payload_len: body_len as u32,
+                payload_len: 0,
             });
-            (rx, hdr_size + size_of::<RpcMessageHeaderV3>(), body_len, total)
+            (rx, body_off, body_len, total)
         };
 
         let elem_count = total_elem.div_ceil(msg_size).max(1);
+        if elem_count > msg_count {
+            return None;
+        }
+
         let mut copied = 0usize;
         let mut byte_pos = body_offset;
         while copied < body_len {
             let page_idx = byte_pos / msg_size;
             let page_off = byte_pos % msg_size;
             let slot = (start_slot + page_idx) % msg_count;
-            let slot_off = self.stat_queue_offset + entry_off + slot * msg_size + page_off;
+            let Some(slot_off) = self
+                .stat_queue_offset
+                .checked_add(entry_off)
+                .and_then(|o| o.checked_add(slot.checked_mul(msg_size)?))
+                .and_then(|o| o.checked_add(page_off))
+            else {
+                break;
+            };
             let take = (body_len - copied).min(msg_size - page_off);
-            if slot_off + take > self.shared_buf.len {
+            if slot_off.checked_add(take).is_none_or(|e| e > self.shared_buf.len()) {
                 break;
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    self.shared_buf.ptr.add(slot_off),
+                    self.shared_buf.ptr().add(slot_off),
                     payload_out.as_mut_ptr().add(copied),
                     take,
                 );
             }
             copied += take;
-            byte_pos += take;
+            byte_pos = byte_pos.checked_add(take)?;
+        }
+
+        match &mut result_msg {
+            RxMessage::Rpc(h) => h.payload_len = copied as u32,
+            RxMessage::GmcApi(h) => h.payload_len = copied as u32,
         }
 
         if self.abi == GspAbiVersion::R620 {
@@ -589,9 +713,17 @@ impl GspMsgq {
             GspAbiVersion::R580 => ((self.rx_read_ptr as usize + elem_count) % msg_count) as u32,
         };
         if self.abi == GspAbiVersion::R580 {
-            unsafe {
-                let rp_ptr = self.shared_buf.ptr.add(self.cmd_queue_offset + 0x20) as *mut u32;
-                core::ptr::write_volatile(rp_ptr, self.rx_read_ptr);
+            let rx_hdr_off = their_hdr.field_18 as usize;
+            if rx_hdr_off >= size_of::<MsgqTxHeader>()
+                && rx_hdr_off.is_multiple_of(4)
+                && rx_hdr_off.checked_add(4).is_some_and(|e| e <= entry_off)
+                && let Some(abs_off) = self.stat_queue_offset.checked_add(rx_hdr_off)
+                && abs_off.checked_add(4).is_some_and(|e| e <= self.shared_buf.len())
+            {
+                unsafe {
+                    let rp_ptr = self.shared_buf.ptr().add(abs_off) as *mut u32;
+                    core::ptr::write_volatile(rp_ptr, self.rx_read_ptr);
+                }
             }
         }
         fence(Ordering::Release);
@@ -606,5 +738,71 @@ impl GspMsgq {
             Some(RxMessage::Rpc(hdr)) => Some(hdr),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::{GSP_SET_SYSTEM_INFO_BYTES, GspSystemInfo, rpc_fn};
+
+    extern crate alloc;
+    use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+    use alloc::string::String;
+
+    #[test]
+    fn msgq_init_pre_enqueue_and_libos_log_ring_drain() {
+        let total = 2 * 1024 * 1024;
+        let layout = Layout::from_size_align(total, PAGE_SIZE).unwrap();
+        let raw = unsafe { alloc_zeroed(layout) };
+        let mut dma = unsafe { DmaAllocator::new(raw as u64, total as u64) };
+
+        let (mut msgq, init_args) = GspMsgq::alloc(&mut dma, GspAbiVersion::R620).unwrap();
+        assert_eq!(init_args.page_table_entry_count as usize, MSGQ_TOTAL_PAGES);
+        let pte0 = unsafe { core::ptr::read_volatile(msgq.shared_buf.ptr() as *const u64) };
+        assert_eq!(pte0, msgq.shared_buf.phys());
+
+        let mut sysinfo = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        GspSystemInfo::default().encode(&mut sysinfo).unwrap();
+        let seq = msgq.enqueue_rpc(None, rpc_fn::GSP_SET_SYSTEM_INFO, &sysinfo).unwrap();
+        assert_eq!(seq, 1);
+
+        let slot0 = msgq.cmd_queue_offset + MSGQ_ENTRY_OFFSET;
+        let elem = unsafe {
+            core::ptr::read_volatile(
+                msgq.shared_buf.ptr().add(slot0) as *const GspMsgQueueElementHeader
+            )
+        };
+        let rpc = unsafe {
+            core::ptr::read_volatile(
+                msgq.shared_buf.ptr().add(slot0 + size_of::<GspMsgQueueElementHeader>())
+                    as *const RpcMessageHeaderV3,
+            )
+        };
+        assert_eq!(elem.mctp_magic, MCTP_MAGIC);
+        assert_eq!(elem.mctp_payload_size as usize, 24 + 32 + GSP_SET_SYSTEM_INFO_BYTES);
+        assert_eq!(rpc.header_version, NV_VGPU_MSG_HEADER_VERSION_3_0);
+        assert_eq!(rpc.signature, NV_VGPU_MSG_SIGNATURE_VALID);
+        assert_eq!(rpc.function, rpc_fn::GSP_SET_SYSTEM_INFO);
+        assert_eq!(rpc.length as usize, 32 + GSP_SET_SYSTEM_INFO_BYTES);
+
+        let mut log = GspLogRing::alloc("LOGINIT", &mut dma).unwrap();
+        let sample = b"GSP-RM ready\n";
+        unsafe {
+            core::ptr::copy_nonoverlapping(sample.as_ptr(), log.buf.ptr().add(8), sample.len());
+            core::ptr::write_volatile(log.buf.ptr() as *mut u64, sample.len() as u64);
+        }
+        let mut sink = String::new();
+        let drained = log.drain_to(&mut sink);
+        assert_eq!(drained, sample.len());
+        assert!(sink.contains("GSP-RM ready"));
+        assert_eq!(log.drain_to(&mut sink), 0);
+
+        // R580 TX wraparound accounting must handle wp < tail cleanly.
+        let (mut r580, _) = GspMsgq::alloc(&mut dma, GspAbiVersion::R580).unwrap();
+        r580.tx_write_ptr = 2;
+        assert_eq!(r580.tx_used_slots(60), CMD_MSGQ_MSG_COUNT - 58);
+
+        unsafe { dealloc(raw, layout) };
     }
 }

@@ -128,9 +128,9 @@ impl QmdV5 {
         q.set_bits(1056, 1076, (prog_s4 >> 32) as u32);
 
         // CTA thread block dimensions & register/barrier allocation.
-        q.set_bits(1088, 1103, block[0] as u32);
-        q.set_bits(1104, 1119, block[1] as u32);
-        q.set_bits(1120, 1127, (block[2] as u32) & 0xFF);
+        q.set_bits(1088, 1103, (block[0] as u32).clamp(1, 0xFFFF));
+        q.set_bits(1104, 1119, (block[1] as u32).clamp(1, 0xFFFF));
+        q.set_bits(1120, 1127, (block[2] as u32).clamp(1, 0xFF));
         let regs = (registers as u32).clamp(8, 255);
         q.set_bits(1128, 1136, regs);
         q.set_bits(1137, 1141, 0); // BARRIER_COUNT = 0
@@ -144,8 +144,8 @@ impl QmdV5 {
         } else {
             0
         };
-        let smem_aligned = (total_smem + 0xFF) & !0xFF;
-        q.set_bits(1152, 1162, smem_aligned >> 7);
+        let smem_aligned = total_smem.saturating_add(0xFF) & !0xFF;
+        q.set_bits(1152, 1162, (smem_aligned >> 7).min(0x7FF));
         let smem_tier_kb = if smem_aligned <= 32 * 1024 {
             32
         } else if smem_aligned <= 64 * 1024 {
@@ -161,8 +161,8 @@ impl QmdV5 {
 
         // Grid dimensions.
         q.set_bits(1248, 1279, grid[0].max(1));
-        q.set_bits(1280, 1295, grid[1].max(1));
-        q.set_bits(1312, 1327, grid[2].max(1));
+        q.set_bits(1280, 1295, grid[1].clamp(1, 0xFFFF));
+        q.set_bits(1312, 1327, grid[2].clamp(1, 0xFFFF));
 
         q
     }
@@ -194,14 +194,16 @@ impl QmdV5 {
     }
 
     /// Enable pre-launch prefetch (`PREFETCH_PRE`) for constant buffer `idx` (`0..8`)
-    /// up to `max_size_bytes` (encoded in 256-byte units, clamped to 16 KiB).
+    /// up to `max_size_bytes` (rounded up to 256-byte units, clamped to 16 KiB, preserving
+    /// any larger prefetch limit already configured for another constant buffer).
     #[inline]
     pub fn set_cbuf_prefetch_pre(&mut self, idx: usize, max_size_bytes: u32) {
         debug_assert!(idx < 8);
         let pref_lo = 1857 + idx * 4;
         self.set_bits(pref_lo, pref_lo + 1, CONSTANT_BUFFER_PREFETCH_PRE);
-        let max_s8 = (max_size_bytes >> 8).clamp(1, 63);
-        self.set_bits(458, 463, max_s8);
+        let max_s8 = max_size_bytes.div_ceil(256).clamp(1, 63);
+        let cur = self.get_bits(458, 463);
+        self.set_bits(458, 463, max_s8.max(cur));
     }
 
     /// Enable pre-launch instruction-cache prefetch (`PROGRAM_PREFETCH`) for a
@@ -212,11 +214,39 @@ impl QmdV5 {
             return;
         }
         let addr_s8 = program_va >> 8;
-        let sz_s8 = ((code_size_bytes + 255) >> 8).clamp(1, 511);
+        let sz_s8 = code_size_bytes.div_ceil(256).clamp(1, 511);
         self.set_bits(1077, 1085, sz_s8);
         self.set_bits(1086, 1087, 0); // PROGRAM_PREFETCH_TYPE_PREFETCH_LAUNCH
         self.set_bits(1888, 1919, addr_s8 as u32);
         self.set_bits(1920, 1936, (addr_s8 >> 32) as u32);
+    }
+
+    /// Patch `PROGRAM_PREFETCH` directly into an already-serialized 384-byte QMD buffer
+    /// without unpacking and repacking all 96 words.
+    #[inline]
+    pub fn patch_program_prefetch_bytes(
+        qmd_bytes: &mut [u8],
+        program_va: u64,
+        code_size_bytes: u32,
+    ) {
+        debug_assert!(qmd_bytes.len() >= 384);
+        if code_size_bytes == 0 || (program_va & 0xFF) != 0 {
+            return;
+        }
+        let addr_s8 = program_va >> 8;
+        let sz_s8 = code_size_bytes.div_ceil(256).clamp(1, 511);
+        // Word 33 (`1056..1087`): bits [29:21] = PROGRAM_PREFETCH_SIZE (9b), bits [31:30] = TYPE (0).
+        let mut w33 = u32::from_le_bytes(qmd_bytes[132..136].try_into().unwrap());
+        w33 &= !(0x7FFu32 << 21);
+        w33 |= (sz_s8 & 0x1FF) << 21;
+        qmd_bytes[132..136].copy_from_slice(&w33.to_le_bytes());
+        // Word 59 (`1888..1919`): PROGRAM_PREFETCH_ADDR_LOWER.
+        qmd_bytes[236..240].copy_from_slice(&(addr_s8 as u32).to_le_bytes());
+        // Word 60 (`1920..1951`): bits [16:0] = PROGRAM_PREFETCH_ADDR_UPPER.
+        let mut w60 = u32::from_le_bytes(qmd_bytes[240..244].try_into().unwrap());
+        w60 &= !0x0001_FFFF;
+        w60 |= ((addr_s8 >> 32) as u32) & 0x0001_FFFF;
+        qmd_bytes[240..244].copy_from_slice(&w60.to_le_bytes());
     }
 
     /// Patch a complete Blackwell PDL producer/consumer hardware latch edge between
@@ -458,14 +488,27 @@ mod tests {
         let mut q3 = q2;
         q3.set_task_chasing(true);
         q3.set_cbuf_prefetch_pre(0, 1024);
+        q3.set_cbuf_prefetch_pre(1, 300); // must not shrink existing 1024 B limit
         q3.set_program_prefetch(0x0000_0010_0001_0400, 4096);
         assert_eq!(q3.get_bits(350, 350), 1);
         assert_eq!(q3.get_bits(458, 463), 4);
         assert_eq!(q3.get_bits(1857, 1858), 1);
+        assert_eq!(q3.get_bits(1861, 1862), 1);
         assert_eq!(q3.get_bits(1077, 1085), 16);
         assert_eq!(q3.get_bits(1086, 1087), 0);
         let pf_s8 = (q3.get_bits(1888, 1919) as u64) | ((q3.get_bits(1920, 1936) as u64) << 32);
         assert_eq!(pf_s8 << 8, 0x0000_0010_0001_0400);
+
+        let mut raw_pf = [0u8; 384];
+        for (i, &w) in q2.as_words().iter().enumerate() {
+            raw_pf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut q2_pf = q2;
+        q2_pf.set_program_prefetch(0x0000_0010_0001_0400, 4097);
+        QmdV5::patch_program_prefetch_bytes(&mut raw_pf, 0x0000_0010_0001_0400, 4097);
+        for (i, &w) in q2_pf.as_words().iter().enumerate() {
+            assert_eq!(raw_pf[i * 4..i * 4 + 4], w.to_le_bytes());
+        }
 
         let mut q4 = q2;
         q4.set_program_pre_exit(true, true);

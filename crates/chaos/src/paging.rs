@@ -1,54 +1,75 @@
 //! Ring-0 x86_64 4-level identity page-table extension helper.
 //!
-//! Ensures high physical apertures (ACPI NFIT NVDIMM or `virtio-pmem` regions
-//! placed above OVMF's initial identity map) are present in the active `CR3`
-//! before exposing them as safe `&'static [u8]` slices.
+//! Ensures physical apertures (RAM, ACPI NFIT NVDIMM, `virtio-pmem`, PCIe ECAM,
+//! LAPIC, and device MMIO BARs placed above firmware's initial identity map) are
+//! present in the active `CR3` before dereferencing them.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
+#[cfg(target_arch = "x86_64")]
 const PAGE_SIZE: usize = 4096;
+#[cfg(target_arch = "x86_64")]
+const PAGE_4K: u64 = 4096;
+#[cfg(target_arch = "x86_64")]
 const PAGE_2M: u64 = 2 * 1024 * 1024;
+#[cfg(target_arch = "x86_64")]
 const PAGE_1G: u64 = 1024 * 1024 * 1024;
+#[cfg(target_arch = "x86_64")]
 const PTE_PRESENT: u64 = 1 << 0;
+#[cfg(target_arch = "x86_64")]
 const PTE_WRITABLE: u64 = 1 << 1;
+#[cfg(target_arch = "x86_64")]
+const PTE_PWT: u64 = 1 << 3;
+#[cfg(target_arch = "x86_64")]
+const PTE_PCD: u64 = 1 << 4;
+#[cfg(target_arch = "x86_64")]
 const PTE_HUGE: u64 = 1 << 7;
+#[cfg(target_arch = "x86_64")]
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+#[cfg(target_arch = "x86_64")]
 const MAX_CANONICAL_LOW: u64 = 0x0000_8000_0000_0000;
+#[cfg(target_arch = "x86_64")]
 const PT_POOL_PAGES: usize = 64;
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(4096))]
 struct PtPool([[u64; 512]; PT_POOL_PAGES]);
 
 #[cfg(target_arch = "x86_64")]
 static mut PT_POOL: PtPool = PtPool([[0; 512]; PT_POOL_PAGES]);
 #[cfg(target_arch = "x86_64")]
-static mut PT_NEXT: usize = 0;
+static PT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "x86_64")]
+fn cpu_supports_1g_pages() -> bool {
+    use core::arch::x86_64::__cpuid;
+    let ext = __cpuid(0x8000_0000);
+    ext.eax >= 0x8000_0001 && (__cpuid(0x8000_0001).edx & (1 << 26)) != 0
+}
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn alloc_pt_page() -> Option<u64> {
-    unsafe {
-        if PT_NEXT >= PT_POOL_PAGES {
+    let mut cur = PT_NEXT.load(Ordering::Acquire);
+    let idx = loop {
+        if cur >= PT_POOL_PAGES {
             return None;
         }
-        let idx = PT_NEXT;
-        PT_NEXT += 1;
-        let ptr = core::ptr::addr_of_mut!(PT_POOL.0[idx]) as *mut u8;
-        core::ptr::write_bytes(ptr, 0, PAGE_SIZE);
-        Some(ptr as u64)
-    }
+        match PT_NEXT.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(idx) => break idx,
+            Err(observed) => cur = observed,
+        }
+    };
+    let ptr = unsafe { core::ptr::addr_of_mut!(PT_POOL.0[idx]) as *mut u8 };
+    unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE) };
+    fence(Ordering::Release);
+    Some(ptr as u64)
 }
 
-/// Ensure physical address range `[base, base + len)` is identity-mapped in `CR3`.
-///
-/// Existing OVMF mappings (1 GiB, 2 MiB, or 4 KiB) are left untouched; any
-/// unmapped 2 MiB spans are filled with 2 MiB identity pages.
-///
-/// # Safety
-/// Must be called in Ring 0 after `ExitBootServices()` with `CR3` pointing to
-/// identity-mapped page tables.
 #[cfg(target_arch = "x86_64")]
-pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
+unsafe fn ensure_identity_mapped_with_flags(base: u64, len: u64, extra_flags: u64) -> bool {
     if len == 0 {
         return false;
     }
@@ -59,18 +80,20 @@ pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
         return false;
     }
 
+    let has_1g = cpu_supports_1g_pages();
+
     let cr3: u64;
     let cr0_orig: u64;
     unsafe {
-        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-        asm!("mov {}, cr0", out(reg) cr0_orig, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
+        asm!("mov {}, cr0", out(reg) cr0_orig, options(nostack, preserves_flags));
     }
 
-    // Temporarily clear CR0.WP (bit 16) in case OVMF marked its page tables read-only.
+    // Temporarily clear CR0.WP (bit 16) in case firmware marked its page tables read-only.
     let wp_was_set = (cr0_orig & (1 << 16)) != 0;
     if wp_was_set {
         unsafe {
-            asm!("mov cr0, {}", in(reg) cr0_orig & !(1u64 << 16), options(nomem, nostack));
+            asm!("mov cr0, {}", in(reg) cr0_orig & !(1u64 << 16), options(nostack));
         }
     }
 
@@ -106,17 +129,19 @@ pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
             if (pdpte & PTE_PRESENT) != 0 && (pdpte & PTE_HUGE) != 0 {
                 // Already identity-mapped by a 1 GiB huge page; jump to next 1 GiB boundary.
                 let next_1g = (addr & !(PAGE_1G - 1)).saturating_add(PAGE_1G);
-                addr = next_1g.min(end);
+                addr = next_1g;
                 continue;
             }
-            if (pdpte & PTE_PRESENT) == 0
+            if has_1g
+                && (pdpte & PTE_PRESENT) == 0
+                && addr >= base
                 && (addr & (PAGE_1G - 1)) == 0
                 && end.saturating_sub(addr) >= PAGE_1G
             {
                 // Map a 1 GiB huge page directly in PDPT so 32+ GiB apertures consume 0 PD pages.
                 core::ptr::write_volatile(
                     pdpt.add(pdpt_idx),
-                    addr | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE,
+                    addr | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | extra_flags,
                 );
                 modified = true;
                 addr = addr.saturating_add(PAGE_1G);
@@ -143,9 +168,27 @@ pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
             if (pde & PTE_PRESENT) == 0 {
                 core::ptr::write_volatile(
                     pd.add(pd_idx),
-                    addr | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE,
+                    addr | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | extra_flags,
                 );
                 modified = true;
+            } else if (pde & PTE_HUGE) == 0 {
+                // Existing 4 KiB page table: populate any unmapped 4 KiB PTEs in `[base, end)`.
+                let pt = (pde & ADDR_MASK) as *mut u64;
+                let pt_start = base.max(addr) & !(PAGE_4K - 1);
+                let pt_end = end.min(addr.saturating_add(PAGE_2M));
+                let mut p4k = pt_start;
+                while p4k < pt_end {
+                    let pt_idx = ((p4k >> 12) & 0x1FF) as usize;
+                    let pte = core::ptr::read_volatile(pt.add(pt_idx));
+                    if (pte & PTE_PRESENT) == 0 {
+                        core::ptr::write_volatile(
+                            pt.add(pt_idx),
+                            p4k | PTE_PRESENT | PTE_WRITABLE | extra_flags,
+                        );
+                        modified = true;
+                    }
+                    p4k = p4k.saturating_add(PAGE_4K);
+                }
             }
         }
 
@@ -154,19 +197,48 @@ pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
 
     if modified {
         unsafe {
-            asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
+            asm!("mov cr3, {}", in(reg) cr3, options(nostack));
         }
     }
     if wp_was_set {
         unsafe {
-            asm!("mov cr0, {}", in(reg) cr0_orig, options(nomem, nostack));
+            asm!("mov cr0, {}", in(reg) cr0_orig, options(nostack));
         }
     }
 
     ok
 }
 
+/// Ensure physical address range `[base, base + len)` is identity-mapped in `CR3`.
+///
+/// Existing mappings (1 GiB, 2 MiB, or 4 KiB) are preserved; unmapped spans are
+/// populated with 1 GiB (when `pdpe1gb` is supported), 2 MiB, or 4 KiB pages.
+///
+/// # Safety
+/// Must be called in Ring 0 after `ExitBootServices()` (or in PVH mode) with `CR3`
+/// pointing to identity-mapped page tables.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
+    unsafe { ensure_identity_mapped_with_flags(base, len, 0) }
+}
+
+/// Ensure physical MMIO aperture `[phys_base, phys_base + len)` is identity-mapped
+/// in `CR3` with uncacheable page-table flags (`PWT | PCD`) on newly created leaves.
+///
+/// # Safety
+/// Must be called in Ring 0 after `ExitBootServices()` (or in PVH mode) with `CR3`
+/// pointing to identity-mapped page tables.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ensure_identity_mapped_mmio(phys_base: u64, len: u64) -> bool {
+    unsafe { ensure_identity_mapped_with_flags(phys_base, len, PTE_PWT | PTE_PCD) }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn ensure_identity_mapped(_base: u64, len: u64) -> bool {
+    len > 0
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn ensure_identity_mapped_mmio(_phys_base: u64, len: u64) -> bool {
     len > 0
 }

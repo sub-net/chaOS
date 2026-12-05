@@ -105,7 +105,7 @@ pub const fn encode_gp_entry(
     wait: bool,
     segment_base: u64,
 ) -> Option<[u32; 2]> {
-    if (gpu_va & 3) != 0 || (bytes & 3) != 0 || bytes == 0 {
+    if (gpu_va & 3) != 0 || (bytes & 3) != 0 || bytes == 0 || (bytes >> 2) > 0x1F_FFFF {
         return None;
     }
     let seg_mask = !((1u64 << 40) - 1);
@@ -272,7 +272,7 @@ impl<const N: usize> PushBuffer<N> {
     /// Dispatch a 256-byte-aligned QMD v5.0 (`qmd_va`) on `SUBCH_COMPUTE` (`0xCEC0`)
     /// using `SEND_PCAS_A` + `SEND_SIGNALING_PCAS2_B(INVALIDATE_COPY_SCHEDULE)`.
     pub fn push_compute_send_pcas(&mut self, qmd_va: u64) -> bool {
-        if (qmd_va & 0xFF) != 0 || N.saturating_sub(self.len) < 3 {
+        if (qmd_va & 0xFF) != 0 || qmd_va >= (1u64 << 40) || N.saturating_sub(self.len) < 3 {
             return false;
         }
         self.push_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1));
@@ -315,6 +315,7 @@ pub fn read_gpu_time_ns(bar0: &MmioRegion) -> u64 {
         if hi1 == hi2 {
             return ((hi1 as u64) << 32) | (lo as u64);
         }
+        core::hint::spin_loop();
     }
 }
 
@@ -323,6 +324,26 @@ pub fn read_gpu_time_ns(bar0: &MmioRegion) -> u64 {
 pub fn ring_channel_doorbell(bar0: &MmioRegion, token: u32) {
     fence(Ordering::Release);
     bar0.write32(NV_USERMODE_BAR0_BASE + NV_USERMODE_NOTIFY_CHANNEL_PENDING, token);
+}
+
+/// Ring the channel doorbell once: use mapped BAR1 SMSKED doorbell when mapped,
+/// otherwise fall back to the BAR0 usermode doorbell (never double-ringing and
+/// never touching an unmapped BAR1+0x90).
+#[inline]
+pub(crate) fn ring_doorbell(
+    bar0: &MmioRegion,
+    bar1: Option<&MmioRegion>,
+    bar1_doorbell_mapped: bool,
+    token: u32,
+) {
+    if bar1_doorbell_mapped
+        && let Some(b1) = bar1
+    {
+        fence(Ordering::Release);
+        b1.write32(NV_USERMODE_NOTIFY_CHANNEL_PENDING, token);
+    } else {
+        ring_channel_doorbell(bar0, token);
+    }
 }
 
 #[cfg(test)]
@@ -360,5 +381,9 @@ mod tests {
             cpb.as_slice()[10],
             method_immd(SUBCH_COMPUTE, COMPUTE_SEND_SIGNALING_PCAS2_B, 0x3)
         );
+        // Reject GPFIFO lengths that overflow the 21-bit dword count into the wait bit.
+        assert_eq!(encode_gp_entry(0x1000, 0x80_0000, false, 0), None);
+        // Reject PCAS QMD VAs >= 40 bits.
+        assert!(!cpb.push_compute_send_pcas(1u64 << 40));
     }
 }

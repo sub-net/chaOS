@@ -81,49 +81,66 @@ impl VirtioPciTransport {
 
         let mut cap_ptr = (ecam.read8(addr, PCI_CAP_PTR_OFFSET) & !0x3) as u16;
         for _ in 0..64 {
-            if cap_ptr < 0x40 {
+            if !(0x40..=0xFC).contains(&cap_ptr) {
                 break;
             }
             let cap_id = ecam.read8(addr, cap_ptr);
             let next = (ecam.read8(addr, cap_ptr + 1) & !0x3) as u16;
 
             if cap_id == PCI_CAP_ID_VNDR {
-                let cfg_type = ecam.read8(addr, cap_ptr + 3);
-                let bar_idx = ecam.read8(addr, cap_ptr + 4);
-                let offset = ecam.read32(addr, cap_ptr + 8) as usize;
-                let length = ecam.read32(addr, cap_ptr + 12) as usize;
+                if cap_ptr <= 0xEC {
+                    let cap_len = ecam.read8(addr, cap_ptr + 2);
+                    if cap_len >= 16 {
+                        let cfg_type = ecam.read8(addr, cap_ptr + 3);
+                        let bar_idx = ecam.read8(addr, cap_ptr + 4);
+                        let offset = ecam.read32(addr, cap_ptr + 8) as usize;
+                        let length = ecam.read32(addr, cap_ptr + 12) as usize;
 
-                if (bar_idx as usize) < 6 && length > 0 {
-                    if !probed[bar_idx as usize] {
-                        bars[bar_idx as usize] = ecam.probe_bar(addr, bar_idx);
-                        probed[bar_idx as usize] = true;
-                    }
-                    if let Some(bar) = bars[bar_idx as usize]
-                        && !bar.is_io
-                        && bar.addr != 0
-                        && (offset as u64).saturating_add(length as u64) <= bar.size
-                    {
-                        #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
-                        unsafe {
-                            let _ = crate::paging::ensure_identity_mapped(bar.addr, bar.size);
-                        }
-                        let base = (bar.addr as usize).saturating_add(offset);
-                        match cfg_type {
-                            VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => {
-                                common = Some(unsafe { MmioRegion::new(base, length) });
+                        if matches!(
+                            cfg_type,
+                            VIRTIO_PCI_CAP_COMMON_CFG
+                                | VIRTIO_PCI_CAP_NOTIFY_CFG
+                                | VIRTIO_PCI_CAP_DEVICE_CFG
+                        ) && (bar_idx as usize) < 6
+                            && length > 0
+                        {
+                            if !probed[bar_idx as usize] {
+                                bars[bar_idx as usize] = ecam.probe_bar(addr, bar_idx);
+                                probed[bar_idx as usize] = true;
                             }
-                            VIRTIO_PCI_CAP_NOTIFY_CFG if notify.is_none() => {
-                                let mult = ecam.read32(addr, cap_ptr + 16);
-                                notify = Some((base, length, mult));
+                            if let Some(bar) = bars[bar_idx as usize]
+                                && !bar.is_io
+                                && bar.addr != 0
+                                && let Some(end) = (offset as u64).checked_add(length as u64)
+                                && end <= bar.size
+                                && let Some(phys_base) = bar.addr.checked_add(offset as u64)
+                                && let Ok(base) = usize::try_from(phys_base)
+                                && unsafe {
+                                    crate::paging::ensure_identity_mapped_mmio(bar.addr, bar.size)
+                                }
+                            {
+                                match cfg_type {
+                                    VIRTIO_PCI_CAP_COMMON_CFG
+                                        if common.is_none() && length >= 0x38 =>
+                                    {
+                                        common = Some(unsafe { MmioRegion::new(base, length) });
+                                    }
+                                    VIRTIO_PCI_CAP_NOTIFY_CFG
+                                        if notify.is_none() && cap_len >= 20 =>
+                                    {
+                                        let mult = ecam.read32(addr, cap_ptr + 16);
+                                        notify = Some((base, length, mult));
+                                    }
+                                    VIRTIO_PCI_CAP_DEVICE_CFG if device_cfg.is_none() => {
+                                        device_cfg = Some(unsafe { MmioRegion::new(base, length) });
+                                    }
+                                    _ => {}
+                                }
                             }
-                            VIRTIO_PCI_CAP_DEVICE_CFG if device_cfg.is_none() => {
-                                device_cfg = Some(unsafe { MmioRegion::new(base, length) });
-                            }
-                            _ => {}
                         }
                     }
                 }
-            } else if cap_id == PCI_CAP_ID_MSIX && msix_cap.is_none() {
+            } else if cap_id == PCI_CAP_ID_MSIX && msix_cap.is_none() && cap_ptr <= 0xF8 {
                 let table_bir_off = ecam.read32(addr, cap_ptr + 4);
                 let bar_idx = (table_bir_off & 0x7) as u8;
                 let offset = (table_bir_off & !0x7) as usize;
@@ -135,13 +152,13 @@ impl VirtioPciTransport {
                     if let Some(bar) = bars[bar_idx as usize]
                         && !bar.is_io
                         && bar.addr != 0
-                        && (offset as u64).saturating_add(16) <= bar.size
+                        && let Some(end) = (offset as u64).checked_add(16)
+                        && end <= bar.size
+                        && let Some(phys_base) = bar.addr.checked_add(offset as u64)
+                        && let Ok(table_base) = usize::try_from(phys_base)
+                        && unsafe { crate::paging::ensure_identity_mapped_mmio(bar.addr, bar.size) }
                     {
-                        #[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
-                        unsafe {
-                            let _ = crate::paging::ensure_identity_mapped(bar.addr, bar.size);
-                        }
-                        msix_cap = Some((cap_ptr, (bar.addr as usize).saturating_add(offset)));
+                        msix_cap = Some((cap_ptr, table_base));
                     }
                 }
             }
@@ -153,6 +170,9 @@ impl VirtioPciTransport {
         }
 
         let common = common?;
+        if common.len() < 0x38 {
+            return None;
+        }
         let (notify_base, notify_len, notify_off_multiplier) = notify?;
 
         Some(Self {
@@ -228,6 +248,9 @@ impl VirtioPciTransport {
                 break;
             }
             core::hint::spin_loop();
+        }
+        if self.common.read8(COMMON_STATUS) != 0 {
+            return None;
         }
 
         // 2. ACKNOWLEDGE | DRIVER
@@ -308,12 +331,12 @@ impl VirtioPciTransport {
         // Suppress device interrupts by default (hot-path polling); callers arm
         // interrupts via `SplitVirtqueue::set_interrupts(true)` right before `hlt`.
         unsafe {
-            core::ptr::write_volatile(avail_buf.ptr as *mut u16, VIRTQ_AVAIL_F_NO_INTERRUPT);
+            core::ptr::write_volatile(avail_buf.ptr() as *mut u16, VIRTQ_AVAIL_F_NO_INTERRUPT);
         }
 
-        self.common.write64(COMMON_Q_DESC, desc_buf.phys);
-        self.common.write64(COMMON_Q_DRIVER, avail_buf.phys);
-        self.common.write64(COMMON_Q_DEVICE, used_buf.phys);
+        self.common.write64(COMMON_Q_DESC, desc_buf.phys());
+        self.common.write64(COMMON_Q_DRIVER, avail_buf.phys());
+        self.common.write64(COMMON_Q_DEVICE, used_buf.phys());
 
         let irq_capable = if self.msix_enabled {
             let vector = msix_entry.unwrap_or(VIRTIO_MSI_NO_VECTOR);
@@ -324,11 +347,11 @@ impl VirtioPciTransport {
         };
 
         let notify_off = self.common.read16(COMMON_Q_NOTIFY_OFF) as usize;
-        let byte_off = notify_off.saturating_mul(self.notify_off_multiplier as usize);
-        if byte_off + 2 > self.notify_len {
+        let byte_off = notify_off.checked_mul(self.notify_off_multiplier as usize)?;
+        if byte_off.checked_add(2)? > self.notify_len {
             return None;
         }
-        let notify_addr = self.notify_base + byte_off;
+        let notify_addr = self.notify_base.checked_add(byte_off)?;
 
         self.common.write16(COMMON_Q_ENABLE, 1);
 
@@ -336,9 +359,9 @@ impl VirtioPciTransport {
             queue_idx,
             size,
             mask: size - 1,
-            desc_ptr: desc_buf.ptr as *mut VirtqDesc,
-            avail_ptr: avail_buf.ptr,
-            used_ptr: used_buf.ptr,
+            desc_ptr: desc_buf.ptr() as *mut VirtqDesc,
+            avail_ptr: avail_buf.ptr(),
+            used_ptr: used_buf.ptr(),
             notify_addr,
             avail_idx: 0,
             last_used_idx: 0,
@@ -410,7 +433,7 @@ impl SplitVirtqueue {
     /// Populate descriptor `desc_idx` and push it to the driver available ring.
     #[inline]
     pub fn push_desc(&mut self, desc_idx: u16, phys_addr: u64, len: u32, device_writable: bool) {
-        debug_assert!(desc_idx < self.size);
+        assert!(desc_idx < self.size);
         let flags = if device_writable {
             VIRTQ_DESC_F_WRITE
         } else {
@@ -457,18 +480,23 @@ impl SplitVirtqueue {
     /// Pop the next completed descriptor `(desc_idx, bytes_written)` from the device used ring.
     #[inline]
     pub fn poll_used(&mut self) -> Option<(u16, u32)> {
-        let used_idx = unsafe { core::ptr::read_volatile(self.used_ptr.add(2) as *const u16) };
-        if used_idx == self.last_used_idx {
-            return None;
+        loop {
+            let used_idx =
+                unsafe { core::ptr::read_volatile(self.used_ptr.add(2) as *const u16) };
+            if used_idx == self.last_used_idx {
+                return None;
+            }
+            fence(Ordering::Acquire);
+            let slot = (self.last_used_idx & self.mask) as usize;
+            let elem = unsafe {
+                let ring_ptr = self.used_ptr.add(4) as *const VirtqUsedElem;
+                core::ptr::read_volatile(ring_ptr.add(slot))
+            };
+            self.last_used_idx = self.last_used_idx.wrapping_add(1);
+            if elem.id < self.size as u32 {
+                return Some((elem.id as u16, elem.len));
+            }
         }
-        fence(Ordering::Acquire);
-        let slot = (self.last_used_idx & self.mask) as usize;
-        let elem = unsafe {
-            let ring_ptr = self.used_ptr.add(4) as *const VirtqUsedElem;
-            core::ptr::read_volatile(ring_ptr.add(slot))
-        };
-        self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        Some((elem.id as u16, elem.len))
     }
 }
 
@@ -516,19 +544,24 @@ pub mod net_rings {
     impl VirtioNetRxRing {
         #[inline]
         pub fn slot_phys(&self, idx: u16) -> u64 {
-            self.pool.phys + (idx as u64) * (self.slot_size as u64)
+            assert!(idx < self.slots);
+            self.pool.phys() + (idx as u64) * (self.slot_size as u64)
         }
 
         #[inline]
         pub fn slot_slice(&self, idx: u16) -> &[u8] {
+            assert!(idx < self.slots);
             let start = (idx as usize) * self.slot_size;
-            &self.pool.as_slice()[start..start + self.slot_size]
+            debug_assert!(start + self.slot_size <= self.pool.len());
+            unsafe { core::slice::from_raw_parts(self.pool.ptr().add(start), self.slot_size) }
         }
 
         #[inline]
         pub fn slot_slice_mut(&mut self, idx: u16) -> &mut [u8] {
+            assert!(idx < self.slots);
             let start = (idx as usize) * self.slot_size;
-            &mut self.pool.as_mut_slice()[start..start + self.slot_size]
+            debug_assert!(start + self.slot_size <= self.pool.len());
+            unsafe { core::slice::from_raw_parts_mut(self.pool.ptr().add(start), self.slot_size) }
         }
 
         pub fn post_all(&mut self) {
@@ -573,6 +606,7 @@ pub mod net_rings {
     pub struct VirtioNetTxRing {
         pub queue: SplitVirtqueue,
         pub pool: DmaBuf,
+        pub slots: u16,
         pub slot_size: usize,
         pub free_stack: [u16; QUEUE_SIZE],
         pub free_count: usize,
@@ -583,13 +617,16 @@ pub mod net_rings {
     impl VirtioNetTxRing {
         #[inline]
         pub fn slot_phys(&self, idx: u16) -> u64 {
-            self.pool.phys + (idx as u64) * (self.slot_size as u64)
+            assert!(idx < self.slots);
+            self.pool.phys() + (idx as u64) * (self.slot_size as u64)
         }
 
         #[inline]
         pub fn slot_slice_mut(&mut self, idx: u16) -> &mut [u8] {
+            assert!(idx < self.slots);
             let start = (idx as usize) * self.slot_size;
-            &mut self.pool.as_mut_slice()[start..start + self.slot_size]
+            debug_assert!(start + self.slot_size <= self.pool.len());
+            unsafe { core::slice::from_raw_parts_mut(self.pool.ptr().add(start), self.slot_size) }
         }
 
         #[inline]
@@ -609,6 +646,9 @@ pub mod net_rings {
         #[inline]
         pub fn pop_free(&mut self) -> Option<u16> {
             if self.free_count == 0 {
+                if self.dirty {
+                    self.flush_notify();
+                }
                 self.reclaim();
                 if self.free_count == 0 {
                     return None;
@@ -662,7 +702,11 @@ pub mod net_rings {
 
         let ip_mtu = if (accepted & VIRTIO_NET_F_MTU) != 0 && device_cfg.len() >= 12 {
             let dev_mtu = device_cfg.read16(10) as usize;
-            dev_mtu.clamp(DEFAULT_IP_MTU, MAX_IP_MTU)
+            if dev_mtu == 0 {
+                DEFAULT_IP_MTU
+            } else {
+                dev_mtu.clamp(68, MAX_IP_MTU)
+            }
         } else {
             DEFAULT_IP_MTU
         };
@@ -698,6 +742,7 @@ pub mod net_rings {
         let tx = VirtioNetTxRing {
             queue: tx_q,
             pool: tx_pool,
+            slots: tx_slots,
             slot_size,
             free_stack,
             free_count: tx_slots as usize,

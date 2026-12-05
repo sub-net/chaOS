@@ -8,22 +8,19 @@
 
 use chaos_pci::MmioRegion;
 
+use crate::gsp_abi::{
+    NV_PGSP_FALCON_CPUCTL, NV_PGSP_FALCON_CPUCTL_ALIAS, NV_PGSP_FALCON_DMACTL,
+    NV_PGSP_FALCON_ENGINE, NV_PGSP_FALCON_HWCFG2, NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1,
+    NV_PGSP_FALCON_OS, NV_PGSP_FBIF_CTL, NV_PRISCV_RISCV_CPUCTL,
+};
+
 /// `rpc_run_cpu_sequencer_v17_00` fixed header size (`0x28` = 40 bytes):
 /// `bufferSizeDWord (u32) + cmdIndex (u32) + regSaveArea ([u32; 8])`.
 pub const SEQUENCER_HEADER_BYTES: usize = 0x28;
 pub const REG_SAVE_AREA_LEN: usize = 8;
 
-/// GSP Falcon & RISC-V registers touched by `CORE_*` sequencer opcodes.
-const NV_PGSP_FALCON_MAILBOX0: usize = 0x0011_0040;
-const NV_PGSP_FALCON_MAILBOX1: usize = 0x0011_0044;
-const NV_PGSP_FALCON_OS: usize = 0x0011_0080;
-const NV_PGSP_FALCON_HWCFG2: usize = 0x0011_00F4;
-const NV_PGSP_FALCON_CPUCTL: usize = 0x0011_0100;
-const NV_PGSP_FALCON_DMACTL: usize = 0x0011_010C;
-const NV_PGSP_FALCON_CPUCTL_ALIAS: usize = 0x0011_0130;
-const NV_PGSP_FALCON_ENGINE: usize = 0x0011_03C0;
-const NV_PGSP_FBIF_CTL: usize = 0x0011_0624;
-const NV_PRISCV_RISCV_CPUCTL: usize = 0x0011_1388;
+const RISCV_CPUCTL_STARTCPU: u32 = 1 << 0;
+const RISCV_CPUCTL_ACTIVE: u32 = 1 << 7;
 
 /// `GSP_SEQ_BUF_OPCODE` discriminants (`rpc_run_cpu_sequencer_v17_00`).
 pub mod opcode {
@@ -78,6 +75,7 @@ pub enum SequencerError {
     TruncatedCommand,
     UnknownOpcode(u32),
     InvalidStoreIndex(u32),
+    InvalidAddress(u32),
     PollTimeout { addr: u32, mask: u32, expected: u32, got: u32 },
     CoreResetTimeout,
     CoreHaltTimeout,
@@ -146,6 +144,11 @@ pub trait SeqBus {
     fn read32(&self, offset: u32) -> u32;
     fn write32(&mut self, offset: u32, val: u32);
     fn delay_us(&mut self, us: u32);
+
+    #[inline]
+    fn is_valid_reg(&self, offset: u32) -> bool {
+        (offset & 3) == 0
+    }
 }
 
 /// Bare-metal BAR0 bus backed by `chaos_pci::MmioRegion`.
@@ -155,12 +158,24 @@ pub struct Bar0SeqBus<'a> {
 
 impl SeqBus for Bar0SeqBus<'_> {
     #[inline]
+    fn is_valid_reg(&self, offset: u32) -> bool {
+        let off = offset as usize;
+        off.is_multiple_of(4) && off.checked_add(4).is_some_and(|end| end <= self.bar0.len())
+    }
+
+    #[inline]
     fn read32(&self, offset: u32) -> u32 {
+        if !self.is_valid_reg(offset) {
+            return 0;
+        }
         self.bar0.read32(offset as usize)
     }
 
     #[inline]
     fn write32(&mut self, offset: u32, val: u32) {
+        if !self.is_valid_reg(offset) {
+            return;
+        }
         self.bar0.write32(offset as usize, val);
     }
 
@@ -199,20 +214,30 @@ pub fn reset_gsp_falcon_gb202(bus: &mut impl SeqBus) -> Result<(), SequencerErro
     // Assert reset (bit 0 = 1) and wait for reset status [10:8] == 0.
     let eng = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
     bus.write32(NV_PGSP_FALCON_ENGINE as u32, eng | 1);
+    let mut asserted = false;
     for _ in 0..1000 {
         if ((bus.read32(NV_PGSP_FALCON_ENGINE as u32) >> 8) & 0x7) == 0 {
+            asserted = true;
             break;
         }
         bus.delay_us(1);
     }
+    if !asserted {
+        return Err(SequencerError::CoreResetTimeout);
+    }
 
     // Deassert reset (bit 0 = 0) and wait for reset status [10:8] == 2.
     bus.write32(NV_PGSP_FALCON_ENGINE as u32, eng & !1);
+    let mut deasserted = false;
     for _ in 0..1000 {
         if ((bus.read32(NV_PGSP_FALCON_ENGINE as u32) >> 8) & 0x7) == 2 {
+            deasserted = true;
             break;
         }
         bus.delay_us(1);
+    }
+    if !deasserted {
+        return Err(SequencerError::CoreResetTimeout);
     }
 
     // Wait for IMEM/DMEM scrubbing bits [2:1] to clear.
@@ -249,7 +274,7 @@ pub fn run_cpu_sequencer(
     if buf_size_dwords == 0 {
         return Err(SequencerError::EmptyBuffer);
     }
-    if cmd_index >= buf_size_dwords {
+    if cmd_index > buf_size_dwords {
         return Err(SequencerError::InvalidCmdIndex);
     }
 
@@ -273,8 +298,16 @@ pub fn run_cpu_sequencer(
     while off < stream.len() {
         let (cmd, consumed) = SeqCommand::decode(&stream[off..])?;
         match cmd {
-            SeqCommand::RegWrite { addr, val } => bus.write32(addr, val),
+            SeqCommand::RegWrite { addr, val } => {
+                if !bus.is_valid_reg(addr) {
+                    return Err(SequencerError::InvalidAddress(addr));
+                }
+                bus.write32(addr, val);
+            }
             SeqCommand::RegModify { addr, mask, val } => {
+                if !bus.is_valid_reg(addr) {
+                    return Err(SequencerError::InvalidAddress(addr));
+                }
                 // Exact OpenRM/nvdriver semantics: `(cur & !mask) | val` (val is unmasked).
                 let cur = bus.read32(addr);
                 bus.write32(addr, (cur & !mask) | val);
@@ -286,6 +319,9 @@ pub fn run_cpu_sequencer(
                 timeout_us,
                 error: _,
             } => {
+                if !bus.is_valid_reg(addr) {
+                    return Err(SequencerError::InvalidAddress(addr));
+                }
                 let max_iters = if timeout_us == 0 {
                     4_000_000
                 } else {
@@ -312,6 +348,9 @@ pub fn run_cpu_sequencer(
             }
             SeqCommand::DelayUs { val } => bus.delay_us(val),
             SeqCommand::RegStore { addr, index } => {
+                if !bus.is_valid_reg(addr) {
+                    return Err(SequencerError::InvalidAddress(addr));
+                }
                 let idx = index as usize;
                 if idx >= REG_SAVE_AREA_LEN {
                     return Err(SequencerError::InvalidStoreIndex(index));
@@ -350,8 +389,18 @@ pub fn run_cpu_sequencer(
                 bus.write32(NV_PGSP_FALCON_MAILBOX0 as u32, libos_dma as u32);
                 bus.write32(NV_PGSP_FALCON_MAILBOX1 as u32, (libos_dma >> 32) as u32);
                 bus.write32(NV_PGSP_FALCON_OS as u32, 0);
-                // Verify RISC-V CPU active bit (`0x80`) when present.
-                let _ = bus.read32(NV_PRISCV_RISCV_CPUCTL as u32);
+                bus.write32(NV_PRISCV_RISCV_CPUCTL as u32, RISCV_CPUCTL_STARTCPU);
+                let mut active = false;
+                for _ in 0..2_000_000 {
+                    if (bus.read32(NV_PRISCV_RISCV_CPUCTL as u32) & RISCV_CPUCTL_ACTIVE) != 0 {
+                        active = true;
+                        break;
+                    }
+                    bus.delay_us(1);
+                }
+                if !active {
+                    return Err(SequencerError::CoreResetTimeout);
+                }
             }
         }
         off += consumed;

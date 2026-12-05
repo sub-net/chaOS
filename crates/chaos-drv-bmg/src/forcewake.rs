@@ -10,8 +10,6 @@ use chaos_pci::MmioRegion;
 pub const FORCEWAKE_GT: usize = 0x0000_A188;
 /// GT Forcewake acknowledgment register for Meteor Lake / Lunar Lake / Battlemage (Xe2, >= 12.70).
 pub const FORCEWAKE_ACK_GT_MTL: usize = 0x0000_0DFC;
-/// Legacy Gen9–Gen12 GT Forcewake acknowledgment register (kept for reference).
-pub const FORCEWAKE_ACK_GT_GEN9: usize = 0x0013_0044;
 
 /// Render Forcewake request register.
 pub const FORCEWAKE_RENDER: usize = 0x0000_A278;
@@ -42,6 +40,9 @@ pub enum ForcewakeError {
 }
 
 /// Assert Forcewake on `domain` and spin until bit 0 of the ACK register reads `1`.
+///
+/// On timeout (including `max_polls == 0`), clears the Forcewake request bit so it is not
+/// leaked asserted in hardware.
 pub fn acquire(
     bar0: &MmioRegion,
     domain: ForcewakeDomain,
@@ -57,6 +58,7 @@ pub fn acquire(
         }
         core::hint::spin_loop();
     }
+    bar0.write32(req_reg, MASKED_DISABLE_BIT0);
     Err(ForcewakeError::Timeout { domain, last_ack })
 }
 
@@ -77,4 +79,79 @@ pub fn release(
         core::hint::spin_loop();
     }
     Err(ForcewakeError::Timeout { domain, last_ack })
+}
+
+/// RAII guard that acquires a Forcewake domain on creation and releases it on drop.
+pub struct ForcewakeGuard<'a> {
+    bar0: &'a MmioRegion,
+    domain: ForcewakeDomain,
+    release_polls: u32,
+}
+
+impl<'a> ForcewakeGuard<'a> {
+    /// Acquire Forcewake on `domain` and return a guard that releases it when dropped.
+    pub fn acquire(
+        bar0: &'a MmioRegion,
+        domain: ForcewakeDomain,
+        max_polls: u32,
+    ) -> Result<Self, ForcewakeError> {
+        acquire(bar0, domain, max_polls)?;
+        Ok(Self {
+            bar0,
+            domain,
+            release_polls: max_polls,
+        })
+    }
+
+    pub const fn domain(&self) -> ForcewakeDomain {
+        self.domain
+    }
+}
+
+impl Drop for ForcewakeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = release(self.bar0, self.domain, self.release_polls);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern crate alloc;
+    use alloc::vec;
+
+    #[test]
+    fn acquire_timeout_clears_request_and_guard_releases_on_drop() {
+        let mut regs = vec![0u32; (FORCEWAKE_RENDER + 4) / 4];
+        let bar0 = unsafe { MmioRegion::new(regs.as_mut_ptr() as usize, regs.len() * 4) };
+
+        // Timeout (and max_polls == 0) must write MASKED_DISABLE_BIT0 instead of leaking enable.
+        assert_eq!(
+            acquire(&bar0, ForcewakeDomain::Gt, 0),
+            Err(ForcewakeError::Timeout {
+                domain: ForcewakeDomain::Gt,
+                last_ack: 0,
+            })
+        );
+        assert_eq!(bar0.read32(FORCEWAKE_GT), MASKED_DISABLE_BIT0);
+
+        assert_eq!(
+            acquire(&bar0, ForcewakeDomain::Gt, 4),
+            Err(ForcewakeError::Timeout {
+                domain: ForcewakeDomain::Gt,
+                last_ack: 0,
+            })
+        );
+        assert_eq!(bar0.read32(FORCEWAKE_GT), MASKED_DISABLE_BIT0);
+
+        // Pre-set ACK bit 0 so ForcewakeGuard::acquire succeeds, then verify Drop writes disable.
+        bar0.write32(FORCEWAKE_ACK_GT_MTL, 1);
+        {
+            let guard = ForcewakeGuard::acquire(&bar0, ForcewakeDomain::Gt, 4).unwrap();
+            assert_eq!(guard.domain(), ForcewakeDomain::Gt);
+            assert_eq!(bar0.read32(FORCEWAKE_GT), MASKED_ENABLE_BIT0);
+        }
+        assert_eq!(bar0.read32(FORCEWAKE_GT), MASKED_DISABLE_BIT0);
+    }
 }

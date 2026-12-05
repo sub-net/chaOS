@@ -9,6 +9,11 @@
 //!   Polynomials Using PCLMULQDQ"), reaching ~19.9 GB/s on modern x86_64 CPUs.
 //! - Fallback path (small frames, non-x86_64, or CPUs without `PCLMULQDQ` such as `qemu64`):
 //!   compile-time slice-by-8 lookup tables (~2.0 GB/s, ~6.8x faster than bit-by-bit).
+//!
+//! # Interrupt / pre-SSE safety
+//! On x86_64, [`crc32`] and [`crc32_update`] use SSE/PCLMULQDQ (`XMM0..XMM8`) for slices of
+//! 64 bytes or more. Call [`crc32_slice8`] directly from interrupt handlers or before SSE is
+//! enabled in `CR0`/`CR4`.
 
 /// Compile-time slice-by-8 IEEE 802.3 CRC32 lookup tables (8 KiB in `.rodata`).
 const CRC32_TABLES: [[u32; 256]; 8] = {
@@ -123,9 +128,11 @@ unsafe extern "sysv64" {
 }
 
 #[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    r#"
-.section .rodata
+macro_rules! define_crc32_pclmulqdq_asm {
+    ($rodata_sec:expr, $text_sec:expr, $sym_meta:expr, $sym_end:expr) => {
+        core::arch::global_asm!(concat!(
+            $rodata_sec,
+            r#"
 .balign 16
 __chaos_crc32_k1k2:
     .quad 0x0000000154442bd4
@@ -142,10 +149,12 @@ __chaos_crc32_polymu:
 __chaos_crc32_mask32:
     .quad 0x00000000ffffffff
     .quad 0x00000000ffffffff
-
-.section .text
-.balign 32
-.globl __chaos_crc32_pclmulqdq
+.popsection
+"#,
+            $text_sec,
+            "\n.balign 32\n.globl __chaos_crc32_pclmulqdq\n",
+            $sym_meta,
+            r#"
 __chaos_crc32_pclmulqdq:
     not edx
     movd xmm4, edx
@@ -254,7 +263,27 @@ __chaos_crc32_pclmulqdq:
     pextrd eax, xmm0, 1
     not eax
     ret
-"#
+"#,
+            $sym_end,
+            "\n.popsection\n"
+        ));
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "windows")))]
+define_crc32_pclmulqdq_asm!(
+    ".pushsection .rdata,\"dr\"\n",
+    ".pushsection .text,\"xr\"\n",
+    "",
+    ""
+);
+
+#[cfg(all(target_arch = "x86_64", not(any(target_os = "uefi", target_os = "windows"))))]
+define_crc32_pclmulqdq_asm!(
+    ".pushsection .rodata\n",
+    ".pushsection .text\n",
+    ".hidden __chaos_crc32_pclmulqdq\n.type __chaos_crc32_pclmulqdq, @function\n",
+    ".size __chaos_crc32_pclmulqdq, . - __chaos_crc32_pclmulqdq\n"
 );
 
 #[cfg(test)]
@@ -302,6 +331,14 @@ mod tests {
                 assert_eq!(crc32_slice8(0, slice), expected, "slice8 off={off} len={len}");
                 assert_eq!(crc32(slice), expected, "crc32 off={off} len={len}");
             }
+        }
+
+        // Incremental updates crossing the 64-byte PCLMULQDQ threshold.
+        for split in [1, 15, 63, 64, 65, 128, 300] {
+            let full = &buf[..512];
+            let expected = crc32_reference(full);
+            let partial = crc32_update(0, &full[..split]);
+            assert_eq!(crc32_update(partial, &full[split..]), expected, "split={split}");
         }
     }
 }

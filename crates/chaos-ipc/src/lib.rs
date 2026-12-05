@@ -4,18 +4,18 @@
 //! `unikernel` (Ring 0) and the Linux `host-proxy` over QEMU `ivshmem-plain`.
 
 use core::cell::UnsafeCell;
-use core::mem::{align_of, size_of};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// ASCII `"CHAOSIPC"` in big-endian byte order.
-pub const SHM_MAGIC: u64 = 0x4348_414F_5349_5043;
+pub const SHM_MAGIC: u64 = u64::from_be_bytes(*b"CHAOSIPC");
 pub const SHM_VERSION: u32 = 1;
 
 /// Number of 64-byte message slots per SPSC ring (must be a power of two).
 pub const RING_CAPACITY: usize = 1024;
 const RING_MASK: u32 = (RING_CAPACITY as u32) - 1;
 
-/// Minimum backing region size required for `ShmLayout` (1 MiB).
+/// Control-plane window size reserved ahead of bulk transfer payloads (1 MiB).
 pub const MIN_SHM_SIZE: usize = 1024 * 1024;
 /// Byte offset inside the `ivshmem-plain` BAR2 aperture where bulk transfer payloads start (1 MiB).
 pub const BULK_OFFSET: usize = MIN_SHM_SIZE;
@@ -47,6 +47,15 @@ impl GuestState {
 pub enum HostState {
     Offline = 0,
     Ready = 1,
+}
+
+impl HostState {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Ready,
+            _ => Self::Offline,
+        }
+    }
 }
 
 #[repr(u32)]
@@ -192,13 +201,13 @@ pub struct ShmGpuTelemetry {
 #[repr(C, align(64))]
 struct CacheLineU32 {
     val: AtomicU32,
-    _pad: [u8; 60],
 }
 
 /// Lock-free single-producer / single-consumer ring buffer of 64-byte messages.
 ///
 /// Producer owns `head`, consumer owns `tail`. Each index sits on its own
 /// 64-byte cache line to avoid false sharing across VM exits or host cores.
+/// Assumes Write-Back coherent shared memory (standard QEMU `ivshmem-plain`).
 #[repr(C, align(64))]
 pub struct SpscRing {
     head: CacheLineU32,
@@ -242,10 +251,16 @@ impl SpscRing {
         Some(msg)
     }
 
+    /// Approximate number of queued messages (clamped if `tail` overtakes a stale `head`).
     pub fn len(&self) -> u32 {
         let head = self.head.val.load(Ordering::Acquire);
         let tail = self.tail.val.load(Ordering::Acquire);
-        head.wrapping_sub(tail)
+        let diff = head.wrapping_sub(tail);
+        if diff > RING_CAPACITY as u32 {
+            0
+        } else {
+            diff
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -266,6 +281,10 @@ pub struct ShmLayout {
 const _: () = {
     assert!(size_of::<Message>() == 64);
     assert!(align_of::<Message>() == 64);
+    assert!(size_of::<CacheLineU32>() == 64);
+    assert!(offset_of!(SpscRing, head) == 0);
+    assert!(offset_of!(SpscRing, tail) == 64);
+    assert!(offset_of!(SpscRing, slots) == 128);
     assert!(size_of::<ShmHeader>() == 4096);
     assert!(size_of::<ShmLayout>() <= MIN_SHM_SIZE);
     assert!(RING_CAPACITY.is_power_of_two());
@@ -282,8 +301,9 @@ pub enum ShmError {
 /// to the `ShmLayout` header and SPSC rings.
 ///
 /// # Safety
-/// Caller must ensure `base..base+len` points to valid, live shared memory
-/// mapped for the returned lifetime `'a`.
+/// Caller must ensure `base..base+len` does not wrap, points to initialized,
+/// Write-Back coherent shared memory mapped for `'a`, and has no conflicting
+/// `&mut` aliases.
 pub unsafe fn map_layout<'a>(base: *mut u8, len: usize) -> Result<&'a ShmLayout, ShmError> {
     if base.is_null() {
         return Err(ShmError::NullPointer);
@@ -291,7 +311,7 @@ pub unsafe fn map_layout<'a>(base: *mut u8, len: usize) -> Result<&'a ShmLayout,
     if !(base as usize).is_multiple_of(align_of::<ShmLayout>()) {
         return Err(ShmError::Unaligned);
     }
-    if len < size_of::<ShmLayout>() {
+    if len < size_of::<ShmLayout>() || (base as usize).checked_add(len).is_none() {
         return Err(ShmError::TooSmall);
     }
     Ok(unsafe { &*(base as *const ShmLayout) })
@@ -299,19 +319,44 @@ pub unsafe fn map_layout<'a>(base: *mut u8, len: usize) -> Result<&'a ShmLayout,
 
 impl ShmLayout {
     /// Initialize header and rings from the guest side on boot.
+    ///
+    /// Invalidates `magic` and marks the guest `Booting` before resetting rings
+    /// and clearing prior-boot GPU/telemetry metadata so a live host peer sees a
+    /// clean reboot transition.
     pub fn init_guest(&self) {
+        self.header.magic.store(0, Ordering::Release);
+        self.header
+            .guest_state
+            .store(GuestState::Booting as u32, Ordering::Release);
+        fence(Ordering::SeqCst);
+
         self.h2g.reset();
         self.g2h.reset();
         self.header.version.store(SHM_VERSION, Ordering::Relaxed);
         self.header
             .ring_capacity
             .store(RING_CAPACITY as u32, Ordering::Relaxed);
+        self.header.gpu_vendor_id.store(0, Ordering::Relaxed);
+        self.header.gpu_device_id.store(0, Ordering::Relaxed);
+        self.header.gpu_pmc_boot_0.store(0, Ordering::Relaxed);
+        self.header.gpu_pmc_boot_42.store(0, Ordering::Relaxed);
+        self.header.gpu_bar0_addr.store(0, Ordering::Relaxed);
+        self.header.gpu_bar1_addr.store(0, Ordering::Relaxed);
+        self.header.gpu_bar1_size.store(0, Ordering::Relaxed);
+        self.header.gpu_vram_bytes.store(0, Ordering::Relaxed);
+        self.header
+            .gsp_state
+            .store(GspState::Skipped as u32, Ordering::Relaxed);
+        self.header.dma_pool_mib.store(0, Ordering::Relaxed);
+        self.header.gpu_temp_mc.store(0, Ordering::Relaxed);
+        self.header.gpu_power_mw.store(0, Ordering::Relaxed);
+        self.header.gpu_power_limit_mw.store(0, Ordering::Relaxed);
+        self.header.gpu_pstate.store(0, Ordering::Relaxed);
+        self.header.gpu_vram_used_mib.store(0, Ordering::Relaxed);
+        self.header.gpu_telemetry_seq.store(0, Ordering::Relaxed);
         self.header
             .guest_boot_count
             .fetch_add(1, Ordering::Relaxed);
-        self.header
-            .guest_state
-            .store(GuestState::Booting as u32, Ordering::Relaxed);
         // Publish magic last with Release so host sees initialized rings and fields.
         self.header.magic.store(SHM_MAGIC, Ordering::Release);
     }
@@ -329,6 +374,16 @@ impl ShmLayout {
 
     pub fn guest_state(&self) -> GuestState {
         GuestState::from_u32(self.header.guest_state.load(Ordering::Acquire))
+    }
+
+    pub fn set_host_state(&self, state: HostState) {
+        self.header
+            .host_state
+            .store(state as u32, Ordering::Release);
+    }
+
+    pub fn host_state(&self) -> HostState {
+        HostState::from_u32(self.header.host_state.load(Ordering::Acquire))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -382,6 +437,7 @@ impl ShmLayout {
         GspState::from_u32(self.header.gsp_state.load(Ordering::Acquire))
     }
 
+    /// Publish a consistent telemetry snapshot using an even/odd seqlock.
     pub fn record_gpu_telemetry(
         &self,
         temp_mc: u32,
@@ -390,6 +446,11 @@ impl ShmLayout {
         pstate: u32,
         vram_used_mib: u32,
     ) {
+        let prev = self.header.gpu_telemetry_seq.load(Ordering::Relaxed);
+        let odd = (prev & !1).wrapping_add(1);
+        self.header.gpu_telemetry_seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+
         self.header.gpu_temp_mc.store(temp_mc, Ordering::Relaxed);
         self.header.gpu_power_mw.store(power_mw, Ordering::Relaxed);
         self.header
@@ -399,21 +460,36 @@ impl ShmLayout {
         self.header
             .gpu_vram_used_mib
             .store(vram_used_mib, Ordering::Relaxed);
+
         self.header
             .gpu_telemetry_seq
-            .fetch_add(1, Ordering::Release);
+            .store(odd.wrapping_add(1), Ordering::Release);
     }
 
+    /// Read a tear-free telemetry snapshot (bounded seqlock retry).
     pub fn read_gpu_telemetry(&self) -> ShmGpuTelemetry {
-        let seq = self.header.gpu_telemetry_seq.load(Ordering::Acquire);
-        ShmGpuTelemetry {
-            temp_mc: self.header.gpu_temp_mc.load(Ordering::Relaxed),
-            power_mw: self.header.gpu_power_mw.load(Ordering::Relaxed),
-            power_limit_mw: self.header.gpu_power_limit_mw.load(Ordering::Relaxed),
-            pstate: self.header.gpu_pstate.load(Ordering::Relaxed),
-            vram_used_mib: self.header.gpu_vram_used_mib.load(Ordering::Relaxed),
-            seq,
+        for _ in 0..64 {
+            let seq1 = self.header.gpu_telemetry_seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let snap = ShmGpuTelemetry {
+                temp_mc: self.header.gpu_temp_mc.load(Ordering::Relaxed),
+                power_mw: self.header.gpu_power_mw.load(Ordering::Relaxed),
+                power_limit_mw: self.header.gpu_power_limit_mw.load(Ordering::Relaxed),
+                pstate: self.header.gpu_pstate.load(Ordering::Relaxed),
+                vram_used_mib: self.header.gpu_vram_used_mib.load(Ordering::Relaxed),
+                seq: seq1 >> 1,
+            };
+            fence(Ordering::Acquire);
+            let seq2 = self.header.gpu_telemetry_seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return snap;
+            }
+            core::hint::spin_loop();
         }
+        ShmGpuTelemetry::default()
     }
 }
 
@@ -455,6 +531,18 @@ mod tests {
             assert_eq!(shm.h2g.try_pop().unwrap().seq, 10_000 + i);
         }
         assert!(shm.h2g.try_pop().is_none());
+
+        // Verify seqlock telemetry round-trip and clean reboot reset.
+        shm.record_gpu_telemetry(62_000, 310_000, 450_000, 0, 24_576);
+        let t = shm.read_gpu_telemetry();
+        assert_eq!(t.temp_mc, 62_000);
+        assert_eq!(t.power_limit_mw, 450_000);
+        assert_eq!(t.vram_used_mib, 24_576);
+        assert_eq!(t.seq, 1);
+
+        shm.init_guest();
+        assert_eq!(shm.read_gpu_telemetry().seq, 0);
+        assert_eq!(shm.gsp_state(), GspState::Skipped);
 
         unsafe { dealloc(ptr, layout) };
     }

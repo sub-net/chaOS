@@ -12,14 +12,28 @@ use r_efi::protocols::{file, loaded_image, simple_file_system};
 
 pub const MAX_STAGED_FILES: usize = 8;
 
+/// File staged into `EfiLoaderData` physical pages before `ExitBootServices()`.
+///
+/// `ptr` and `len` are kept private so safe code cannot forge invalid slices via [`Self::as_slice`].
 #[derive(Clone, Copy)]
 pub struct StagedFile {
     pub path: &'static str,
-    pub ptr: *const u8,
-    pub len: usize,
+    ptr: *const u8,
+    len: usize,
 }
 
 impl StagedFile {
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &'static [u8] {
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -59,12 +73,21 @@ impl StagedFileTable {
     }
 }
 
-fn ascii_to_utf16<const N: usize>(s: &str) -> [u16; N] {
-    let mut out = [0u16; N];
-    for (i, b) in s.bytes().enumerate().take(N - 1) {
-        out[i] = b as u16;
+fn str_to_utf16<const N: usize>(s: &str) -> Option<[u16; N]> {
+    if N == 0 {
+        return None;
     }
-    out
+    let mut out = [0u16; N];
+    let mut i = 0usize;
+    for unit in s.encode_utf16() {
+        if i + 1 >= N {
+            return None;
+        }
+        out[i] = unit;
+        i += 1;
+    }
+    out[i] = 0;
+    Some(out)
 }
 
 unsafe fn read_esp_file(
@@ -72,7 +95,7 @@ unsafe fn read_esp_file(
     root: *mut file::Protocol,
     path: &'static str,
 ) -> Option<StagedFile> {
-    let mut path16 = ascii_to_utf16::<96>(path);
+    let mut path16 = str_to_utf16::<96>(path)?;
     let mut handle: *mut file::Protocol = ptr::null_mut();
 
     let status = unsafe {
@@ -99,13 +122,16 @@ unsafe fn read_esp_file(
             info_buf.as_mut_ptr() as *mut c_void,
         )
     };
-    if status != efi::Status::SUCCESS {
+    if status != efi::Status::SUCCESS || info_size < size_of::<file::Info>() {
         let _ = unsafe { ((*handle).close)(handle) };
         return None;
     }
 
-    let info = unsafe { &*(info_buf.as_ptr() as *const file::Info) };
-    let file_size = info.file_size as usize;
+    let info = unsafe { core::ptr::read_unaligned(info_buf.as_ptr() as *const file::Info) };
+    let Ok(file_size) = usize::try_from(info.file_size) else {
+        let _ = unsafe { ((*handle).close)(handle) };
+        return None;
+    };
     if file_size == 0 {
         let _ = unsafe { ((*handle).close)(handle) };
         return None;
@@ -121,16 +147,26 @@ unsafe fn read_esp_file(
             &mut addr,
         )
     };
-    if status != efi::Status::SUCCESS {
+    if status != efi::Status::SUCCESS || addr == 0 {
         let _ = unsafe { ((*handle).close)(handle) };
         return None;
     }
 
-    let mut read_len = file_size;
-    let status = unsafe { ((*handle).read)(handle, &mut read_len, addr as *mut c_void) };
+    let mut total_read = 0usize;
+    let mut read_ok = true;
+    while total_read < file_size {
+        let mut chunk_len = file_size - total_read;
+        let dst = (addr as *mut u8).wrapping_add(total_read) as *mut c_void;
+        let status = unsafe { ((*handle).read)(handle, &mut chunk_len, dst) };
+        if status != efi::Status::SUCCESS || chunk_len == 0 {
+            read_ok = false;
+            break;
+        }
+        total_read = total_read.saturating_add(chunk_len);
+    }
     let _ = unsafe { ((*handle).close)(handle) };
 
-    if status != efi::Status::SUCCESS || read_len != file_size {
+    if !read_ok || total_read != file_size {
         let _ = unsafe { ((*bs).free_pages)(addr, pages) };
         return None;
     }
@@ -152,7 +188,7 @@ pub unsafe fn stage_files(
     paths: &'static [&'static str],
 ) -> StagedFileTable {
     let mut table = StagedFileTable::empty();
-    if paths.is_empty() {
+    if paths.is_empty() || system_table.is_null() {
         return table;
     }
 
@@ -188,7 +224,7 @@ pub unsafe fn stage_files(
 
     for &path in paths.iter().take(MAX_STAGED_FILES) {
         if let Some(f) = unsafe { read_esp_file(bs, root, path) } {
-            crate::kprintln!("[esp]  staged {} ({} bytes)", f.path, f.len);
+            crate::kprintln!("[esp]  staged {} ({} bytes)", f.path, f.len());
             table.push(f);
         }
     }

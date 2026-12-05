@@ -45,7 +45,6 @@ mod guest {
     extern crate alloc;
 
     use alloc::collections::BTreeMap;
-    use alloc::vec;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,6 +53,7 @@ mod guest {
     use super::*;
 
     #[repr(C, align(64))]
+    #[allow(dead_code)]
     struct LogSuperblock {
         magic: [u8; 8],
         version: u32,
@@ -61,6 +61,64 @@ mod guest {
         head_offset: AtomicU64,
         record_count: AtomicU64,
         reserved: [u8; 32],
+    }
+
+    #[derive(Clone, Copy)]
+    struct SharedPmem {
+        base: *const u8,
+        len: usize,
+    }
+
+    impl SharedPmem {
+        fn new(start: u64, size: u64) -> Self {
+            Self {
+                base: start as *const u8,
+                len: size as usize,
+            }
+        }
+
+        fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> bool {
+            let Some(end) = offset.checked_add(dst.len()) else {
+                return false;
+            };
+            if end > self.len {
+                return false;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.base.add(offset), dst.as_mut_ptr(), dst.len());
+            }
+            true
+        }
+
+        fn read_u32_le(&self, offset: usize) -> Option<u32> {
+            let mut buf = [0u8; 4];
+            if self.read_bytes(offset, &mut buf) {
+                Some(u32::from_le_bytes(buf))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn send_queued_retry<F>(
+        l2: &mut chaos::l2::L2Fabric,
+        dst_mac: [u8; 6],
+        msg_type: u8,
+        needed_len: usize,
+        mut write_payload: F,
+    ) where
+        F: FnMut(&mut [u8]) -> Option<usize>,
+    {
+        if needed_len > l2.max_payload_len() {
+            return;
+        }
+        while l2
+            .send_with_queued(dst_mac, CLUSTER_ID, msg_type, |dst| write_payload(dst))
+            .is_none()
+        {
+            l2.flush_tx();
+            core::hint::spin_loop();
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -103,15 +161,24 @@ mod guest {
             }
         }
 
-        fn sync_tail(&mut self, aperture: &[u8]) -> usize {
-            if aperture.len() < LOG_HEADER_BYTES {
+        fn sync_tail(&mut self, pmem: SharedPmem) -> usize {
+            if pmem.len < LOG_HEADER_BYTES
+                || !(pmem.base as usize).is_multiple_of(core::mem::align_of::<LogSuperblock>())
+            {
                 return 0;
             }
-            let sb = unsafe { &*(aperture.as_ptr() as *const LogSuperblock) };
-            if sb.magic != LOG_MAGIC || sb.version != LOG_VERSION {
+            let sb_ptr = pmem.base as *const LogSuperblock;
+            let (magic, version, head_raw) = unsafe {
+                let magic = core::ptr::read_volatile(core::ptr::addr_of!((*sb_ptr).magic));
+                let version = core::ptr::read_volatile(core::ptr::addr_of!((*sb_ptr).version));
+                let head_raw =
+                    (*core::ptr::addr_of!((*sb_ptr).head_offset)).load(Ordering::Acquire);
+                (magic, version, head_raw)
+            };
+            if magic != LOG_MAGIC || version != LOG_VERSION {
                 return 0;
             }
-            let head = (sb.head_offset.load(Ordering::Acquire) as usize).min(aperture.len());
+            let head = (head_raw as usize).min(pmem.len);
             if head <= self.cursor {
                 self.published_head = head;
                 return 0;
@@ -119,13 +186,19 @@ mod guest {
             let mut added = 0usize;
             let mut pos = self.cursor;
             while pos + REC_HEADER_BYTES <= head {
-                let magic = u32::from_le_bytes(aperture[pos..pos + 4].try_into().unwrap());
+                let Some(magic) = pmem.read_u32_le(pos) else {
+                    break;
+                };
                 if magic != REC_MAGIC {
                     break;
                 }
-                let payload_len = u32::from_le_bytes(aperture[pos + 4..pos + 8].try_into().unwrap());
+                let Some(payload_len) = pmem.read_u32_le(pos + 4) else {
+                    break;
+                };
                 let mut key = [0u8; 32];
-                key.copy_from_slice(&aperture[pos + 8..pos + 40]);
+                if !pmem.read_bytes(pos + 8, &mut key) {
+                    break;
+                }
                 let data_offset = pos + REC_HEADER_BYTES;
                 let Some(data_end) = data_offset.checked_add(payload_len as usize) else {
                     break;
@@ -169,9 +242,9 @@ mod guest {
                 chaos::halt();
             };
 
-            let aperture = pmem.aperture();
+            let shared_pmem = SharedPmem::new(pmem.start, pmem.size);
             let mut index = BlobIndex::new();
-            let initial = index.sync_tail(aperture);
+            let initial = index.sync_tail(shared_pmem);
             let max_payload = l2.max_payload_len();
             let max_chunk = max_payload.saturating_sub(GET_CHUNK_RESP_HDR_BYTES);
             let mac = l2.mac();
@@ -192,10 +265,9 @@ mod guest {
             );
 
             let mut pending: Vec<PendingRpc> = Vec::with_capacity(64);
-            let mut tx_buf = vec![0u8; max_payload];
 
             loop {
-                let added = index.sync_tail(aperture);
+                let added = index.sync_tail(shared_pmem);
                 if added > 0 {
                     kprintln!(
                         "[l2-blobd] HOT_PUBLISH +{} blobs total={} head={}",
@@ -252,7 +324,7 @@ mod guest {
                     continue;
                 }
 
-                let extra = index.sync_tail(aperture);
+                let extra = index.sync_tail(shared_pmem);
                 if extra > 0 {
                     kprintln!(
                         "[l2-blobd] HOT_PUBLISH +{} blobs total={} head={}",
@@ -265,30 +337,33 @@ mod guest {
                 for rpc in pending.drain(..) {
                     match rpc {
                         PendingRpc::Ping { src_mac, req_id } => {
-                            let mut out = [0u8; 24];
-                            out[0..8].copy_from_slice(&req_id.to_le_bytes());
-                            out[8..16].copy_from_slice(&(index.entries.len() as u64).to_le_bytes());
-                            out[16..24].copy_from_slice(&(index.published_head as u64).to_le_bytes());
-                            let _ = l2.send(src_mac, CLUSTER_ID, MSG_PING_RESP, &out);
+                            let entries_len = index.entries.len() as u64;
+                            let published_head = index.published_head as u64;
+                            send_queued_retry(l2, src_mac, MSG_PING_RESP, 24, |dst| {
+                                dst[0..8].copy_from_slice(&req_id.to_le_bytes());
+                                dst[8..16].copy_from_slice(&entries_len.to_le_bytes());
+                                dst[16..24].copy_from_slice(&published_head.to_le_bytes());
+                                Some(24)
+                            });
                         }
                         PendingRpc::Stat {
                             src_mac,
                             req_id,
                             key,
                         } => {
-                            let mut out = [0u8; 24];
-                            out[0..8].copy_from_slice(&req_id.to_le_bytes());
-                            match index.entries.get(&key) {
-                                Some(span) => {
-                                    out[8] = STATUS_OK;
-                                    out[12..16].copy_from_slice(&span.len.to_le_bytes());
-                                }
-                                None => {
-                                    out[8] = STATUS_NOT_FOUND;
-                                }
-                            }
-                            out[16..24].copy_from_slice(&(index.entries.len() as u64).to_le_bytes());
-                            let _ = l2.send(src_mac, CLUSTER_ID, MSG_STAT_RESP, &out);
+                            let (status, len) = match index.entries.get(&key) {
+                                Some(span) => (STATUS_OK, span.len),
+                                None => (STATUS_NOT_FOUND, 0),
+                            };
+                            let entries_len = index.entries.len() as u64;
+                            send_queued_retry(l2, src_mac, MSG_STAT_RESP, 24, |dst| {
+                                dst[0..24].fill(0);
+                                dst[0..8].copy_from_slice(&req_id.to_le_bytes());
+                                dst[8] = status;
+                                dst[12..16].copy_from_slice(&len.to_le_bytes());
+                                dst[16..24].copy_from_slice(&entries_len.to_le_bytes());
+                                Some(24)
+                            });
                         }
                         PendingRpc::GetChunk {
                             src_mac,
@@ -297,35 +372,46 @@ mod guest {
                             offset,
                             max_len,
                         } => {
-                            let (status, total_len, chunk): (u8, u32, &[u8]) =
-                                match index.entries.get(&key) {
-                                    None => (STATUS_NOT_FOUND, 0, &[]),
-                                    Some(span) => {
-                                        let off = offset as usize;
-                                        let len = span.len as usize;
-                                        if off > len {
-                                            (STATUS_BAD_OFFSET, span.len, &[])
-                                        } else {
-                                            let take = (len - off)
-                                                .min(max_len as usize)
-                                                .min(max_chunk);
-                                            let start = span.data_offset + off;
-                                            (STATUS_OK, span.len, &aperture[start..start + take])
-                                        }
+                            let (status, total_len, chunk_off, chunk_len): (
+                                u8,
+                                u32,
+                                usize,
+                                usize,
+                            ) = match index.entries.get(&key) {
+                                None => (STATUS_NOT_FOUND, 0, 0, 0),
+                                Some(span) => {
+                                    let off = offset as usize;
+                                    let len = span.len as usize;
+                                    if off > len {
+                                        (STATUS_BAD_OFFSET, span.len, 0, 0)
+                                    } else {
+                                        let take = (len - off)
+                                            .min(max_len as usize)
+                                            .min(max_chunk);
+                                        (STATUS_OK, span.len, span.data_offset + off, take)
                                     }
-                                };
-                            let total = GET_CHUNK_RESP_HDR_BYTES + chunk.len();
-                            tx_buf[0..8].copy_from_slice(&req_id.to_le_bytes());
-                            tx_buf[8] = status;
-                            tx_buf[9] = 0;
-                            tx_buf[10..12].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
-                            tx_buf[12..16].copy_from_slice(&total_len.to_le_bytes());
-                            tx_buf[16..20].copy_from_slice(&offset.to_le_bytes());
-                            tx_buf[20..total].copy_from_slice(chunk);
-                            let _ = l2.send(src_mac, CLUSTER_ID, MSG_GET_CHUNK_RESP, &tx_buf[..total]);
+                                }
+                            };
+                            let total = GET_CHUNK_RESP_HDR_BYTES + chunk_len;
+                            send_queued_retry(l2, src_mac, MSG_GET_CHUNK_RESP, total, |dst| {
+                                dst[0..8].copy_from_slice(&req_id.to_le_bytes());
+                                dst[8] = status;
+                                dst[9] = 0;
+                                dst[10..12]
+                                    .copy_from_slice(&(chunk_len as u16).to_le_bytes());
+                                dst[12..16].copy_from_slice(&total_len.to_le_bytes());
+                                dst[16..20].copy_from_slice(&offset.to_le_bytes());
+                                if chunk_len > 0
+                                    && !shared_pmem.read_bytes(chunk_off, &mut dst[20..total])
+                                {
+                                    return None;
+                                }
+                                Some(total)
+                            });
                         }
                     }
                 }
+                l2.flush_tx();
             }
         }
     }
@@ -344,7 +430,7 @@ fn main() {
     use chaos::l2::{BROADCAST_MAC, decode_fabric_frame, encode_fabric_frame};
 
     fn key_for_payload(data: &[u8]) -> [u8; 32] {
-        // Zero-dep deterministic 256-bit content digest (4 salted IEEE CRC32 lanes + length).
+        // Zero-dep deterministic 256-bit content digest (8 salted IEEE CRC32 lanes + length).
         let mut key = [0u8; 32];
         for lane in 0..8u32 {
             let mut crc = 0xFFFF_FFFFu32 ^ lane.wrapping_mul(0x9E37_79B9);
@@ -435,6 +521,8 @@ fn main() {
     let mut req_id = 1u64;
 
     let mut rpc = |msg_type: u8, expect_resp: u8, payload: &[u8]| -> Vec<u8> {
+        assert!(payload.len() >= 8, "RPC payload must start with 8-byte req_id");
+        let expected_req_id = &payload[0..8];
         let mut tx = [0u8; 9216];
         let mut rx = [0u8; 9216];
         seq += 1;
@@ -449,6 +537,8 @@ fn main() {
                 && let Some(f) = decode_fabric_frame(&rx[..got])
                 && f.cluster_id == CLUSTER_ID
                 && f.msg_type == expect_resp
+                && f.payload.len() >= 8
+                && &f.payload[0..8] == expected_req_id
             {
                 guest_mac = f.src_mac;
                 return f.payload.to_vec();
@@ -458,7 +548,8 @@ fn main() {
         }
     };
 
-    let fetch = |key: [u8; 32], rpc: &mut dyn FnMut(u8, u8, &[u8]) -> Vec<u8>, req_id: &mut u64| {
+    type RpcFn<'a> = &'a mut dyn FnMut(u8, u8, &[u8]) -> Vec<u8>;
+    let fetch = |key: [u8; 32], rpc: RpcFn<'_>, req_id: &mut u64| {
         let start = Instant::now();
         let mut sreq = [0u8; 40];
         sreq[0..8].copy_from_slice(&req_id.to_le_bytes());

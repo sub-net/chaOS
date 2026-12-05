@@ -13,6 +13,7 @@ pub extern crate alloc as rust_alloc;
 
 #[cfg(feature = "acpi")]
 pub mod acpi;
+mod arch;
 pub mod boot;
 #[cfg(feature = "esp-fs")]
 pub mod esp_fs;
@@ -28,7 +29,15 @@ pub mod l2;
 pub mod nfsv3;
 #[cfg(feature = "nvdimm")]
 pub mod nvdimm;
-#[cfg(any(feature = "nvdimm", feature = "virtio-pmem", feature = "pvh"))]
+#[cfg(any(
+    feature = "nvdimm",
+    feature = "virtio-pmem",
+    feature = "pvh",
+    feature = "pci",
+    feature = "idt",
+    feature = "alloc",
+    feature = "dma"
+))]
 pub mod paging;
 #[cfg(feature = "virtio-pmem")]
 pub mod pmem;

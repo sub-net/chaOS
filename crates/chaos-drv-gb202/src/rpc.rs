@@ -43,9 +43,6 @@ pub mod rpc_fn {
     pub const EVENT_FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
 }
 
-pub const NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO: u32 = rpc_fn::GSP_SET_SYSTEM_INFO;
-pub const NV_VGPU_MSG_EVENT_GSP_INIT_DONE: u32 = rpc_fn::EVENT_GSP_INIT_DONE;
-
 /// GSP-RM MSGQ framing ABI version (`R620` = 620.70.06+ MCTP+NVDM, `R580` = 580.x legacy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GspAbiVersion {
@@ -202,6 +199,15 @@ impl GspSystemInfo {
         }
     }
 
+    #[inline]
+    fn effective_dbdf(&self) -> u64 {
+        if (self.nv_domain_bus_device_func >> 16) == 0 && self.pci_domain != 0 {
+            self.nv_domain_bus_device_func | ((self.pci_domain as u64) << 16)
+        } else {
+            self.nv_domain_bus_device_func
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return None;
@@ -211,11 +217,12 @@ impl GspSystemInfo {
             |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
         let wr32 =
             |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let dbdf = self.effective_dbdf();
         wr64(out, 0x00, self.gpu_phys_addr);
         wr64(out, 0x08, self.gpu_phys_fb_addr);
         wr64(out, 0x10, self.gpu_phys_inst_addr);
         wr64(out, 0x18, self.gpu_phys_io_addr);
-        wr64(out, 0x20, self.nv_domain_bus_device_func);
+        wr64(out, 0x20, dbdf);
         wr64(out, 0x40, self.pcie_config_bdf);
         wr64(out, 0x48, self.os_tick_freq);
         wr32(out, 0x50, self.max_user_va as u32);
@@ -248,7 +255,7 @@ impl GspSystemInfo {
             ],
         )?;
         // Domain/Bus/Dev/Func (0x1020)
-        w.push_seq64(0x1020, &[self.nv_domain_bus_device_func])?;
+        w.push_seq64(0x1020, &[self.effective_dbdf()])?;
         // HOST_ARCH = X86_64 (1), HOST_OS_TYPE = UNIX (1)
         w.push_imm32(0x0070, 1)?;
         w.push_imm32(0x0071, 1)?;
@@ -309,11 +316,12 @@ impl<'a> NvkvWriter<'a> {
     }
 
     fn push_u64(&mut self, v: u64) -> Option<()> {
-        if self.pos + 8 > self.buf.len() {
+        let end = self.pos.checked_add(8)?;
+        if end > self.buf.len() {
             return None;
         }
-        self.buf[self.pos..self.pos + 8].copy_from_slice(&v.to_le_bytes());
-        self.pos += 8;
+        self.buf[self.pos..end].copy_from_slice(&v.to_le_bytes());
+        self.pos = end;
         Some(())
     }
 
@@ -349,16 +357,18 @@ impl<'a> NvkvWriter<'a> {
 
     fn push_string8(&mut self, key: u16, s: &[u8]) -> Option<()> {
         // opcode=3 (ARRAY8), NUL-terminated, zero-padded to 8 bytes
-        let count = s.len() + 1;
-        let padded = (count + 7) & !7;
-        if self.pos + 8 + padded > self.buf.len() {
+        let count = s.len().checked_add(1)?;
+        let padded = count.checked_add(7)? & !7;
+        let end = self.pos.checked_add(8)?.checked_add(padded)?;
+        if end > self.buf.len() {
             return None;
         }
         let hdr = (key as u64) | (3u64 << 28) | ((count as u64) << 32);
         self.push_u64(hdr)?;
-        self.buf[self.pos..self.pos + padded].fill(0);
+        let data_end = self.pos.checked_add(padded)?;
+        self.buf[self.pos..data_end].fill(0);
         self.buf[self.pos..self.pos + s.len()].copy_from_slice(s);
-        self.pos += padded;
+        self.pos = data_end;
         Some(())
     }
 
@@ -457,9 +467,13 @@ impl GspStaticInfo {
             _ => {}
         };
 
-        while pos + 8 <= bytes.len() {
-            let hdr = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
-            pos += 8;
+        while pos < bytes.len() {
+            let hdr_end = pos.checked_add(8)?;
+            if hdr_end > bytes.len() {
+                return None;
+            }
+            let hdr = u64::from_le_bytes(bytes[pos..hdr_end].try_into().ok()?);
+            pos = hdr_end;
             let key = (hdr & 0xFFFF) as u16;
             let opcode = ((hdr >> 28) & 0xF) as u8;
             let count = (hdr >> 32) as u32;
@@ -467,71 +481,147 @@ impl GspStaticInfo {
                 0x0 => apply_u32(&mut info, &mut seen, key, count),
                 0x1 => {
                     let n = count as usize;
-                    let padded = (n.checked_mul(4)?.checked_add(7)?) & !7;
-                    if pos + padded > bytes.len() {
-                        break;
+                    let padded = n.checked_mul(4)?.checked_add(7)? & !7;
+                    let end = pos.checked_add(padded)?;
+                    if end > bytes.len() {
+                        return None;
                     }
                     for i in 0..n {
                         let o = pos + i * 4;
                         let v = u32::from_le_bytes(bytes[o..o + 4].try_into().ok()?);
                         apply_u32(&mut info, &mut seen, key.wrapping_add(i as u16), v);
                     }
-                    pos += padded;
+                    pos = end;
                 }
                 0x2 => {
                     let n = count as usize;
                     let byte_len = n.checked_mul(8)?;
-                    if pos + byte_len > bytes.len() {
-                        break;
+                    let end = pos.checked_add(byte_len)?;
+                    if end > bytes.len() {
+                        return None;
                     }
                     for i in 0..n {
                         let o = pos + i * 8;
                         let v = u64::from_le_bytes(bytes[o..o + 8].try_into().ok()?);
                         apply_u64(&mut info, &mut seen, key.wrapping_add(i as u16), v);
                     }
-                    pos += byte_len;
+                    pos = end;
                 }
                 0x3 => {
                     let padded = (count as usize).checked_add(7)? & !7;
-                    if pos + padded > bytes.len() {
-                        break;
+                    let end = pos.checked_add(padded)?;
+                    if end > bytes.len() {
+                        return None;
                     }
-                    pos += padded;
+                    pos = end;
                 }
                 0x4 => {
-                    let padded = ((count as usize).checked_mul(4)?.checked_add(7)?) & !7;
-                    if pos + padded > bytes.len() {
-                        break;
+                    let padded = (count as usize).checked_mul(4)?.checked_add(7)? & !7;
+                    let end = pos.checked_add(padded)?;
+                    if end > bytes.len() {
+                        return None;
                     }
-                    pos += padded;
+                    pos = end;
                 }
                 0x5 => {
                     let byte_len = (count as usize).checked_mul(8)?;
-                    if pos + byte_len > bytes.len() {
-                        break;
+                    let end = pos.checked_add(byte_len)?;
+                    if end > bytes.len() {
+                        return None;
                     }
-                    pos += byte_len;
+                    pos = end;
                 }
-                _ => break,
+                _ => return None,
             }
         }
         seen.then_some(info)
     }
 }
 
-/// Compute legacy R580 32-bit XOR-fold checksum over a packed element frame.
-#[inline]
-pub(crate) fn xor_checksum_580(bytes: &[u8]) -> u32 {
-    let mut acc = 0u64;
-    let mut i = 0usize;
-    while i + 8 <= bytes.len() {
-        acc ^= u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        i += 8;
+/// Streaming legacy R580 32-bit XOR-fold checksum over arbitrary byte chunks.
+pub(crate) struct XorChecksum580 {
+    acc: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+}
+
+impl XorChecksum580 {
+    pub const fn new() -> Self {
+        Self {
+            acc: 0,
+            tail: [0; 8],
+            tail_len: 0,
+        }
     }
-    if i < bytes.len() {
-        let mut tail = [0u8; 8];
-        tail[..bytes.len() - i].copy_from_slice(&bytes[i..]);
-        acc ^= u64::from_le_bytes(tail);
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if self.tail_len != 0 {
+            let need = 8 - self.tail_len;
+            let take = bytes.len().min(need);
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            bytes = &bytes[take..];
+            if self.tail_len == 8 {
+                self.acc ^= u64::from_le_bytes(self.tail);
+                self.tail = [0; 8];
+                self.tail_len = 0;
+            }
+        }
+        while bytes.len() >= 8 {
+            self.acc ^= u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            self.tail[..bytes.len()].copy_from_slice(bytes);
+            self.tail_len = bytes.len();
+        }
     }
-    (acc as u32) ^ ((acc >> 32) as u32)
+
+    pub fn finish(mut self) -> u32 {
+        if self.tail_len != 0 {
+            self.acc ^= u64::from_le_bytes(self.tail);
+        }
+        (self.acc as u32) ^ ((self.acc >> 32) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysinfo_and_packed_registry_encode_and_fold_domain() {
+        let mut info =
+            GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2B85, true);
+        info.pci_domain = 3;
+        let mut wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        assert_eq!(info.encode(&mut wire), Some(GSP_SET_SYSTEM_INFO_BYTES));
+        assert_eq!(u64::from_le_bytes(wire[0..8].try_into().unwrap()), 0xFB00_0000);
+        assert_eq!(u64::from_le_bytes(wire[0x20..0x28].try_into().unwrap()), (3u64 << 16) | 0x0100);
+        assert_eq!(u32::from_le_bytes(wire[0x58..0x5C].try_into().unwrap()), 0x2B85_10DE);
+        assert_eq!(wire[0x68], 1);
+        assert_eq!(u16::from_le_bytes(wire[0x348..0x34A].try_into().unwrap()), 3);
+
+        let mut reg = [0u8; 256];
+        let n = encode_packed_registry_dwords(&[("RMDynBar1P2PEnable", 1)], &mut reg).unwrap();
+        assert_eq!(u32::from_le_bytes(reg[0..4].try_into().unwrap()) as usize, n);
+        assert_eq!(u32::from_le_bytes(reg[4..8].try_into().unwrap()), 1);
+
+        // Malformed NVKV stream (truncated record) must return None.
+        let truncated = [0x10, 0x10, 0x00, 0x20, 0x01, 0x00, 0x00, 0x00]; // SEQ64 len=1, missing data
+        assert_eq!(GspStaticInfo::decode_nvkv(&truncated), None);
+    }
+
+    #[test]
+    fn streaming_xor_checksum_matches_contiguous() {
+        let sample = b"0123456789abcdefghijklmnopqrstuvwxyz!";
+        let mut s1 = XorChecksum580::new();
+        s1.update(sample);
+        let mut s2 = XorChecksum580::new();
+        s2.update(&sample[..3]);
+        s2.update(&sample[3..11]);
+        s2.update(&sample[11..12]);
+        s2.update(&sample[12..]);
+        assert_eq!(s1.finish(), s2.finish());
+    }
 }

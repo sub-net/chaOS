@@ -34,7 +34,8 @@ impl<'a> Elf64View<'a> {
             return Err(ElfError::NotElf64Le);
         }
 
-        let shoff = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
+        let shoff = usize::try_from(u64::from_le_bytes(data[40..48].try_into().unwrap()))
+            .map_err(|_| ElfError::BadSectionTable)?;
         let shentsize = u16::from_le_bytes(data[58..60].try_into().unwrap()) as usize;
         let shnum = u16::from_le_bytes(data[60..62].try_into().unwrap()) as usize;
         let shstrndx = u16::from_le_bytes(data[62..64].try_into().unwrap()) as usize;
@@ -59,14 +60,23 @@ impl<'a> Elf64View<'a> {
     }
 
     fn section_header(&self, idx: usize) -> Option<(u32, usize, usize)> {
+        const SHT_NOBITS: u32 = 8;
         if idx >= self.shnum {
             return None;
         }
-        let off = self.shoff + idx * self.shentsize;
-        let h = &self.data[off..off + 64];
+        let off = self.shoff.checked_add(idx.checked_mul(self.shentsize)?)?;
+        let h_end = off.checked_add(64)?;
+        if h_end > self.data.len() {
+            return None;
+        }
+        let h = &self.data[off..h_end];
         let sh_name = u32::from_le_bytes(h[0..4].try_into().ok()?);
-        let sh_offset = u64::from_le_bytes(h[24..32].try_into().ok()?) as usize;
-        let sh_size = u64::from_le_bytes(h[32..40].try_into().ok()?) as usize;
+        let sh_type = u32::from_le_bytes(h[4..8].try_into().ok()?);
+        if sh_type == SHT_NOBITS {
+            return None;
+        }
+        let sh_offset = usize::try_from(u64::from_le_bytes(h[24..32].try_into().ok()?)).ok()?;
+        let sh_size = usize::try_from(u64::from_le_bytes(h[32..40].try_into().ok()?)).ok()?;
         let end = sh_offset.checked_add(sh_size)?;
         if end > self.data.len() {
             return None;
@@ -189,5 +199,10 @@ mod tests {
         let elf = Elf64View::parse(&buf).unwrap();
         assert_eq!(elf.section(".fwimage").unwrap(), payload);
         assert_eq!(elf.section(".missing"), Err(ElfError::MissingSection));
+
+        // SHT_NOBITS (sh_type == 8) must be skipped rather than returning file bytes.
+        buf[s2 + 4..s2 + 8].copy_from_slice(&8u32.to_le_bytes());
+        let elf_nobits = Elf64View::parse(&buf).unwrap();
+        assert_eq!(elf_nobits.section(".fwimage"), Err(ElfError::MissingSection));
     }
 }

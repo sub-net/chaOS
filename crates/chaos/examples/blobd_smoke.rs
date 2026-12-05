@@ -116,7 +116,7 @@ mod uefi_app {
             let mut handles = Vec::new();
             let mut req_bufs = Vec::new();
             let mut req_lens = Vec::new();
-            let mut pending: Vec<Option<(&'static [u8], usize)>> = Vec::new();
+            let mut pending: Vec<Option<(Vec<u8>, usize, &'static [u8], usize)>> = Vec::new();
             for _ in 0..4 {
                 let rx_buf = tcp::SocketBuffer::new(vec![0u8; 16 * 1024]);
                 let tx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
@@ -171,22 +171,34 @@ mod uefi_app {
                                 "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 status,
                                 body.len(),
-                            );
-                            let _ = sock.send_slice(hdr.as_bytes());
-                            pending[slot] = Some((body, 0));
+                            )
+                            .into_bytes();
+                            pending[slot] = Some((hdr, 0, body, 0));
+                            req_lens[slot] = 0;
+                        } else if req_lens[slot] >= req_bufs[slot].len() {
+                            let hdr = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+                            pending[slot] = Some((hdr, 0, b"", 0));
                             req_lens[slot] = 0;
                         }
                     }
 
-                    if let Some((body, ref mut sent)) = pending[slot]
+                    if let Some((ref hdr, ref mut hdr_sent, body, ref mut body_sent)) =
+                        pending[slot]
                         && sock.can_send()
                     {
-                        if *sent < body.len()
-                            && let Ok(n) = sock.send_slice(&body[*sent..])
+                        if *hdr_sent < hdr.len()
+                            && let Ok(n) = sock.send_slice(&hdr[*hdr_sent..])
                         {
-                            *sent += n;
+                            *hdr_sent += n;
                         }
-                        if *sent >= body.len() {
+                        if *hdr_sent >= hdr.len()
+                            && *body_sent < body.len()
+                            && sock.can_send()
+                            && let Ok(n) = sock.send_slice(&body[*body_sent..])
+                        {
+                            *body_sent += n;
+                        }
+                        if *hdr_sent >= hdr.len() && *body_sent >= body.len() {
                             sock.close();
                             pending[slot] = None;
                         }
@@ -352,13 +364,14 @@ fn main() {
                 s.send_slice(req.as_bytes()).expect("send HTTP request");
                 sent = true;
             }
-            if s.can_recv() {
+            while s.can_recv() {
                 let mut chunk = [0u8; 1024];
-                if let Ok(n) = s.recv_slice(&mut chunk) {
-                    resp.extend_from_slice(&chunk[..n]);
+                match s.recv_slice(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => resp.extend_from_slice(&chunk[..n]),
                 }
             }
-            if sent && !s.may_recv() && !resp.is_empty() {
+            if sent && !s.may_recv() && !s.can_recv() && !resp.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));

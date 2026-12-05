@@ -24,25 +24,27 @@ use crate::ipv6::NetStack;
 static NEXT_PRIV_PORT: AtomicU16 = AtomicU16::new(0);
 static NEXT_EPHEM_PORT: AtomicU16 = AtomicU16::new(0);
 
+fn alloc_port_in_range(counter: &AtomicU16, min: u16, max: u16, seed_span: u64) -> u16 {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let port = if cur == 0 {
+            min + (crate::rng::next_u64() % seed_span) as u16
+        } else {
+            cur
+        };
+        let next = if port >= max { min } else { port + 1 };
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return port,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 fn alloc_local_port(privileged: bool) -> u16 {
     if privileged {
-        let mut cur = NEXT_PRIV_PORT.load(Ordering::Relaxed);
-        if cur == 0 {
-            cur = 700 + (crate::rng::next_u64() % 300) as u16;
-            NEXT_PRIV_PORT.store(cur, Ordering::Relaxed);
-        }
-        let next = if cur >= 1019 { 700 } else { cur + 1 };
-        NEXT_PRIV_PORT.store(next, Ordering::Relaxed);
-        cur
+        alloc_port_in_range(&NEXT_PRIV_PORT, 700, 1019, 300)
     } else {
-        let mut cur = NEXT_EPHEM_PORT.load(Ordering::Relaxed);
-        if cur == 0 {
-            cur = 49_152 + (crate::rng::next_u64() % 15_000) as u16;
-            NEXT_EPHEM_PORT.store(cur, Ordering::Relaxed);
-        }
-        let next = if cur >= 65_000 { 49_152 } else { cur + 1 };
-        NEXT_EPHEM_PORT.store(next, Ordering::Relaxed);
-        cur
+        alloc_port_in_range(&NEXT_EPHEM_PORT, 49_152, 65_000, 15_000)
     }
 }
 
@@ -137,12 +139,15 @@ impl<'a> SmoltcpRpcTransport<'a> {
         let mut spin_streak = 0u32;
         loop {
             net.poll(&mut sockets);
-            let sock = sockets.get::<tcp::Socket>(handle);
-            if sock.may_send() && sock.may_recv() {
-                break;
-            }
-            if sock.state() == tcp::State::Closed {
-                return Err(NfsError::Transport);
+            let state = sockets.get::<tcp::Socket>(handle).state();
+            match state {
+                tcp::State::Established => break,
+                tcp::State::CloseWait
+                | tcp::State::Closing
+                | tcp::State::LastAck
+                | tcp::State::TimeWait
+                | tcp::State::Closed => return Err(NfsError::Transport),
+                _ => {}
             }
             if crate::time::now_ns() >= deadline {
                 return Err(NfsError::Timeout);
@@ -170,7 +175,10 @@ impl<'a> SmoltcpRpcTransport<'a> {
         let deadline = crate::time::now_ns().saturating_add(5_000_000);
         while crate::time::now_ns() < deadline {
             net.poll(&mut self.sockets);
-            if self.sockets.get::<tcp::Socket>(self.handle).state() == tcp::State::Closed {
+            if matches!(
+                self.sockets.get::<tcp::Socket>(self.handle).state(),
+                tcp::State::Closed | tcp::State::TimeWait
+            ) {
                 break;
             }
             core::hint::spin_loop();
@@ -183,14 +191,18 @@ impl<'a> SmoltcpRpcTransport<'a> {
         self.net.take().expect("SmoltcpRpcTransport net missing")
     }
 
-    fn wait_briefly(net: &NetStack, spin_streak: &mut u32) {
+    fn wait_briefly(net: &mut NetStack, spin_streak: &mut u32) {
         if net.has_rx_ready() {
             *spin_streak = 0;
         } else if *spin_streak < 64 {
             *spin_streak += 1;
             core::hint::spin_loop();
         } else {
-            let _ = crate::idle_us(25);
+            net.set_rx_irq(true);
+            if !net.has_rx_ready() {
+                let _ = crate::idle_us(25);
+            }
+            net.set_rx_irq(false);
         }
     }
 }
@@ -342,7 +354,7 @@ impl<'a> ChaosNfsMount<'a> {
         } else {
             1024 * 1024
         };
-        let chunk_size = cfg.read_chunk_size.min(rt_cap).clamp(4096, 1024 * 1024);
+        let chunk_size = cfg.read_chunk_size.clamp(1, rt_cap.min(1024 * 1024));
 
         Ok(Self {
             client,

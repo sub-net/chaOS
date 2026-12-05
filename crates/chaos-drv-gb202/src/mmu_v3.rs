@@ -268,11 +268,16 @@ pub const fn make_dual_pde(
 /// Pass `pdb_phys = 0` to invalidate all PDBs (`ALL_PDB`). Returns `true` if the
 /// hardware trigger bit cleared within `max_polls`.
 pub fn invalidate_tlb(bar0: &MmioRegion, pdb_phys: u64, is_sysmem: bool, max_polls: u32) -> bool {
+    let mut idle = false;
     for _ in 0..max_polls {
         if (bar0.read32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE) & (1 << 31)) == 0 {
+            idle = true;
             break;
         }
         core::hint::spin_loop();
+    }
+    if !idle {
+        return false;
     }
 
     if pdb_phys != 0 {

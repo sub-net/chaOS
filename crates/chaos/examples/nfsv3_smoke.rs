@@ -180,7 +180,7 @@ mod guest {
                 }
             };
             let elapsed_us = (chaos::time::now_ns().saturating_sub(t0) / 1_000).max(1);
-            let mb_s = (streamed.saturating_mul(1_000_000)) / (elapsed_us * 1_000_000);
+            let mb_s = streamed / elapsed_us;
 
             let want_hash = expected_shard_fnv64();
             if streamed != WEIGHT_SHARD_LEN as u64 || hash != want_hash {
@@ -356,7 +356,7 @@ fn main() {
     iface.update_ip_addrs(|addrs| {
         let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(server_ip, 64)));
         let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(
-            Ipv6Address::new(0xfe80, 0, 0, 0, 0x00ca, 0xfeff, 0xfe00, 0x0001),
+            chaos::ipv6::eui64_link_local(mac.0),
             64,
         )));
     });
@@ -505,6 +505,9 @@ fn main() {
                 } else {
                     break;
                 }
+            }
+            if sock.state() == tcp::State::CloseWait && st_rpcb.tx_queue.is_empty() {
+                sock.close();
             }
             if !sock.is_open() {
                 st_rpcb = StreamState::new();
@@ -664,27 +667,49 @@ fn main() {
                         body.put_u32(0); // NFS3_OK
                         body.put_bool(false); // dir_attr
                         body.put_fixed_opaque(&[1, 2, 3, 4, 5, 6, 7, 8]); // cookieverf
-                        let rows: &[(u64, &str, u64, u32, u64, &[u8])] = &[
-                            (2, "config.json", 1, 1, CONFIG_JSON.len() as u64, FH_CFG),
-                            (
-                                3,
-                                "model-00001-of-00001.safetensors",
-                                2,
-                                1,
-                                WEIGHT_SHARD_LEN as u64,
-                                FH_SHARD,
-                            ),
-                            (4, "latest.safetensors", 3, 5, 32, FH_LINK),
+                        struct DirRow<'a> {
+                            fid: u64,
+                            name: &'a str,
+                            ck: u64,
+                            ft: u32,
+                            sz: u64,
+                            fh: &'a [u8],
+                        }
+                        let rows = [
+                            DirRow {
+                                fid: 2,
+                                name: "config.json",
+                                ck: 1,
+                                ft: 1,
+                                sz: CONFIG_JSON.len() as u64,
+                                fh: FH_CFG,
+                            },
+                            DirRow {
+                                fid: 3,
+                                name: "model-00001-of-00001.safetensors",
+                                ck: 2,
+                                ft: 1,
+                                sz: WEIGHT_SHARD_LEN as u64,
+                                fh: FH_SHARD,
+                            },
+                            DirRow {
+                                fid: 4,
+                                name: "latest.safetensors",
+                                ck: 3,
+                                ft: 5,
+                                sz: 32,
+                                fh: FH_LINK,
+                            },
                         ];
-                        for &(fid, name, ck, ft, sz, fh) in rows {
+                        for row in &rows {
                             body.put_bool(true);
-                            body.put_u64(fid);
-                            body.put_string(name);
-                            body.put_u64(ck);
+                            body.put_u64(row.fid);
+                            body.put_string(row.name);
+                            body.put_u64(row.ck);
                             body.put_bool(true);
-                            put_fattr3(&mut body, ft, sz, fid);
+                            put_fattr3(&mut body, row.ft, row.sz, row.fid);
                             body.put_bool(true);
-                            body.put_opaque(fh);
+                            body.put_opaque(row.fh);
                         }
                         body.put_bool(false); // end of entries
                         body.put_bool(true); // eof

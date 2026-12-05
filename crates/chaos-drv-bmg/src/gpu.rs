@@ -75,7 +75,10 @@ pub fn infer_vram_bytes(device_id: u16, bar2_lmem: Option<PciBar>) -> u64 {
         return b2.size;
     }
     match device_id {
-        PCI_DEVICE_ARC_PRO_B70 => 32 * 1024 * 1024 * 1024,
+        PCI_DEVICE_ARC_PRO_B70
+        | PCI_DEVICE_BMG_G31_0
+        | PCI_DEVICE_BMG_G31_1
+        | PCI_DEVICE_BMG_G31_2 => 32 * 1024 * 1024 * 1024,
         PCI_DEVICE_ARC_PRO_B60 => 24 * 1024 * 1024 * 1024,
         PCI_DEVICE_ARC_PRO_B50 => 16 * 1024 * 1024 * 1024,
         PCI_DEVICE_ARC_B580 => 12 * 1024 * 1024 * 1024,
@@ -163,9 +166,13 @@ mod tests {
         let lnl = GmdId::decode((20u32 << 22) | (4u32 << 14));
         assert!(!lnl.is_xe2_hpg());
 
-        assert_eq!(
-            infer_vram_bytes(PCI_DEVICE_ARC_PRO_B70, None),
-            32 * 1024 * 1024 * 1024
-        );
+        for dev_id in [
+            PCI_DEVICE_ARC_PRO_B70,
+            PCI_DEVICE_BMG_G31_0,
+            PCI_DEVICE_BMG_G31_1,
+            PCI_DEVICE_BMG_G31_2,
+        ] {
+            assert_eq!(infer_vram_bytes(dev_id, None), 32 * 1024 * 1024 * 1024);
+        }
     }
 }

@@ -38,6 +38,37 @@ pub struct FabricFrame<'a> {
     pub payload: &'a [u8],
 }
 
+/// Write Ethernet II header, `chaOS` fabric header, and trailing CRC32 around a payload
+/// already placed at `dst[ETH_HDR_LEN + FABRIC_HDR_LEN..][..payload_len]`.
+fn write_fabric_envelope(
+    dst: &mut [u8],
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    cluster_id: u16,
+    msg_type: u8,
+    seq: u64,
+    payload_len: usize,
+) -> usize {
+    // Ethernet II header
+    dst[0..6].copy_from_slice(&dst_mac);
+    dst[6..12].copy_from_slice(&src_mac);
+    dst[12..14].copy_from_slice(&ETHERTYPE_CHAOS_FABRIC.to_be_bytes());
+
+    // Fabric header (16 bytes)
+    let h = ETH_HDR_LEN;
+    dst[h..h + 2].copy_from_slice(&FABRIC_MAGIC);
+    dst[h + 2] = FABRIC_VERSION;
+    dst[h + 3] = msg_type;
+    dst[h + 4..h + 6].copy_from_slice(&cluster_id.to_le_bytes());
+    dst[h + 6..h + 8].copy_from_slice(&(payload_len as u16).to_le_bytes());
+    dst[h + 8..h + 16].copy_from_slice(&seq.to_le_bytes());
+
+    let p_end = h + FABRIC_HDR_LEN + payload_len;
+    let sum = crc32(&dst[h..p_end]);
+    dst[p_end..p_end + FABRIC_CRC_LEN].copy_from_slice(&sum.to_le_bytes());
+    p_end + FABRIC_CRC_LEN
+}
+
 /// Encode a complete Ethernet + `chaOS` fabric frame (`0x88B5`) into `dst`, returning total bytes written.
 pub fn encode_fabric_frame(
     dst: &mut [u8],
@@ -56,27 +87,17 @@ pub fn encode_fabric_frame(
         return None;
     }
 
-    // Ethernet II header
-    dst[0..6].copy_from_slice(&dst_mac);
-    dst[6..12].copy_from_slice(&src_mac);
-    dst[12..14].copy_from_slice(&ETHERTYPE_CHAOS_FABRIC.to_be_bytes());
-
-    // Fabric header (16 bytes)
-    let h = ETH_HDR_LEN;
-    dst[h..h + 2].copy_from_slice(&FABRIC_MAGIC);
-    dst[h + 2] = FABRIC_VERSION;
-    dst[h + 3] = msg_type;
-    dst[h + 4..h + 6].copy_from_slice(&cluster_id.to_le_bytes());
-    dst[h + 6..h + 8].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-    dst[h + 8..h + 16].copy_from_slice(&seq.to_le_bytes());
-
-    let p_start = h + FABRIC_HDR_LEN;
-    let p_end = p_start + payload.len();
-    dst[p_start..p_end].copy_from_slice(payload);
-
-    let sum = crc32(&dst[h..p_end]);
-    dst[p_end..p_end + FABRIC_CRC_LEN].copy_from_slice(&sum.to_le_bytes());
-    Some(total)
+    let p_start = ETH_HDR_LEN + FABRIC_HDR_LEN;
+    dst[p_start..p_start + payload.len()].copy_from_slice(payload);
+    Some(write_fabric_envelope(
+        dst,
+        dst_mac,
+        src_mac,
+        cluster_id,
+        msg_type,
+        seq,
+        payload.len(),
+    ))
 }
 
 /// Decode and CRC32-validate a raw Ethernet frame as a `chaOS` fabric (`0x88B5`) message.
@@ -233,28 +254,22 @@ impl L2Fabric {
                 if payload_len > avail || payload_len > u16::MAX as usize {
                     None
                 } else {
-                    dst[0..6].copy_from_slice(&dst_mac);
-                    dst[6..12].copy_from_slice(&mac);
-                    dst[12..14].copy_from_slice(&ETHERTYPE_CHAOS_FABRIC.to_be_bytes());
-                    let h = ETH_HDR_LEN;
-                    dst[h..h + 2].copy_from_slice(&FABRIC_MAGIC);
-                    dst[h + 2] = FABRIC_VERSION;
-                    dst[h + 3] = msg_type;
-                    dst[h + 4..h + 6].copy_from_slice(&cluster_id.to_le_bytes());
-                    dst[h + 6..h + 8].copy_from_slice(&(payload_len as u16).to_le_bytes());
-                    dst[h + 8..h + 16].copy_from_slice(&seq.to_le_bytes());
-                    let p_end = p_start + payload_len;
-                    let sum = crc32(&dst[h..p_end]);
-                    dst[p_end..p_end + FABRIC_CRC_LEN].copy_from_slice(&sum.to_le_bytes());
-                    Some(p_end + FABRIC_CRC_LEN)
+                    Some(write_fabric_envelope(
+                        dst,
+                        dst_mac,
+                        mac,
+                        cluster_id,
+                        msg_type,
+                        seq,
+                        payload_len,
+                    ))
                 }
             } else {
                 None
             }
         };
         let Some(frame_len) = frame_len else {
-            self.tx.free_stack[self.tx.free_count] = desc_idx;
-            self.tx.free_count += 1;
+            self.tx.push_free(desc_idx);
             return None;
         };
         let phys = self.tx.slot_phys(desc_idx);
@@ -321,8 +336,9 @@ impl L2Fabric {
         self.send(BROADCAST_MAC, cluster_id, msg_type, payload)
     }
 
-    /// Poll RX virtqueue and invoke `on_frame` for every valid `0x88B5` fabric frame.
-    /// Frames sent by our own MAC (loopback) or failing CRC32 are dropped automatically.
+    /// Poll RX virtqueue and invoke `on_frame` for every valid `0x88B5` fabric frame addressed
+    /// to our unicast MAC or broadcast. Frames sent by our own MAC (loopback), addressed to other
+    /// stations, or failing CRC32 are ignored/dropped automatically.
     pub fn poll_recv<F>(&mut self, mut on_frame: F) -> usize
     where
         F: FnMut(FabricFrame<'_>),
@@ -337,7 +353,9 @@ impl L2Fabric {
             {
                 let raw = &self.rx.slot_slice(rx_idx)[VIRTIO_NET_HDR_LEN..end];
                 if let Some(frame) = decode_fabric_frame(raw) {
-                    if frame.src_mac != self.mac {
+                    if frame.src_mac != self.mac
+                        && (frame.dst_mac == self.mac || frame.dst_mac == BROADCAST_MAC)
+                    {
                         self.rx_frames = self.rx_frames.saturating_add(1);
                         delivered += 1;
                         on_frame(frame);

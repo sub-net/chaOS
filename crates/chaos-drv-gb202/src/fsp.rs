@@ -113,8 +113,8 @@ impl NvdmPayloadCot {
 }
 
 /// FSP command response payload (`NVDM_TYPE_FSP_RESPONSE`).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FspCmdResponse {
     pub task_id: u32,
     pub command_nvdm_type: u32,
@@ -137,7 +137,9 @@ pub enum FspError {
     PacketTooLarge,
     BadEmemOffset { expected: u32, got: u32 },
     InvalidResponseLength(usize),
+    BadResponseHeader { mctp: u32, nvdm: u32 },
     BadResponseType(u8),
+    UnexpectedCommandType { expected: u32, got: u32 },
     CommandFailed { task_id: u32, nvdm_type: u32, error_code: u32 },
 }
 
@@ -261,21 +263,38 @@ pub fn read_emem_packet(
 
     let head = bar0.read32(NV_PFSP_MSGQ_HEAD_0);
     let tail = bar0.read32(NV_PFSP_MSGQ_TAIL_0);
-    let packet_size = tail.wrapping_sub(head).wrapping_add(4) as usize;
-    if packet_size < 4 || packet_size > out.len() || packet_size > FSP_EMEM_CHANNEL_RM_SIZE {
+    let ack = |h: u32| {
+        // Acknowledge receipt by setting TAIL = HEAD so `can_send_packet()` is never wedged.
+        bar0.write32(NV_PFSP_MSGQ_TAIL_0, h);
+        bar0.write32(NV_PFSP_MSGQ_HEAD_0, h);
+    };
+
+    if head > tail || (head & 3) != 0 || (tail & 3) != 0 {
+        ack(head);
+        return Err(FspError::InvalidResponseLength(0));
+    }
+    let Some(packet_size_u32) = (tail - head).checked_add(4) else {
+        ack(head);
+        return Err(FspError::InvalidResponseLength(usize::MAX));
+    };
+    let packet_size = packet_size_u32 as usize;
+    if packet_size < 4
+        || !packet_size.is_multiple_of(4)
+        || packet_size > out.len()
+        || (head as usize).saturating_add(packet_size) > FSP_EMEM_CHANNEL_RM_SIZE
+    {
+        ack(head);
         return Err(FspError::InvalidResponseLength(packet_size));
     }
 
-    bar0.write32(NV_PFSP_EMEMC_0, EMEMC_AINCR);
+    bar0.write32(NV_PFSP_EMEMC_0, (head & 0xFFFC) | EMEMC_AINCR);
     let dwords = packet_size / 4;
     for i in 0..dwords {
         let word = bar0.read32(NV_PFSP_EMEMD_0);
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
 
-    // Acknowledge receipt by setting TAIL = HEAD.
-    bar0.write32(NV_PFSP_MSGQ_TAIL_0, head);
-    bar0.write32(NV_PFSP_MSGQ_HEAD_0, head);
+    ack(head);
 
     Ok(packet_size)
 }
@@ -307,13 +326,29 @@ pub fn send_cot_and_boot_fmc(
 
     send_emem_packet(bar0, &tx_buf[..tx_len], max_polls)?;
 
-    let mut rx_buf = [0u8; 256];
+    let mut rx_buf = [0u8; FSP_EMEM_CHANNEL_RM_SIZE];
     let rx_len = read_emem_packet(bar0, &mut rx_buf, max_polls)?;
     if rx_len < 8 + core::mem::size_of::<FspCmdResponse>() {
         return Err(FspError::InvalidResponseLength(rx_len));
     }
 
+    let mctp_hdr = u32::from_le_bytes(rx_buf[0..4].try_into().unwrap());
     let nvdm_hdr = u32::from_le_bytes(rx_buf[4..8].try_into().unwrap());
+    let mctp_ver = mctp_hdr & 0xF;
+    let som_eom = (mctp_hdr >> 30) & 0x3;
+    let msg_type = nvdm_hdr & 0x7F;
+    let vendor_id = (nvdm_hdr >> 8) & 0xFFFF;
+    if mctp_ver != MCTP_VERSION_1_0
+        || som_eom != 0x3
+        || msg_type != MCTP_MSG_TYPE_VENDOR_PCI
+        || vendor_id != MCTP_VENDOR_ID_NVIDIA
+    {
+        return Err(FspError::BadResponseHeader {
+            mctp: mctp_hdr,
+            nvdm: nvdm_hdr,
+        });
+    }
+
     let resp_type = ((nvdm_hdr >> 24) & 0xFF) as u8;
     if resp_type != NVDM_TYPE_FSP_RESPONSE {
         return Err(FspError::BadResponseType(resp_type));
@@ -324,6 +359,12 @@ pub fn send_cot_and_boot_fmc(
         command_nvdm_type: u32::from_le_bytes(rx_buf[12..16].try_into().unwrap()),
         error_code: u32::from_le_bytes(rx_buf[16..20].try_into().unwrap()),
     };
+    if resp.command_nvdm_type != NVDM_TYPE_COT as u32 {
+        return Err(FspError::UnexpectedCommandType {
+            expected: NVDM_TYPE_COT as u32,
+            got: resp.command_nvdm_type,
+        });
+    }
     if resp.error_code != 0 {
         return Err(FspError::CommandFailed {
             task_id: resp.task_id,

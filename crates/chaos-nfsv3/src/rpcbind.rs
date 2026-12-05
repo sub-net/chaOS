@@ -30,7 +30,15 @@ pub fn getaddr_port<T: RpcTransport>(
     args.put_string(""); // r_addr hint (empty)
     args.put_string(""); // r_owner (empty)
 
-    let (buf, off) = rpc.call(RPCB_PROG, RPCB_VERS_3, RPCBPROC_GETADDR, args.as_slice())?;
+    let (buf, off) = match rpc.call(RPCB_PROG, RPCB_VERS_3, RPCBPROC_GETADDR, args.as_slice()) {
+        Ok(reply) => reply,
+        Err(NfsError::RpcProgMismatch { low, high })
+            if low <= RPCB_VERS_4 && RPCB_VERS_4 <= high =>
+        {
+            rpc.call(RPCB_PROG, RPCB_VERS_4, RPCBPROC_GETADDR, args.as_slice())?
+        }
+        Err(e) => return Err(e),
+    };
     let mut dec = XdrDecoder::new(&buf[off..]);
     let uaddr = dec.get_string(256)?;
     parse_uaddr_port(&uaddr)

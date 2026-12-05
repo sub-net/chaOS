@@ -73,12 +73,15 @@ impl SpaRangeKind {
 }
 
 /// One ACPI NFIT System Physical Address (SPA) aperture.
+///
+/// `base` and `length` are kept private so safe code cannot mutate them after
+/// `mapped` has been established by boot-time page-table verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvdimmRegion {
     pub spa_index: u16,
     pub kind: SpaRangeKind,
-    pub base: u64,
-    pub length: u64,
+    base: u64,
+    length: u64,
     pub proximity_domain: Option<u32>,
     pub memory_attributes: u64,
     mapped: bool,
@@ -95,6 +98,16 @@ impl NvdimmRegion {
         mapped: false,
     };
 
+    #[inline]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    #[inline]
+    pub const fn length(&self) -> u64 {
+        self.length
+    }
+
     pub fn is_persistent(&self) -> bool {
         self.kind == SpaRangeKind::PersistentMemory
     }
@@ -106,10 +119,12 @@ impl NvdimmRegion {
     /// Return a safe zero-copy read-only view of this NVDIMM aperture once mapped at boot.
     #[inline]
     pub fn aperture(&self) -> Option<&'static [u8]> {
-        if self.mapped && self.base != 0 && self.length > 0 {
-            Some(unsafe {
-                core::slice::from_raw_parts(self.base as *const u8, self.length as usize)
-            })
+        if self.mapped
+            && self.base != 0
+            && self.length > 0
+            && let Ok(len) = usize::try_from(self.length)
+        {
+            Some(unsafe { core::slice::from_raw_parts(self.base as *const u8, len) })
         } else {
             None
         }
@@ -178,7 +193,7 @@ impl NvdimmInventory {
     /// Ensure all discovered persistent-memory SPA ranges are identity-mapped in `CR3`.
     ///
     /// # Safety
-    /// Must be called once in Ring 0 after `ExitBootServices()`.
+    /// Must be called once in Ring 0 after `ExitBootServices()` (or on PVH boot).
     pub(crate) unsafe fn map_persistent_regions(&mut self) {
         for r in &mut self.regions[..self.count] {
             if r.is_persistent() && r.base != 0 && r.length > 0 {
@@ -193,9 +208,10 @@ impl NvdimmInventory {
     }
 }
 
-/// Discover ACPI `NFIT` apertures from UEFI ACPI root tables.
+/// Discover ACPI `NFIT` apertures from ACPI root tables.
 ///
-/// Must be called before `ExitBootServices()`.
+/// May be called after `ExitBootServices()` or during PVH boot as long as the
+/// ACPI tables remain identity-mapped and readable.
 ///
 /// # Safety
 /// `tables` must reference readable, identity-mapped ACPI tables.
@@ -211,6 +227,11 @@ pub fn parse_nfit(table: &[u8]) -> Option<NvdimmInventory> {
     if table.len() < NFIT_HEADER_SIZE || &table[..4] != b"NFIT" {
         return None;
     }
+    let sdt_len = u32::from_le_bytes(table[4..8].try_into().unwrap()) as usize;
+    if sdt_len < NFIT_HEADER_SIZE || sdt_len > table.len() {
+        return None;
+    }
+    let table = &table[..sdt_len];
 
     let mut inv = NvdimmInventory::empty();
     inv.table_present = true;
@@ -299,8 +320,8 @@ mod tests {
         let pmem = inv.primary_pmem().expect("PMEM region");
         assert_eq!(pmem.spa_index, 1);
         assert_eq!(pmem.kind, SpaRangeKind::PersistentMemory);
-        assert_eq!(pmem.base, 0x1_0000_0000);
-        assert_eq!(pmem.length, 64 * 1024 * 1024);
+        assert_eq!(pmem.base(), 0x1_0000_0000);
+        assert_eq!(pmem.length(), 64 * 1024 * 1024);
         assert_eq!(pmem.proximity_domain, Some(0));
         assert_eq!(inv.total_persistent_bytes(), 64 * 1024 * 1024);
     }

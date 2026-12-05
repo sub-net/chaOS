@@ -274,4 +274,163 @@ mod tests {
         assert_eq!(info.rtpref, 262_144);
         assert_eq!(info.maxfilesize, 1u64 << 44);
     }
+
+    #[test]
+    fn stream_file_pipelined_handles_short_non_eof_read_while_pipelined() {
+        let fh = FileHandle::from_slice(&[1, 2, 3, 4]).unwrap();
+        let make_read_reply = |xid: u32, data: &[u8], eof: bool| {
+            let mut body = XdrEncoder::with_capacity(32 + data.len());
+            body.put_u32(0); // NFS3_OK
+            body.put_bool(false); // no post_op_attr
+            body.put_u32(data.len() as u32);
+            body.put_bool(eof);
+            body.put_opaque(data);
+            build_rpc_accepted_reply(xid, body.as_slice())
+        };
+
+        // 10_000 bytes with chunk=4096, depth=4 submits XIDs 10 (0..4096), 11 (4096..8192), 12 (8192..10000).
+        // XID 10 returns a short non-EOF read (0..3000) while XID 11 & 12 are still in flight.
+        // Client must queue gap XID 13 (3000..4096) into the pipeline rather than calling sync read().
+        let expected: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let r10_short = make_read_reply(10, &expected[0..3000], false);
+        let r11 = make_read_reply(11, &expected[4096..8192], false);
+        let r12 = make_read_reply(12, &expected[8192..10_000], true);
+        let r13_gap = make_read_reply(13, &expected[3000..4096], false);
+
+        let tr = ScriptedTransport::new(&[r10_short, r11, r12, r13_gap]);
+        let mut client = NfsClient::new(tr, 10, RpcAuth::default());
+        let mut out = Vec::new();
+        let mut expected_off = 0u64;
+        let delivered = client
+            .stream_file_pipelined(&fh, 0, Some(10_000), 4096, 4, |off, chunk| {
+                assert_eq!(off, expected_off);
+                expected_off += chunk.len() as u64;
+                out.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(delivered, 10_000);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn lookup_path_resolves_relative_parent_symlink() {
+        use crate::xdr::XdrDecoder;
+
+        const FH_ROOT: &[u8] = b"ROOT";
+        const FH_SNAPS: &[u8] = b"SNAP";
+        const FH_REV1: &[u8] = b"REV1";
+        const FH_LINK: &[u8] = b"LINK";
+        const FH_BLOBS: &[u8] = b"BLOB";
+        const FH_FOO: &[u8] = b"FOO!";
+
+        fn put_fattr(enc: &mut XdrEncoder, ftype: u32) {
+            enc.put_u32(ftype); // 1=Reg, 2=Dir, 5=Lnk
+            enc.put_u32(0o644);
+            enc.put_u32(1);
+            enc.put_u32(0);
+            enc.put_u32(0);
+            enc.put_u64(0);
+            enc.put_u64(0);
+            enc.put_u32(0);
+            enc.put_u32(0);
+            enc.put_u64(1);
+            enc.put_u64(1);
+            for _ in 0..3 {
+                enc.put_u32(0);
+                enc.put_u32(0);
+            }
+        }
+
+        struct SymlinkMockTransport {
+            rx_queue: VecDeque<u8>,
+        }
+
+        impl RpcTransport for SymlinkMockTransport {
+            fn send_all(&mut self, buf: &[u8]) -> Result<(), NfsError> {
+                let mut dec = XdrDecoder::new(&buf[4..]);
+                let xid = dec.get_u32()?;
+                let _mtype = dec.get_u32()?;
+                let _rpcvers = dec.get_u32()?;
+                let _prog = dec.get_u32()?;
+                let _vers = dec.get_u32()?;
+                let proc_num = dec.get_u32()?;
+                let _cred_flav = dec.get_u32()?;
+                let _cred_body = dec.get_opaque_slice(400)?;
+                let _verf_flav = dec.get_u32()?;
+                let _verf_body = dec.get_opaque_slice(400)?;
+
+                let mut body = XdrEncoder::with_capacity(128);
+                match proc_num {
+                    nfs::NFSPROC3_LOOKUP => {
+                        let dir_fh = dec.get_opaque_slice(64)?;
+                        let name = dec.get_string(255)?;
+                        let (fh, ftype) = match (dir_fh, name.as_str()) {
+                            (FH_ROOT, "snapshots") => (FH_SNAPS, 2),
+                            (FH_SNAPS, "rev1") => (FH_REV1, 2),
+                            (FH_REV1, "model.bin") => (FH_LINK, 5),
+                            (FH_ROOT, "blobs") => (FH_BLOBS, 2),
+                            (FH_BLOBS, "foo") => (FH_FOO, 1),
+                            _ => {
+                                body.put_u32(2); // NFS3ERR_NOENT
+                                body.put_bool(false);
+                                self.rx_queue
+                                    .extend(build_rpc_accepted_reply(xid, body.as_slice()));
+                                return Ok(());
+                            }
+                        };
+                        body.put_u32(0); // NFS3_OK
+                        body.put_opaque(fh);
+                        body.put_bool(true);
+                        put_fattr(&mut body, ftype);
+                        body.put_bool(false);
+                    }
+                    nfs::NFSPROC3_READLINK => {
+                        let fh = dec.get_opaque_slice(64)?;
+                        assert_eq!(fh, FH_LINK);
+                        body.put_u32(0); // NFS3_OK
+                        body.put_bool(false);
+                        body.put_string("../../blobs/foo");
+                    }
+                    other => panic!("unexpected proc {other}"),
+                }
+                self.rx_queue
+                    .extend(build_rpc_accepted_reply(xid, body.as_slice()));
+                Ok(())
+            }
+
+            fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), NfsError> {
+                if self.rx_queue.len() < buf.len() {
+                    return Err(NfsError::Transport);
+                }
+                for b in buf.iter_mut() {
+                    *b = self.rx_queue.pop_front().unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let root = FileHandle::from_slice(FH_ROOT).unwrap();
+        let mut client = NfsClient::new(
+            SymlinkMockTransport {
+                rx_queue: VecDeque::new(),
+            },
+            1,
+            RpcAuth::None,
+        );
+        let res = client
+            .lookup_path(&root, "snapshots/rev1/model.bin")
+            .unwrap();
+        assert_eq!(res.fh.as_slice(), FH_FOO);
+    }
+
+    #[test]
+    fn recv_reply_rejects_zero_length_non_last_rm_fragment() {
+        let mut bad_frag = Vec::new();
+        bad_frag.extend_from_slice(&0u32.to_be_bytes()); // last=0, frag_len=0
+        let valid_tail = build_rpc_accepted_reply(1, &[]);
+        let tr = ScriptedTransport::new(&[bad_frag, valid_tail]);
+        let mut rpc = RpcClient::new(tr, 1, RpcAuth::None);
+        assert_eq!(rpc.recv_reply(), Err(NfsError::MalformedXdr));
+    }
 }

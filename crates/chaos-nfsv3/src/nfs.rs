@@ -22,6 +22,7 @@ pub const NFSPROC3_READDIRPLUS: u32 = 17;
 pub const NFSPROC3_FSINFO: u32 = 19;
 
 const MAX_SYMLINK_DEPTH: usize = 8;
+const MAX_READDIR_PAGES: usize = 16_384;
 const DEFAULT_READDIR_COUNT: u32 = 32 * 1024;
 const DEFAULT_READDIRPLUS_DIRCOUNT: u32 = 8 * 1024;
 const DEFAULT_READDIRPLUS_MAXCOUNT: u32 = 64 * 1024;
@@ -273,6 +274,38 @@ fn decode_read_reply<'a>(
     Ok((attr, eof, &opaque[..actual_len]))
 }
 
+fn decode_read_reply_range(
+    buf: &[u8],
+    body_off: usize,
+) -> Result<(Option<FileAttr>, bool, core::ops::Range<usize>), NfsError> {
+    let mut dec = XdrDecoder::new(&buf[body_off..]);
+    let status = NfsStatus::from(dec.get_u32()?);
+    let attr = decode_post_op_attr(&mut dec)?;
+    if status != NfsStatus::Ok {
+        return Err(NfsError::Nfs(status));
+    }
+    let count = dec.get_u32()? as usize;
+    let eof = dec.get_bool()?;
+    let opaque_len = dec.get_u32()? as usize;
+    if opaque_len > crate::xdr::MAX_XDR_OPAQUE_LEN {
+        return Err(NfsError::MalformedXdr);
+    }
+    let data_start = body_off + dec.position();
+    let _ = dec.get_fixed_opaque(opaque_len)?;
+    let actual_len = opaque_len.min(count);
+    Ok((attr, eof, data_start..data_start + actual_len))
+}
+
+fn is_complete_record_rpc_error(err: &NfsError) -> bool {
+    matches!(
+        err,
+        NfsError::RpcAcceptedError(_)
+            | NfsError::RpcProgMismatch { .. }
+            | NfsError::RpcVersionMismatch { .. }
+            | NfsError::RpcAuthError(_)
+    )
+}
+
 /// Stateful RFC 1813 NFSv3 client running over a single ONC-RPC TCP connection.
 pub struct NfsClient<T: RpcTransport> {
     rpc: RpcClient<T>,
@@ -384,37 +417,40 @@ impl<T: RpcTransport> NfsClient<T> {
         root_fh: &FileHandle,
         rel_path: &str,
     ) -> Result<LookupResult, NfsError> {
-        self.lookup_path_inner(root_fh, root_fh, rel_path, 0)
+        let mut cur_fh = root_fh.clone();
+        let mut dir_stack = Vec::new();
+        let (attr, dir_attr) =
+            self.lookup_path_inner(root_fh, &mut cur_fh, &mut dir_stack, rel_path, 0)?;
+        Ok(LookupResult {
+            fh: cur_fh,
+            attr,
+            dir_attr,
+        })
     }
 
     fn lookup_path_inner(
         &mut self,
         export_root: &FileHandle,
-        start_dir: &FileHandle,
+        cur_fh: &mut FileHandle,
+        dir_stack: &mut Vec<FileHandle>,
         path: &str,
         symlink_depth: usize,
-    ) -> Result<LookupResult, NfsError> {
+    ) -> Result<(Option<FileAttr>, Option<FileAttr>), NfsError> {
         if symlink_depth > MAX_SYMLINK_DEPTH {
             return Err(NfsError::TooManySymlinks);
         }
 
-        let mut dir_stack: Vec<FileHandle> = Vec::new();
-        let mut cur_fh = if path.starts_with('/') {
-            export_root.clone()
-        } else {
-            start_dir.clone()
-        };
+        if path.starts_with('/') {
+            *cur_fh = export_root.clone();
+            dir_stack.clear();
+        }
         let mut cur_attr: Option<FileAttr> = None;
         let mut last_dir_attr: Option<FileAttr> = None;
 
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         if parts.is_empty() {
-            let attr = self.getattr(&cur_fh)?;
-            return Ok(LookupResult {
-                fh: cur_fh,
-                attr: Some(attr),
-                dir_attr: None,
-            });
+            let attr = self.getattr(cur_fh)?;
+            return Ok((Some(attr), None));
         }
 
         for part in parts {
@@ -423,13 +459,14 @@ impl<T: RpcTransport> NfsClient<T> {
             }
             if part == ".." {
                 if let Some(parent) = dir_stack.pop() {
-                    cur_fh = parent;
+                    *cur_fh = parent;
                     cur_attr = None;
+                    last_dir_attr = None;
                 }
                 continue;
             }
 
-            let res = self.lookup(&cur_fh, part)?;
+            let res = self.lookup(cur_fh, part)?;
             let ftype = match res.attr {
                 Some(a) => a.ftype,
                 None => self.getattr(&res.fh)?.ftype,
@@ -437,25 +474,34 @@ impl<T: RpcTransport> NfsClient<T> {
 
             if ftype == FileType::Lnk {
                 let target = self.readlink(&res.fh)?;
-                let resolved =
-                    self.lookup_path_inner(export_root, &cur_fh, &target, symlink_depth + 1)?;
-                dir_stack.push(cur_fh);
-                cur_fh = resolved.fh;
-                cur_attr = resolved.attr;
-                last_dir_attr = resolved.dir_attr;
+                let (resolved_attr, resolved_dir_attr) = self.lookup_path_inner(
+                    export_root,
+                    cur_fh,
+                    dir_stack,
+                    &target,
+                    symlink_depth + 1,
+                )?;
+                cur_attr = resolved_attr;
+                last_dir_attr = resolved_dir_attr;
             } else {
-                dir_stack.push(cur_fh);
-                cur_fh = res.fh;
+                let prev = core::mem::replace(cur_fh, res.fh);
+                dir_stack.push(prev);
                 cur_attr = res.attr;
                 last_dir_attr = res.dir_attr;
             }
         }
 
-        Ok(LookupResult {
-            fh: cur_fh,
-            attr: cur_attr,
-            dir_attr: last_dir_attr,
-        })
+        Ok((cur_attr, last_dir_attr))
+    }
+
+    fn drain_in_flight(&mut self, count: usize) {
+        for _ in 0..count {
+            match self.rpc.recv_reply() {
+                Ok(_) => {}
+                Err(ref e) if is_complete_record_rpc_error(e) => {}
+                Err(_) => break,
+            }
+        }
     }
 
     /// `NFSPROC3_READ (6)` — perform a single READ RPC at `offset` for up to `count` bytes.
@@ -497,42 +543,62 @@ impl<T: RpcTransport> NfsClient<T> {
         if dst.is_empty() {
             return Ok(0);
         }
-        let chunk = (chunk_size as usize).clamp(4096, 1024 * 1024);
+        let chunk = (chunk_size as usize).clamp(1, 1024 * 1024);
         let depth = pipeline_depth.clamp(1, 16);
 
-        // Queue of `(rel_offset, req_len)` slices still needing transmission.
-        let mut pending: Vec<(usize, usize)> = Vec::new();
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let take = (dst.len() - pos).min(chunk);
-            pending.push((pos, take));
-            pos += take;
-        }
-        // Reverse so `pop()` yields chunks in ascending offset order.
-        pending.reverse();
+        // Monotonic cursor over `dst` plus a small retry stack for short non-EOF reads.
+        let mut next_pos = 0usize;
+        let mut retries: Vec<(usize, usize)> = Vec::new();
 
         // Active in-flight RPCs keyed by XID: `xid -> (rel_offset, req_len)`.
         let mut in_flight: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
         let mut eof_limit: Option<usize> = None;
 
-        while !pending.is_empty() || !in_flight.is_empty() {
-            // Submit new READs up to `depth`, skipping chunks strictly past a known EOF.
+        loop {
+            // Submit new READs up to `depth`, skipping ranges strictly past a known EOF.
             while in_flight.len() < depth {
-                let Some((rel_off, req_len)) = pending.pop() else {
+                let next_range = loop {
+                    if let Some((rel_off, req_len)) = retries.pop() {
+                        if let Some(lim) = eof_limit {
+                            if rel_off >= lim {
+                                continue;
+                            }
+                            break Some((rel_off, req_len.min(lim - rel_off)));
+                        }
+                        break Some((rel_off, req_len));
+                    }
+                    let limit = eof_limit.map_or(dst.len(), |lim| lim.min(dst.len()));
+                    if next_pos < limit {
+                        let take = (limit - next_pos).min(chunk);
+                        let rel_off = next_pos;
+                        next_pos += take;
+                        break Some((rel_off, take));
+                    }
+                    break None;
+                };
+                let Some((rel_off, req_len)) = next_range else {
                     break;
                 };
-                if let Some(lim) = eof_limit
-                    && rel_off >= lim
-                {
-                    continue;
-                }
+                let Some(file_off) = offset.checked_add(rel_off as u64) else {
+                    self.drain_in_flight(in_flight.len());
+                    return Err(NfsError::Overflow);
+                };
                 let mut args = XdrEncoder::with_capacity(88);
                 args.put_opaque(fh.as_slice());
-                args.put_u64(offset.checked_add(rel_off as u64).ok_or(NfsError::Overflow)?);
+                args.put_u64(file_off);
                 args.put_u32(req_len as u32);
-                let xid = self
+                let xid = match self
                     .rpc
-                    .send_call(NFS_PROG, NFS_VERS_3, NFSPROC3_READ, args.as_slice())?;
+                    .send_call(NFS_PROG, NFS_VERS_3, NFSPROC3_READ, args.as_slice())
+                {
+                    Ok(xid) => xid,
+                    Err(e) => {
+                        if matches!(e, NfsError::FrameTooLarge) {
+                            self.drain_in_flight(in_flight.len());
+                        }
+                        return Err(e);
+                    }
+                };
                 in_flight.insert(xid, (rel_off, req_len));
             }
 
@@ -540,13 +606,30 @@ impl<T: RpcTransport> NfsClient<T> {
                 break;
             }
 
-            let (xid, buf, body_off) = self.rpc.recv_reply()?;
-            let (rel_off, req_len) = in_flight.remove(&xid).ok_or(NfsError::XidMismatch {
-                expected: 0,
-                got: xid,
-            })?;
+            let (xid, buf, body_off) = match self.rpc.recv_reply() {
+                Ok(r) => r,
+                Err(e) => {
+                    if is_complete_record_rpc_error(&e) {
+                        self.drain_in_flight(in_flight.len().saturating_sub(1));
+                    }
+                    return Err(e);
+                }
+            };
+            let Some((rel_off, req_len)) = in_flight.remove(&xid) else {
+                self.drain_in_flight(in_flight.len().saturating_sub(1));
+                return Err(NfsError::XidMismatch {
+                    expected: 0,
+                    got: xid,
+                });
+            };
             let mut dec = XdrDecoder::new(&buf[body_off..]);
-            let (_attr, eof, data) = decode_read_reply(&mut dec)?;
+            let (_attr, eof, data) = match decode_read_reply(&mut dec) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.drain_in_flight(in_flight.len());
+                    return Err(e);
+                }
+            };
             let got = data.len().min(req_len);
             if got > 0 {
                 dst[rel_off..rel_off + got].copy_from_slice(&data[..got]);
@@ -562,7 +645,7 @@ impl<T: RpcTransport> NfsClient<T> {
                     eof_limit = Some(eof_limit.map_or(end, |prev| prev.min(end)));
                 } else {
                     // RFC 1813 permits short non-EOF reads: re-queue the remaining tail.
-                    pending.push((rel_off + got, req_len - got));
+                    retries.push((rel_off + got, req_len - got));
                 }
             }
         }
@@ -621,7 +704,7 @@ impl<T: RpcTransport> NfsClient<T> {
             return Ok(0);
         }
 
-        let chunk = (chunk_size as u64).clamp(4096, 1024 * 1024);
+        let chunk = (chunk_size as u64).clamp(1, 1024 * 1024);
         let depth = pipeline_depth.clamp(1, 16);
         let end_offset = start_offset
             .checked_add(total_len)
@@ -630,80 +713,133 @@ impl<T: RpcTransport> NfsClient<T> {
         let mut next_submit = start_offset;
         let mut next_deliver = start_offset;
         let mut delivered = 0u64;
-        let mut hit_eof = false;
 
+        // Priority retry stack for short non-EOF gap ranges `(gap_offset, gap_len)`.
+        let mut retries: Vec<(u64, u32)> = Vec::new();
         // `xid -> (file_offset, req_len)`
         let mut in_flight: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
-        // Out-of-order completed chunks buffered by `file_offset`: `(data, eof, req_len)`.
-        let mut completed: BTreeMap<u64, (Vec<u8>, bool, u32)> = BTreeMap::new();
+        // Out-of-order completed chunks buffered by `file_offset`: `(buf, data_range, eof, req_len)`.
+        let mut completed: BTreeMap<u64, (Vec<u8>, core::ops::Range<usize>, bool, u32)> =
+            BTreeMap::new();
 
-        while !hit_eof && next_submit < end_offset || !in_flight.is_empty() || !completed.is_empty()
+        'stream: while !retries.is_empty()
+            || next_submit < end_offset
+            || !in_flight.is_empty()
+            || !completed.is_empty()
         {
-            while !hit_eof && in_flight.len() < depth && next_submit < end_offset {
-                let req_len = (end_offset - next_submit).min(chunk) as u32;
+            while in_flight.len() < depth {
+                let next_req = if let Some(retry) = retries.pop() {
+                    Some(retry)
+                } else if next_submit < end_offset {
+                    let req_len = (end_offset - next_submit).min(chunk) as u32;
+                    let off = next_submit;
+                    next_submit += req_len as u64;
+                    Some((off, req_len))
+                } else {
+                    None
+                };
+                let Some((req_off, req_len)) = next_req else {
+                    break;
+                };
                 let mut args = XdrEncoder::with_capacity(88);
                 args.put_opaque(fh.as_slice());
-                args.put_u64(next_submit);
+                args.put_u64(req_off);
                 args.put_u32(req_len);
-                let xid = self
+                let xid = match self
                     .rpc
-                    .send_call(NFS_PROG, NFS_VERS_3, NFSPROC3_READ, args.as_slice())?;
-                in_flight.insert(xid, (next_submit, req_len));
-                next_submit += req_len as u64;
+                    .send_call(NFS_PROG, NFS_VERS_3, NFSPROC3_READ, args.as_slice())
+                {
+                    Ok(xid) => xid,
+                    Err(e) => {
+                        if matches!(e, NfsError::FrameTooLarge) {
+                            self.drain_in_flight(in_flight.len());
+                        }
+                        return Err(e);
+                    }
+                };
+                in_flight.insert(xid, (req_off, req_len));
             }
 
             if !in_flight.is_empty() && !completed.contains_key(&next_deliver) {
-                let (xid, buf, body_off) = self.rpc.recv_reply()?;
-                let (off, req_len) = in_flight.remove(&xid).ok_or(NfsError::XidMismatch {
-                    expected: 0,
-                    got: xid,
-                })?;
-                let mut dec = XdrDecoder::new(&buf[body_off..]);
-                let (_attr, eof, slice) = decode_read_reply(&mut dec)?;
-                completed.insert(off, (slice.to_vec(), eof, req_len));
+                let (xid, buf, body_off) = match self.rpc.recv_reply() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if is_complete_record_rpc_error(&e) {
+                            self.drain_in_flight(in_flight.len().saturating_sub(1));
+                        }
+                        return Err(e);
+                    }
+                };
+                let Some((off, req_len)) = in_flight.remove(&xid) else {
+                    self.drain_in_flight(in_flight.len().saturating_sub(1));
+                    return Err(NfsError::XidMismatch {
+                        expected: 0,
+                        got: xid,
+                    });
+                };
+                let (_attr, eof, range) = match decode_read_reply_range(&buf, body_off) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.drain_in_flight(in_flight.len());
+                        return Err(e);
+                    }
+                };
+
+                if off == next_deliver {
+                    // Common in-order fast path: deliver directly from the reply buffer with zero copy.
+                    let clamped_len = range.len().min(req_len as usize);
+                    let slice = &buf[range.start..range.start + clamped_len];
+                    if !slice.is_empty() {
+                        if let Err(e) = on_chunk(next_deliver, slice) {
+                            self.drain_in_flight(in_flight.len());
+                            return Err(e);
+                        }
+                        next_deliver += clamped_len as u64;
+                        delivered += clamped_len as u64;
+                    }
+                    if eof || clamped_len == 0 {
+                        let rem = in_flight.len();
+                        in_flight.clear();
+                        for _ in 0..rem {
+                            let _ = self.rpc.recv_reply()?;
+                        }
+                        break 'stream;
+                    }
+                    if (clamped_len as u32) < req_len {
+                        // RFC 1813 short non-EOF read: re-queue gap into the pipeline without
+                        // issuing a synchronous call while other XIDs are in flight.
+                        retries.push((next_deliver, req_len - (clamped_len as u32)));
+                    }
+                } else {
+                    completed.insert(off, (buf, range, eof, req_len));
+                }
+            } else if in_flight.is_empty() && !completed.contains_key(&next_deliver) {
+                break;
             }
 
-            while let Some((data, eof, req_len)) = completed.remove(&next_deliver) {
-                if !data.is_empty() {
-                    on_chunk(next_deliver, &data)?;
-                    next_deliver += data.len() as u64;
-                    delivered += data.len() as u64;
+            while let Some((buf, range, eof, req_len)) = completed.remove(&next_deliver) {
+                let clamped_len = range.len().min(req_len as usize);
+                let slice = &buf[range.start..range.start + clamped_len];
+                if !slice.is_empty() {
+                    if let Err(e) = on_chunk(next_deliver, slice) {
+                        self.drain_in_flight(in_flight.len());
+                        return Err(e);
+                    }
+                    next_deliver += clamped_len as u64;
+                    delivered += clamped_len as u64;
                 }
-                if eof || data.is_empty() {
-                    hit_eof = true;
-                    completed.clear();
+                if eof || clamped_len == 0 {
                     // Drain any remaining speculative in-flight replies so the TCP stream stays
                     // aligned for subsequent RPCs on the same connection.
-                    while !in_flight.is_empty() {
-                        let (xid, _, _) = self.rpc.recv_reply()?;
-                        in_flight.remove(&xid);
+                    let rem = in_flight.len();
+                    in_flight.clear();
+                    for _ in 0..rem {
+                        let _ = self.rpc.recv_reply()?;
                     }
-                    break;
+                    break 'stream;
                 }
-                if (data.len() as u32) < req_len {
-                    // Server returned a short non-EOF chunk: synchronously fetch the missing gap
-                    // before delivering any higher-offset chunk.
-                    let mut gap_off = next_deliver;
-                    let mut gap_rem = req_len - (data.len() as u32);
-                    while gap_rem > 0 {
-                        let res = self.read(fh, gap_off, gap_rem)?;
-                        if !res.data.is_empty() {
-                            on_chunk(gap_off, &res.data)?;
-                            gap_off += res.data.len() as u64;
-                            next_deliver += res.data.len() as u64;
-                            delivered += res.data.len() as u64;
-                            gap_rem = gap_rem.saturating_sub(res.data.len() as u32);
-                        }
-                        if res.eof || res.data.is_empty() {
-                            hit_eof = true;
-                            completed.clear();
-                            while !in_flight.is_empty() {
-                                let (xid, _, _) = self.rpc.recv_reply()?;
-                                in_flight.remove(&xid);
-                            }
-                            break;
-                        }
-                    }
+                if (clamped_len as u32) < req_len {
+                    retries.push((next_deliver, req_len - (clamped_len as u32)));
                 }
             }
         }
@@ -711,22 +847,31 @@ impl<T: RpcTransport> NfsClient<T> {
         Ok(delivered)
     }
 
-    /// `NFSPROC3_READDIR (16)` — paginate through all entries in `dir_fh`.
-    pub fn readdir(&mut self, dir_fh: &FileHandle) -> Result<Vec<DirEntry>, NfsError> {
+    fn paginate_dir<E, FEncode, FDecode>(
+        &mut self,
+        dir_fh: &FileHandle,
+        proc_num: u32,
+        mut encode_counts: FEncode,
+        mut decode_entry: FDecode,
+    ) -> Result<Vec<E>, NfsError>
+    where
+        FEncode: FnMut(&mut XdrEncoder),
+        FDecode: FnMut(&mut XdrDecoder<'_>) -> Result<(E, u64), NfsError>,
+    {
         let mut entries = Vec::new();
         let mut cookie = 0u64;
         let mut cookieverf = [0u8; 8];
 
-        loop {
+        for _ in 0..MAX_READDIR_PAGES {
             let mut args = XdrEncoder::with_capacity(96);
             args.put_opaque(dir_fh.as_slice());
             args.put_u64(cookie);
             args.put_fixed_opaque(&cookieverf);
-            args.put_u32(DEFAULT_READDIR_COUNT);
+            encode_counts(&mut args);
 
-            let (buf, off) =
-                self.rpc
-                    .call(NFS_PROG, NFS_VERS_3, NFSPROC3_READDIR, args.as_slice())?;
+            let (buf, off) = self
+                .rpc
+                .call(NFS_PROG, NFS_VERS_3, proc_num, args.as_slice())?;
             let mut dec = XdrDecoder::new(&buf[off..]);
             let status = NfsStatus::from(dec.get_u32()?);
             let _dir_attr = decode_post_op_attr(&mut dec)?;
@@ -736,75 +881,73 @@ impl<T: RpcTransport> NfsClient<T> {
             let verf = dec.get_fixed_opaque(8)?;
             cookieverf.copy_from_slice(verf);
 
+            let prev_cookie = cookie;
             let mut page_count = 0usize;
             while dec.get_bool()? {
-                let fileid = dec.get_u64()?;
-                let name = dec.get_string(1024)?;
-                let entry_cookie = dec.get_u64()?;
+                let (entry, entry_cookie) = decode_entry(&mut dec)?;
                 cookie = entry_cookie;
                 page_count += 1;
-                entries.push(DirEntry {
-                    fileid,
-                    name,
-                    cookie: entry_cookie,
-                });
+                entries.push(entry);
             }
             let eof = dec.get_bool()?;
             if eof || page_count == 0 {
-                break;
+                return Ok(entries);
+            }
+            if cookie == prev_cookie {
+                return Err(NfsError::MalformedXdr);
             }
         }
-        Ok(entries)
+        Err(NfsError::MalformedXdr)
+    }
+
+    /// `NFSPROC3_READDIR (16)` — paginate through all entries in `dir_fh`.
+    pub fn readdir(&mut self, dir_fh: &FileHandle) -> Result<Vec<DirEntry>, NfsError> {
+        self.paginate_dir(
+            dir_fh,
+            NFSPROC3_READDIR,
+            |args| args.put_u32(DEFAULT_READDIR_COUNT),
+            |dec| {
+                let fileid = dec.get_u64()?;
+                let name = dec.get_string(1024)?;
+                let cookie = dec.get_u64()?;
+                Ok((
+                    DirEntry {
+                        fileid,
+                        name,
+                        cookie,
+                    },
+                    cookie,
+                ))
+            },
+        )
     }
 
     /// `NFSPROC3_READDIRPLUS (17)` — paginate through all entries with attributes and file handles.
     pub fn readdirplus(&mut self, dir_fh: &FileHandle) -> Result<Vec<DirEntryPlus>, NfsError> {
-        let mut entries = Vec::new();
-        let mut cookie = 0u64;
-        let mut cookieverf = [0u8; 8];
-
-        loop {
-            let mut args = XdrEncoder::with_capacity(96);
-            args.put_opaque(dir_fh.as_slice());
-            args.put_u64(cookie);
-            args.put_fixed_opaque(&cookieverf);
-            args.put_u32(DEFAULT_READDIRPLUS_DIRCOUNT);
-            args.put_u32(DEFAULT_READDIRPLUS_MAXCOUNT);
-
-            let (buf, off) =
-                self.rpc
-                    .call(NFS_PROG, NFS_VERS_3, NFSPROC3_READDIRPLUS, args.as_slice())?;
-            let mut dec = XdrDecoder::new(&buf[off..]);
-            let status = NfsStatus::from(dec.get_u32()?);
-            let _dir_attr = decode_post_op_attr(&mut dec)?;
-            if status != NfsStatus::Ok {
-                return Err(NfsError::Nfs(status));
-            }
-            let verf = dec.get_fixed_opaque(8)?;
-            cookieverf.copy_from_slice(verf);
-
-            let mut page_count = 0usize;
-            while dec.get_bool()? {
+        self.paginate_dir(
+            dir_fh,
+            NFSPROC3_READDIRPLUS,
+            |args| {
+                args.put_u32(DEFAULT_READDIRPLUS_DIRCOUNT);
+                args.put_u32(DEFAULT_READDIRPLUS_MAXCOUNT);
+            },
+            |dec| {
                 let fileid = dec.get_u64()?;
                 let name = dec.get_string(1024)?;
-                let entry_cookie = dec.get_u64()?;
-                let attr = decode_post_op_attr(&mut dec)?;
-                let fh = decode_post_op_fh(&mut dec)?;
-                cookie = entry_cookie;
-                page_count += 1;
-                entries.push(DirEntryPlus {
-                    fileid,
-                    name,
-                    cookie: entry_cookie,
-                    attr,
-                    fh,
-                });
-            }
-            let eof = dec.get_bool()?;
-            if eof || page_count == 0 {
-                break;
-            }
-        }
-        Ok(entries)
+                let cookie = dec.get_u64()?;
+                let attr = decode_post_op_attr(dec)?;
+                let fh = decode_post_op_fh(dec)?;
+                Ok((
+                    DirEntryPlus {
+                        fileid,
+                        name,
+                        cookie,
+                        attr,
+                        fh,
+                    },
+                    cookie,
+                ))
+            },
+        )
     }
 }

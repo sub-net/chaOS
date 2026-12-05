@@ -103,9 +103,10 @@ pub fn current_apic_id() -> u32 {
     }
 }
 
-/// Discover SMP topology from UEFI's ACPI MADT (`APIC`) table.
+/// Discover SMP topology from the ACPI MADT (`APIC`) table.
 ///
-/// Must be called before `ExitBootServices()`.
+/// May be called after `ExitBootServices()` or during PVH boot as long as the
+/// ACPI tables remain identity-mapped and readable.
 ///
 /// # Safety
 /// `tables` must reference readable, identity-mapped ACPI tables.
@@ -119,6 +120,11 @@ pub fn parse_madt(table: &[u8], bsp_apic_id: u32) -> Option<SmpTopology> {
     if table.len() < MADT_HEADER_SIZE || &table[..4] != b"APIC" {
         return None;
     }
+    let sdt_len = u32::from_le_bytes(table[4..8].try_into().unwrap()) as usize;
+    if sdt_len < MADT_HEADER_SIZE || sdt_len > table.len() {
+        return None;
+    }
+    let table = &table[..sdt_len];
 
     let mut local_apic_base = u32::from_le_bytes(table[36..40].try_into().unwrap()) as u64;
     let flags = u32::from_le_bytes(table[40..44].try_into().unwrap());

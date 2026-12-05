@@ -182,7 +182,9 @@ pub unsafe fn probe_nvidia_gpu(ecam: &Ecam, pci: PciDevice) -> Result<ProbedGpu,
     let raw_boot_0 = mmio.read32(NV_PMC_BOOT_0);
     let raw_boot_42 = mmio.read32(NV_PMC_BOOT_42);
 
-    if raw_boot_0 == 0xFFFF_FFFF && raw_boot_42 == 0xFFFF_FFFF {
+    if (raw_boot_0 == 0xFFFF_FFFF && raw_boot_42 == 0xFFFF_FFFF)
+        || (raw_boot_0 == 0 && raw_boot_42 == 0)
+    {
         return Err(ProbeError::Bar0ReadFailed);
     }
 

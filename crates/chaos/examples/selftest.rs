@@ -46,8 +46,8 @@ mod uefi_app {
                 Some(region) => {
                     kprintln!(
                         "[test] nvdimm=FOUND base={:#018x} size={} MiB",
-                        region.base,
-                        region.length / (1024 * 1024),
+                        region.base(),
+                        region.length() / (1024 * 1024),
                     );
                     let mem = unsafe { region.as_mut_slice() };
                     let head_match = mem.len() >= 64 && &mem[..HOST_MAGIC.len()] == HOST_MAGIC;

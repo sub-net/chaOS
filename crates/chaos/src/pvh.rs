@@ -10,6 +10,8 @@
 pub const XEN_HVM_START_MAGIC: u32 = 0x336E_C578;
 /// E820 usable RAM memory type.
 pub const E820_TYPE_RAM: u32 = 1;
+/// Upper bound on E820 memmap entries parsed from `hvm_start_info`.
+const MAX_MEMMAP_ENTRIES: usize = 512;
 
 /// PVH `hvm_start_info` structure passed by QEMU/Firecracker/Cloud Hypervisor in `EBX`.
 #[repr(C)]
@@ -88,9 +90,10 @@ pub unsafe fn parse_start_info(start_info_addr: u64, min_ram_base: u64) -> Optio
     let mut add_excl = |start: u64, len: u64| {
         if start != 0 && len > 0 && n_excl < exclusions.len() {
             let s = start & !0xFFF;
-            let e = (start.saturating_add(len).saturating_add(0xFFF)) & !0xFFF;
-            exclusions[n_excl] = (s, e);
-            n_excl += 1;
+            if let Some(e_raw) = start.checked_add(len).and_then(|v| v.checked_add(0xFFF)) {
+                exclusions[n_excl] = (s, e_raw & !0xFFF);
+                n_excl += 1;
+            }
         }
     };
 
@@ -101,17 +104,18 @@ pub unsafe fn parse_start_info(start_info_addr: u64, min_ram_base: u64) -> Optio
 
     if info.nr_modules > 0 && info.modlist_paddr != 0 {
         let m0 = unsafe { core::ptr::read_unaligned(info.modlist_paddr as *const HvmModlistEntry) };
-        if m0.paddr != 0 && m0.size > 0 {
-            initrd = Some(unsafe {
-                core::slice::from_raw_parts(m0.paddr as *const u8, m0.size as usize)
-            });
+        if m0.paddr != 0
+            && m0.size > 0
+            && let Ok(mod_len) = usize::try_from(m0.size)
+        {
+            initrd = Some(unsafe { core::slice::from_raw_parts(m0.paddr as *const u8, mod_len) });
             add_excl(m0.paddr, m0.size);
         }
     }
 
-    let low_floor = (min_ram_base.max(16 * 1024 * 1024) + 0xFFF) & !0xFFF;
+    let low_floor = min_ram_base.max(16 * 1024 * 1024).checked_add(0xFFF)? & !0xFFF;
     let entries = if info.version >= 1 && info.memmap_paddr != 0 {
-        info.memmap_entries as usize
+        (info.memmap_entries as usize).min(MAX_MEMMAP_ENTRIES)
     } else {
         0
     };
@@ -119,8 +123,8 @@ pub unsafe fn parse_start_info(start_info_addr: u64, min_ram_base: u64) -> Optio
     let (best_base, best_len) = select_largest_ram_window(
         entries,
         |i| {
-            let ptr = (info.memmap_paddr as usize + i * core::mem::size_of::<HvmMemmapEntry>())
-                as *const HvmMemmapEntry;
+            let offset = i.saturating_mul(core::mem::size_of::<HvmMemmapEntry>());
+            let ptr = (info.memmap_paddr as usize).wrapping_add(offset) as *const HvmMemmapEntry;
             unsafe { core::ptr::read_unaligned(ptr) }
         },
         low_floor,
@@ -156,7 +160,10 @@ fn select_largest_ram_window(
         }
         let mut segs = [(0u64, 0u64); 8];
         let mut n_segs = 1usize;
-        let s0 = (e.addr.max(low_floor) + 0xFFF) & !0xFFF;
+        let Some(s0_raw) = e.addr.max(low_floor).checked_add(0xFFF) else {
+            continue;
+        };
+        let s0 = s0_raw & !0xFFF;
         let e0 = e.addr.saturating_add(e.size) & !0xFFF;
         if e0 <= s0 {
             continue;
@@ -217,14 +224,34 @@ unsafe fn read_cstr(ptr: *const u8, max_len: usize) -> Option<&'static str> {
 
 /// Fallback scan of legacy BIOS area `0xE0000..0x100000` for ACPI RSDP (`"RSD PTR "`).
 unsafe fn scan_legacy_rsdp() -> Option<u64> {
-    let mut addr = 0x000E_0000usize;
-    while addr < 0x0010_0000 {
-        let sig = unsafe { core::slice::from_raw_parts(addr as *const u8, 8) };
-        if sig == b"RSD PTR " {
-            let hdr = unsafe { core::slice::from_raw_parts(addr as *const u8, 20) };
+    const BIOS_START: usize = 0x000E_0000;
+    const BIOS_END: usize = 0x0010_0000;
+
+    let mut addr = BIOS_START;
+    while addr + 20 <= BIOS_END {
+        let hdr = unsafe { core::slice::from_raw_parts(addr as *const u8, 20) };
+        if &hdr[..8] == b"RSD PTR " {
             let sum: u8 = hdr.iter().fold(0u8, |a, &b| a.wrapping_add(b));
             if sum == 0 {
-                return Some(addr as u64);
+                let revision = hdr[15];
+                if revision >= 2 {
+                    if addr + 36 <= BIOS_END {
+                        let v2 = unsafe { core::slice::from_raw_parts(addr as *const u8, 36) };
+                        let ext_len = u32::from_le_bytes(v2[20..24].try_into().unwrap()) as usize;
+                        if ext_len >= 36
+                            && addr.checked_add(ext_len).is_some_and(|e| e <= BIOS_END)
+                        {
+                            let ext =
+                                unsafe { core::slice::from_raw_parts(addr as *const u8, ext_len) };
+                            let ext_sum: u8 = ext.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                            if ext_sum == 0 {
+                                return Some(addr as u64);
+                            }
+                        }
+                    }
+                } else {
+                    return Some(addr as u64);
+                }
             }
         }
         addr += 16;
@@ -354,9 +381,9 @@ _pvh_start:
     or eax, 0x100
     wrmsr
 
-    /* Enable Paging + Protected Mode + MP, clear EM */
+    /* Enable Paging + Protected Mode + MP, clear EM (bit 2) and TS (bit 3) */
     mov eax, cr0
-    and eax, 0xFFFFFFFB
+    and eax, 0xFFFFFFF3
     or eax, 0x80000003
     mov cr0, eax
 
@@ -390,7 +417,7 @@ _pvh_start64:
     and rcx, 7
     rep stosb
 
-    /* Unlock AVX / AVX2 (and AVX-512 when present) via CR4.OSXSAVE + XCR0 if CPUID advertises XSAVE + AVX */
+    /* Unlock AVX / AVX2 (and AVX-512 when XCR0 bits 5..7 are supported) via CR4.OSXSAVE + XCR0 */
     mov eax, 1
     cpuid
     and ecx, 0x14000000
@@ -407,13 +434,19 @@ _pvh_start64:
     push rdx
     xor eax, eax
     cpuid
-    cmp eax, 7
+    cmp eax, 0x0D
     jb 5f
     mov eax, 7
     xor ecx, ecx
     cpuid
     test ebx, 0x00010000
     jz 5f
+    mov eax, 0x0D
+    xor ecx, ecx
+    cpuid
+    and eax, 0xE0
+    cmp eax, 0xE0
+    jne 5f
     pop rdx
     pop rax
     or eax, 0xE0

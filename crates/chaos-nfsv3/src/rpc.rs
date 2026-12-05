@@ -32,6 +32,8 @@ const RM_LEN_MASK: u32 = 0x7FFF_FFFF;
 
 /// Maximum assembled ONC-RPC reply size (16 MiB safety bound).
 pub const MAX_RPC_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of TCP Record Marking fragments accepted for a single RPC reply.
+pub const MAX_RPC_FRAGMENTS: usize = 4096;
 
 /// Transport abstraction for a reliable TCP byte stream (implemented by `smoltcp` in Ring-0
 /// and `std::net::TcpStream` in host tests/tools).
@@ -85,12 +87,8 @@ impl RpcAuth {
             RpcAuth::Sys(sys) => {
                 let mut body = XdrEncoder::with_capacity(64 + sys.machinename.len());
                 body.put_u32(sys.stamp);
-                let name = if sys.machinename.len() > 255 {
-                    &sys.machinename[..255]
-                } else {
-                    &sys.machinename
-                };
-                body.put_string(name);
+                let name_bytes = sys.machinename.as_bytes();
+                body.put_opaque(&name_bytes[..name_bytes.len().min(255)]);
                 body.put_u32(sys.uid);
                 body.put_u32(sys.gid);
                 let gcount = sys.gids.len().min(16);
@@ -178,12 +176,20 @@ impl<T: RpcTransport> RpcClient<T> {
     /// procedure-specific XDR reply payload.
     pub fn recv_reply(&mut self) -> Result<(u32, Vec<u8>, usize), NfsError> {
         let mut record = Vec::new();
+        let mut fragments = 0usize;
         loop {
+            fragments += 1;
+            if fragments > MAX_RPC_FRAGMENTS {
+                return Err(NfsError::FrameTooLarge);
+            }
             let mut rm_bytes = [0u8; 4];
             self.transport.recv_exact(&mut rm_bytes)?;
             let rm = u32::from_be_bytes(rm_bytes);
             let last = (rm & RM_LAST_FRAG) != 0;
             let frag_len = (rm & RM_LEN_MASK) as usize;
+            if frag_len == 0 && !last {
+                return Err(NfsError::MalformedXdr);
+            }
             let new_len = record
                 .len()
                 .checked_add(frag_len)
@@ -267,7 +273,7 @@ pub fn parse_rpc_reply_header(record: &[u8]) -> Result<(u32, usize), NfsError> {
                     let auth_stat = dec.get_u32()?;
                     Err(NfsError::RpcAuthError(auth_stat))
                 }
-                other => Err(NfsError::RpcAcceptedError(other)),
+                _ => Err(NfsError::MalformedXdr),
             }
         }
         _ => Err(NfsError::MalformedXdr),

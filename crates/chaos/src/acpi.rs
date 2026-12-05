@@ -1,5 +1,6 @@
 //! ACPI RSDP -> XSDT/RSDT table discovery and MCFG parser.
 
+use core::mem::size_of;
 use r_efi::efi;
 
 const ACPI_20_TABLE_GUID: efi::Guid = efi::Guid::from_fields(
@@ -20,6 +21,11 @@ const ACPI_10_TABLE_GUID: efi::Guid = efi::Guid::from_fields(
     &[0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 );
 
+const RSDP_V1_LEN: usize = 20;
+const RSDP_V2_MIN_LEN: usize = 36;
+const RSDP_MAX_LEN: usize = 4096;
+const MAX_SDT_LEN: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McfgWindow {
     pub base: u64,
@@ -28,19 +34,7 @@ pub struct McfgWindow {
 }
 
 #[repr(C, packed)]
-struct Rsdp {
-    signature: [u8; 8],
-    checksum: u8,
-    oem_id: [u8; 6],
-    revision: u8,
-    rsdt_address: u32,
-    length: u32,
-    xsdt_address: u64,
-    extended_checksum: u8,
-    reserved: [u8; 3],
-}
-
-#[repr(C, packed)]
+#[allow(dead_code)]
 pub(crate) struct SdtHeader {
     pub signature: [u8; 4],
     pub length: u32,
@@ -54,6 +48,7 @@ pub(crate) struct SdtHeader {
 }
 
 #[repr(C, packed)]
+#[allow(dead_code)]
 struct McfgEntry {
     base_address: u64,
     segment_group: u16,
@@ -62,7 +57,11 @@ struct McfgEntry {
     reserved: u32,
 }
 
-/// Handle to ACPI root descriptor tables (XSDT/RSDT) discovered from UEFI.
+fn acpi_checksum_ok(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+}
+
+/// Handle to ACPI root descriptor tables (XSDT/RSDT) discovered from UEFI or PVH.
 #[derive(Debug, Clone, Copy)]
 pub struct AcpiTables {
     xsdt_addr: Option<usize>,
@@ -77,6 +76,9 @@ impl AcpiTables {
     /// # Safety
     /// `system_table` must point to a valid UEFI `SystemTable` with readable configuration tables.
     pub unsafe fn from_system_table(system_table: *const efi::SystemTable) -> Option<Self> {
+        if system_table.is_null() {
+            return None;
+        }
         let st = unsafe { &*system_table };
         if st.configuration_table.is_null() {
             return None;
@@ -86,14 +88,14 @@ impl AcpiTables {
             core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
         };
 
-        let mut rsdp_ptr: *const Rsdp = core::ptr::null();
+        let mut rsdp_ptr: *const u8 = core::ptr::null();
         for entry in entries {
             if entry.vendor_guid == ACPI_20_TABLE_GUID {
-                rsdp_ptr = entry.vendor_table as *const Rsdp;
+                rsdp_ptr = entry.vendor_table as *const u8;
                 break;
             }
             if entry.vendor_guid == ACPI_10_TABLE_GUID && rsdp_ptr.is_null() {
-                rsdp_ptr = entry.vendor_table as *const Rsdp;
+                rsdp_ptr = entry.vendor_table as *const u8;
             }
         }
         if rsdp_ptr.is_null() {
@@ -105,24 +107,47 @@ impl AcpiTables {
 
     /// Construct [`AcpiTables`] directly from a physical RSDP address (e.g. PVH `hvm_start_info.rsdp_paddr`).
     ///
+    /// Reads and checksum-verifies the 20-byte ACPI 1.0 header first before accessing
+    /// ACPI 2.0+ extended fields (`revision >= 2`).
+    ///
     /// # Safety
     /// `rsdp_addr` must point to a readable identity-mapped ACPI RSDP structure.
     pub unsafe fn from_rsdp_addr(rsdp_addr: usize) -> Option<Self> {
-        if rsdp_addr == 0 {
+        if rsdp_addr == 0 || rsdp_addr.checked_add(RSDP_V1_LEN).is_none() {
             return None;
         }
-        let rsdp = unsafe { core::ptr::read_unaligned(rsdp_addr as *const Rsdp) };
-        if &rsdp.signature != b"RSD PTR " {
+        let v1 = unsafe { core::slice::from_raw_parts(rsdp_addr as *const u8, RSDP_V1_LEN) };
+        if &v1[..8] != b"RSD PTR " || !acpi_checksum_ok(v1) {
             return None;
         }
 
-        let xsdt_addr = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
-            Some(rsdp.xsdt_address as usize)
+        let revision = v1[15];
+        let rsdt_raw = u32::from_le_bytes(v1[16..20].try_into().unwrap());
+        let rsdt_addr = if rsdt_raw != 0 {
+            Some(rsdt_raw as usize)
         } else {
             None
         };
-        let rsdt_addr = if rsdp.rsdt_address != 0 {
-            Some(rsdp.rsdt_address as usize)
+
+        let xsdt_addr = if revision >= 2 {
+            rsdp_addr.checked_add(RSDP_V2_MIN_LEN)?;
+            let v2 =
+                unsafe { core::slice::from_raw_parts(rsdp_addr as *const u8, RSDP_V2_MIN_LEN) };
+            let ext_len = u32::from_le_bytes(v2[20..24].try_into().unwrap()) as usize;
+            if !(RSDP_V2_MIN_LEN..=RSDP_MAX_LEN).contains(&ext_len) {
+                return None;
+            }
+            rsdp_addr.checked_add(ext_len)?;
+            let ext = unsafe { core::slice::from_raw_parts(rsdp_addr as *const u8, ext_len) };
+            if !acpi_checksum_ok(ext) {
+                return None;
+            }
+            let xsdt_raw = u64::from_le_bytes(v2[24..32].try_into().unwrap());
+            if xsdt_raw != 0 {
+                usize::try_from(xsdt_raw).ok()
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -137,35 +162,83 @@ impl AcpiTables {
         })
     }
 
-    /// Locate a raw ACPI SDT table by its 4-byte ASCII signature (e.g. `*b"MCFG"`, `*b"NFIT"`, `*b"APIC"`).
+    /// Locate and checksum-validate a raw ACPI SDT table by its 4-byte ASCII signature
+    /// (e.g. `*b"MCFG"`, `*b"NFIT"`, `*b"APIC"`, `*b"FACP"`).
     ///
     /// # Safety
     /// The ACPI XSDT/RSDT and target SDT tables must remain identity-mapped and readable for `'static`.
     pub unsafe fn find_table(&self, sig: [u8; 4]) -> Option<&'static [u8]> {
-        let addr = self
-            .xsdt_addr
-            .and_then(|a| unsafe { find_table_xsdt(a, sig) })
+        self.xsdt_addr
+            .and_then(|a| unsafe { find_table_in_sdt(a, *b"XSDT", 8, sig) })
             .or_else(|| {
                 self.rsdt_addr
-                    .and_then(|a| unsafe { find_table_rsdt(a, sig) })
-            })?;
-
-        let hdr = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
-        let len = hdr.length as usize;
-        if len < core::mem::size_of::<SdtHeader>() {
-            return None;
-        }
-
-        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+                    .and_then(|a| unsafe { find_table_in_sdt(a, *b"RSDT", 4, sig) })
+            })
     }
+}
+
+/// Validate an ACPI System Description Table header, length bounds, and 8-bit checksum.
+unsafe fn validate_sdt(addr: usize, expected_sig: [u8; 4]) -> Option<&'static [u8]> {
+    if addr == 0 || addr.checked_add(size_of::<SdtHeader>()).is_none() {
+        return None;
+    }
+    let hdr = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+    if hdr.signature != expected_sig {
+        return None;
+    }
+    let len = hdr.length as usize;
+    if len < size_of::<SdtHeader>() || len > MAX_SDT_LEN {
+        return None;
+    }
+    addr.checked_add(len)?;
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    if !acpi_checksum_ok(bytes) {
+        return None;
+    }
+    Some(bytes)
+}
+
+unsafe fn find_table_in_sdt(
+    root_addr: usize,
+    root_sig: [u8; 4],
+    entry_size: usize,
+    sig: [u8; 4],
+) -> Option<&'static [u8]> {
+    let root = unsafe { validate_sdt(root_addr, root_sig) }?;
+    let payload = &root[size_of::<SdtHeader>()..];
+    for chunk in payload.chunks_exact(entry_size) {
+        let entry_addr = match entry_size {
+            8 => {
+                let raw = u64::from_le_bytes(chunk.try_into().unwrap());
+                match usize::try_from(raw) {
+                    Ok(a) => a,
+                    Err(_) => continue,
+                }
+            }
+            4 => u32::from_le_bytes(chunk.try_into().unwrap()) as usize,
+            _ => return None,
+        };
+        if let Some(table) = unsafe { validate_sdt(entry_addr, sig) } {
+            return Some(table);
+        }
+    }
+    None
 }
 
 /// Parse the first PCIe ECAM window from raw ACPI `MCFG` table bytes.
 pub fn parse_mcfg(table: &[u8]) -> Option<McfgWindow> {
-    if table.len() < 44 + core::mem::size_of::<McfgEntry>() || &table[..4] != b"MCFG" {
+    let min_len = 44 + size_of::<McfgEntry>();
+    if table.len() < min_len || &table[..4] != b"MCFG" {
+        return None;
+    }
+    let sdt_len = u32::from_le_bytes(table[4..8].try_into().unwrap()) as usize;
+    if sdt_len < min_len || sdt_len > table.len() {
         return None;
     }
     let entry = unsafe { core::ptr::read_unaligned(table.as_ptr().add(44) as *const McfgEntry) };
+    if entry.base_address == 0 || entry.start_bus > entry.end_bus {
+        return None;
+    }
     Some(McfgWindow {
         base: entry.base_address,
         start_bus: entry.start_bus,
@@ -183,44 +256,4 @@ pub unsafe fn find_mcfg(system_table: *const efi::SystemTable) -> Option<McfgWin
     let tables = unsafe { AcpiTables::from_system_table(system_table) }?;
     let raw = unsafe { tables.find_table(*b"MCFG") }?;
     parse_mcfg(raw)
-}
-
-unsafe fn find_table_xsdt(xsdt_addr: usize, sig: [u8; 4]) -> Option<usize> {
-    let hdr = unsafe { core::ptr::read_unaligned(xsdt_addr as *const SdtHeader) };
-    if &hdr.signature != b"XSDT" || (hdr.length as usize) < core::mem::size_of::<SdtHeader>() {
-        return None;
-    }
-    let count = (hdr.length as usize - core::mem::size_of::<SdtHeader>()) / 8;
-    let list_base = xsdt_addr + core::mem::size_of::<SdtHeader>();
-    for i in 0..count {
-        let addr = unsafe { core::ptr::read_unaligned((list_base + i * 8) as *const u64) } as usize;
-        if addr == 0 {
-            continue;
-        }
-        let t_hdr = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
-        if t_hdr.signature == sig {
-            return Some(addr);
-        }
-    }
-    None
-}
-
-unsafe fn find_table_rsdt(rsdt_addr: usize, sig: [u8; 4]) -> Option<usize> {
-    let hdr = unsafe { core::ptr::read_unaligned(rsdt_addr as *const SdtHeader) };
-    if &hdr.signature != b"RSDT" || (hdr.length as usize) < core::mem::size_of::<SdtHeader>() {
-        return None;
-    }
-    let count = (hdr.length as usize - core::mem::size_of::<SdtHeader>()) / 4;
-    let list_base = rsdt_addr + core::mem::size_of::<SdtHeader>();
-    for i in 0..count {
-        let addr = unsafe { core::ptr::read_unaligned((list_base + i * 4) as *const u32) } as usize;
-        if addr == 0 {
-            continue;
-        }
-        let t_hdr = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
-        if t_hdr.signature == sig {
-            return Some(addr);
-        }
-    }
-    None
 }

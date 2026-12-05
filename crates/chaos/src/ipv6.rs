@@ -85,7 +85,7 @@ impl RxToken for VirtioRxToken<'_> {
         self.consumed = true;
         let max_len = self.rx.slot_size;
         let result = {
-            let buf = self.rx.slot_slice_mut(self.desc_idx);
+            let buf = self.rx.slot_slice(self.desc_idx);
             let end = (VIRTIO_NET_HDR_LEN + self.frame_len).min(max_len);
             f(&buf[VIRTIO_NET_HDR_LEN..end])
         };
@@ -114,17 +114,17 @@ impl TxToken for VirtioTxToken<'_> {
         F: FnOnce(&mut [u8]) -> R,
     {
         self.consumed = true;
-        let clamped = len.min(self.tx.slot_size - VIRTIO_NET_HDR_LEN);
+        assert!(len <= self.tx.slot_size - VIRTIO_NET_HDR_LEN);
         let result = {
             let buf = self.tx.slot_slice_mut(self.desc_idx);
             buf[..VIRTIO_NET_HDR_LEN].fill(0);
-            f(&mut buf[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + clamped])
+            f(&mut buf[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + len])
         };
         let phys = self.tx.slot_phys(self.desc_idx);
         self.tx.queue.push_desc(
             self.desc_idx,
             phys,
-            (VIRTIO_NET_HDR_LEN + clamped) as u32,
+            (VIRTIO_NET_HDR_LEN + len) as u32,
             false,
         );
         if self.tx.defer_notify {

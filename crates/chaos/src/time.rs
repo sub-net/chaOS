@@ -7,10 +7,21 @@
 //! 4. `CPUID` leaf `0x16` (processor base frequency MHz)
 //! 5. Legacy 8254 PIT Channel 2 (~10 ms fallback)
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use crate::arch;
+
+#[cfg(target_arch = "x86_64")]
 const ACPI_PM_TIMER_HZ: u64 = 3_579_545;
+#[cfg(target_arch = "x86_64")]
 const PIT_HZ: u64 = 1_193_182;
+#[cfg(target_arch = "x86_64")]
+const IO_POLL_MAX_SPINS: u32 = 500_000;
+
+/// ACPI FADT `Flags` bit 8: PM timer is 32-bit (otherwise 24-bit).
+const FADT_FLAG_TMR_VAL_EXT: u32 = 1 << 8;
+/// ACPI FADT `Flags` bit 20: Hardware-Reduced ACPI (no fixed-function PM timer).
+const FADT_FLAG_HW_REDUCED_ACPI: u32 = 1 << 20;
 
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(1_000_000_000);
@@ -71,22 +82,23 @@ pub fn parse_fadt_pm_timer(table: &[u8]) -> Option<AcpiPmTimer> {
     if table.len() < 116 || &table[..4] != b"FACP" {
         return None;
     }
+    let sdt_len = u32::from_le_bytes(table[4..8].try_into().unwrap()) as usize;
+    if sdt_len < 116 || sdt_len > table.len() {
+        return None;
+    }
+    let table = &table[..sdt_len];
+
+    let flags = u32::from_le_bytes(table[112..116].try_into().unwrap());
+    if (flags & FADT_FLAG_HW_REDUCED_ACPI) != 0 {
+        return None;
+    }
     let pm_tmr_len = table[91];
     if pm_tmr_len != 4 {
         return None;
     }
-    let flags = u32::from_le_bytes(table[112..116].try_into().unwrap());
-    let is_32bit = (flags & (1 << 8)) != 0;
+    let is_32bit = (flags & FADT_FLAG_TMR_VAL_EXT) != 0;
 
-    let legacy_port = u32::from_le_bytes(table[76..80].try_into().unwrap());
-    if legacy_port != 0 && legacy_port <= u16::MAX as u32 {
-        return Some(AcpiPmTimer {
-            io_port: legacy_port as u16,
-            is_32bit,
-        });
-    }
-
-    // Fallback to ACPI 2.0+ X_PM_TMR_BLK Generic Address Structure at offset 208.
+    // Prefer ACPI 2.0+ X_PM_TMR_BLK Generic Address Structure at offset 208 when valid.
     if table.len() >= 220 {
         let addr_space = table[208];
         let addr = u64::from_le_bytes(table[212..220].try_into().unwrap());
@@ -97,31 +109,22 @@ pub fn parse_fadt_pm_timer(table: &[u8]) -> Option<AcpiPmTimer> {
             });
         }
     }
+
+    let legacy_port = u32::from_le_bytes(table[76..80].try_into().unwrap());
+    if legacy_port != 0 && legacy_port <= u16::MAX as u32 {
+        return Some(AcpiPmTimer {
+            io_port: legacy_port as u16,
+            is_32bit,
+        });
+    }
+
     None
 }
 
-/// Read the raw 64-bit x86_64 Time-Stamp Counter (`RDTSC`).
+/// Read the raw serialized 64-bit x86_64 Time-Stamp Counter (`LFENCE; RDTSC`).
 #[inline]
 pub fn rdtsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let lo: u32;
-        let hi: u32;
-        unsafe {
-            core::arch::asm!(
-                "lfence",
-                "rdtsc",
-                out("eax") lo,
-                out("edx") hi,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        ((hi as u64) << 32) | (lo as u64)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
+    arch::rdtsc()
 }
 
 /// Initialize and calibrate the monotonic clock.
@@ -137,22 +140,22 @@ pub fn init(pm_timer: Option<AcpiPmTimer>) -> ClockInfo {
 /// Return calibrated TSC frequency in Hz.
 #[inline]
 pub fn tsc_hz() -> u64 {
-    TSC_HZ.load(Ordering::Relaxed)
+    TSC_HZ.load(Ordering::Acquire)
 }
 
 /// Return current clock calibration metadata.
 pub fn info() -> ClockInfo {
     ClockInfo {
         tsc_hz: tsc_hz(),
-        source: ClockSource::from_u8(SOURCE_TAG.load(Ordering::Relaxed)),
+        source: ClockSource::from_u8(SOURCE_TAG.load(Ordering::Acquire)),
     }
 }
 
 /// Return monotonic nanoseconds elapsed since `chaOS` boot clock initialization.
 #[inline]
 pub fn now_ns() -> u64 {
-    let delta = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
-    let hz = TSC_HZ.load(Ordering::Relaxed).max(1);
+    let delta = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Acquire));
+    let hz = TSC_HZ.load(Ordering::Acquire).max(1);
     ((delta as u128 * 1_000_000_000u128) / (hz as u128)) as u64
 }
 
@@ -239,44 +242,20 @@ fn calibrate(pm_timer: Option<AcpiPmTimer>) -> (u64, ClockSource) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe {
-        core::arch::asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags));
-    }
-    val
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let val: u8;
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
-    }
-    val
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn outb(port: u16, val: u8) {
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
 fn calibrate_via_acpi_pm(pm: AcpiPmTimer) -> Option<u64> {
     let mask: u32 = if pm.is_32bit { 0xFFFF_FFFF } else { 0x00FF_FFFF };
     // ~10 ms of 3.579545 MHz ticks
     let target_ticks: u32 = 35_795;
 
-    let t0 = unsafe { inl(pm.io_port) } & mask;
+    let raw0 = unsafe { arch::inl(pm.io_port) };
+    if raw0 == 0xFFFF_FFFF && unsafe { arch::inl(pm.io_port) } == 0xFFFF_FFFF {
+        return None;
+    }
+    let t0 = raw0 & mask;
     let c0 = rdtsc();
 
-    for _ in 0..50_000_000u32 {
-        let t1 = unsafe { inl(pm.io_port) } & mask;
+    for _ in 0..IO_POLL_MAX_SPINS {
+        let t1 = unsafe { arch::inl(pm.io_port) } & mask;
         let elapsed = t1.wrapping_sub(t0) & mask;
         if elapsed >= target_ticks {
             let c1 = rdtsc();
@@ -299,18 +278,29 @@ fn calibrate_via_pit() -> Option<u64> {
     // 10 ms at 1.193182 MHz = 11,932 ticks
     let ticks: u16 = 11_932;
     unsafe {
-        // Enable PIT Ch2 gate (bit 0), keep speaker off (bit 1 = 0)
-        let p61 = (inb(0x61) & !0x02) | 0x01;
-        outb(0x61, p61);
+        // Mask port 0x61 safely (preserve bits 0,2,3; clear speaker bit 1 & status bits 4..7),
+        // then assert PIT Ch2 gate (bit 0).
+        let p61 = (arch::inb(0x61) & 0x0D) | 0x01;
+        arch::outb(0x61, p61);
         // Channel 2, lobyte/hibyte, mode 0 (interrupt on terminal count)
-        outb(0x43, 0xB0);
-        outb(0x42, (ticks & 0xFF) as u8);
-        outb(0x42, (ticks >> 8) as u8);
+        arch::outb(0x43, 0xB0);
+        arch::outb(0x42, (ticks & 0xFF) as u8);
+        arch::outb(0x42, (ticks >> 8) as u8);
+    }
+
+    // Immediately after loading Mode 0 count, PIT OUT2 (bit 5) must be 0.
+    // A missing PIT / floating ISA bus reads 0xFF (bit 5 == 1) and is rejected here.
+    let init_status = unsafe { arch::inb(0x61) };
+    if init_status == 0xFF || (init_status & 0x20) != 0 {
+        return None;
     }
 
     let c0 = rdtsc();
-    for _ in 0..50_000_000u32 {
-        let status = unsafe { inb(0x61) };
+    for _ in 0..IO_POLL_MAX_SPINS {
+        let status = unsafe { arch::inb(0x61) };
+        if status == 0xFF {
+            return None;
+        }
         if (status & 0x20) != 0 {
             let c1 = rdtsc();
             let dtsc = c1.saturating_sub(c0);

@@ -34,7 +34,14 @@ pub const PCI_DEVICE_BMG_G31_1: u16 = 0xE221;
 pub const PCI_DEVICE_BMG_G31_2: u16 = 0xE222;
 pub const PCI_DEVICE_ARC_PRO_B70: u16 = 0xE223;
 
+const PCI_VENDOR_DEVICE_OFFSET: u16 = 0x00;
 const PCI_COMMAND_OFFSET: u16 = 0x04;
+const PCI_CLASS_REV_OFFSET: u16 = 0x08;
+const PCI_HEADER_TYPE_OFFSET: u16 = 0x0C;
+const PCI_BAR0_OFFSET: u16 = 0x10;
+const PCI_SECONDARY_BUS_OFFSET: u16 = 0x19;
+const PCI_HEADER_TYPE_MASK: u8 = 0x7F;
+const PCI_HEADER_MULTIFUNC_BIT: u8 = 0x80;
 const PCI_COMMAND_IO_SPACE: u16 = 1 << 0;
 const PCI_COMMAND_MEM_SPACE: u16 = 1 << 1;
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
@@ -114,20 +121,27 @@ pub struct PciBar {
 }
 
 /// ACPI MCFG ECAM segment window.
+///
+/// Per the PCI Firmware Specification (ACPI MCFG), `base` is the base address
+/// corresponding to Bus 0 of the segment, and `start_bus..=end_bus` is the
+/// valid bus range covered by this allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ecam {
-    pub base: u64,
-    pub start_bus: u8,
-    pub end_bus: u8,
+    base: u64,
+    start_bus: u8,
+    end_bus: u8,
 }
 
 impl Ecam {
     /// Create an ECAM accessor for an identity-mapped PCIe configuration window.
     ///
     /// # Safety
-    /// Caller must ensure `base` covers buses `start_bus..=end_bus` (each bus is
-    /// 1 MiB) and is identity-mapped as MMIO memory.
+    /// Caller must ensure `base` is 4 KiB-aligned, corresponds to bus 0 of the
+    /// segment per ACPI MCFG, and is identity-mapped as MMIO memory across
+    /// `start_bus..=end_bus` (each bus is 1 MiB).
     pub const unsafe fn new(base: u64, start_bus: u8, end_bus: u8) -> Self {
+        assert!(base != 0 && (base & 0xFFF) == 0, "ECAM base must be non-null and 4 KiB aligned");
+        assert!(start_bus <= end_bus, "ECAM start_bus must be <= end_bus");
         Self {
             base,
             start_bus,
@@ -136,11 +150,31 @@ impl Ecam {
     }
 
     #[inline]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    #[inline]
+    pub const fn start_bus(&self) -> u8 {
+        self.start_bus
+    }
+
+    #[inline]
+    pub const fn end_bus(&self) -> u8 {
+        self.end_bus
+    }
+
+    #[inline]
     fn reg_ptr(&self, addr: PciAddr, offset: u16) -> usize {
-        debug_assert!(addr.bus >= self.start_bus && addr.bus <= self.end_bus);
-        debug_assert!(addr.dev < 32 && addr.func < 8 && offset < 4096);
-        let rel_bus = (addr.bus - self.start_bus) as u64;
-        let off = (rel_bus << 20)
+        assert!(
+            addr.bus >= self.start_bus && addr.bus <= self.end_bus,
+            "PCI bus out of ECAM range"
+        );
+        assert!(
+            addr.dev < 32 && addr.func < 8 && offset < 4096,
+            "PCI address or config offset out of range"
+        );
+        let off = ((addr.bus as u64) << 20)
             | ((addr.dev as u64) << 15)
             | ((addr.func as u64) << 12)
             | (offset as u64);
@@ -161,6 +195,10 @@ impl Ecam {
         unsafe { core::ptr::read_volatile(self.reg_ptr(addr, offset) as *const u8) }
     }
 
+    pub fn write8(&self, addr: PciAddr, offset: u16, val: u8) {
+        unsafe { core::ptr::write_volatile(self.reg_ptr(addr, offset) as *mut u8, val) }
+    }
+
     pub fn read16(&self, addr: PciAddr, offset: u16) -> u16 {
         assert!(offset.is_multiple_of(2));
         unsafe { core::ptr::read_volatile(self.reg_ptr(addr, offset) as *const u16) }
@@ -172,17 +210,17 @@ impl Ecam {
     }
 
     pub fn read_device(&self, addr: PciAddr) -> Option<PciDevice> {
-        let id = self.read32(addr, 0x00);
+        let id = self.read32(addr, PCI_VENDOR_DEVICE_OFFSET);
         let vendor_id = (id & 0xFFFF) as u16;
         if vendor_id == 0xFFFF || vendor_id == 0x0000 {
             return None;
         }
         let device_id = (id >> 16) as u16;
-        let class_rev = self.read32(addr, 0x08);
+        let class_rev = self.read32(addr, PCI_CLASS_REV_OFFSET);
         let prog_if = ((class_rev >> 8) & 0xFF) as u8;
         let subclass = ((class_rev >> 16) & 0xFF) as u8;
         let class_code = ((class_rev >> 24) & 0xFF) as u8;
-        let hdr = self.read32(addr, 0x0C);
+        let hdr = self.read32(addr, PCI_HEADER_TYPE_OFFSET);
         let header_type = ((hdr >> 16) & 0xFF) as u8;
 
         Some(PciDevice {
@@ -194,6 +232,25 @@ impl Ecam {
             prog_if,
             header_type,
         })
+    }
+
+    fn scan_bus(&self, bus: u8, mut visit: impl FnMut(PciDevice)) {
+        for dev in 0..32u8 {
+            let addr0 = PciAddr { bus, dev, func: 0 };
+            let Some(dev0) = self.read_device(addr0) else {
+                continue;
+            };
+            let is_multifunc = (dev0.header_type & PCI_HEADER_MULTIFUNC_BIT) != 0;
+            visit(dev0);
+            if is_multifunc {
+                for func in 1..8u8 {
+                    let addr = PciAddr { bus, dev, func };
+                    if let Some(d) = self.read_device(addr) {
+                        visit(d);
+                    }
+                }
+            }
+        }
     }
 
     /// Enumerate reachable PCIe functions via recursive PCI-to-PCI bridge discovery.
@@ -213,7 +270,7 @@ impl Ecam {
                 func: 0,
             };
             if let Some(d0) = self.read_device(root0)
-                && (d0.header_type & 0x80) != 0
+                && (d0.header_type & PCI_HEADER_MULTIFUNC_BIT) != 0
             {
                 for func in 1..8u8 {
                     let root_f = PciAddr {
@@ -238,54 +295,22 @@ impl Ecam {
         }
         visited[bus as usize] = true;
 
-        for dev in 0..32u8 {
-            let addr0 = PciAddr { bus, dev, func: 0 };
-            let Some(dev0) = self.read_device(addr0) else {
-                continue;
-            };
-            let is_multifunc = (dev0.header_type & 0x80) != 0;
-            self.visit_function(dev0, visited, f);
-            if is_multifunc {
-                for func in 1..8u8 {
-                    let addr = PciAddr { bus, dev, func };
-                    if let Some(d) = self.read_device(addr) {
-                        self.visit_function(d, visited, f);
-                    }
+        self.scan_bus(bus, |d| {
+            f(d);
+            // Header Type 1 = PCI-to-PCI bridge: Secondary Bus Number is at config offset 0x19.
+            if (d.header_type & PCI_HEADER_TYPE_MASK) == 0x01 {
+                let secondary_bus = self.read8(d.addr, PCI_SECONDARY_BUS_OFFSET);
+                if secondary_bus != 0 && secondary_bus != d.addr.bus {
+                    self.scan_bus_recursive(secondary_bus, visited, f);
                 }
             }
-        }
-    }
-
-    fn visit_function(&self, d: PciDevice, visited: &mut [bool; 256], f: &mut impl FnMut(PciDevice)) {
-        f(d);
-        // Header Type 1 = PCI-to-PCI bridge: Secondary Bus Number is at config offset 0x19.
-        if (d.header_type & 0x7F) == 0x01 {
-            let secondary_bus = self.read8(d.addr, 0x19);
-            if secondary_bus != 0 && secondary_bus != d.addr.bus {
-                self.scan_bus_recursive(secondary_bus, visited, f);
-            }
-        }
+        });
     }
 
     /// Brute-force enumerate every bus in `start_bus..=end_bus`.
     pub fn for_each_device_all_buses(&self, mut f: impl FnMut(PciDevice)) {
         for bus in self.start_bus..=self.end_bus {
-            for dev in 0..32u8 {
-                let addr0 = PciAddr { bus, dev, func: 0 };
-                let Some(dev0) = self.read_device(addr0) else {
-                    continue;
-                };
-                let is_multifunc = (dev0.header_type & 0x80) != 0;
-                f(dev0);
-                if is_multifunc {
-                    for func in 1..8u8 {
-                        let addr = PciAddr { bus, dev, func };
-                        if let Some(d) = self.read_device(addr) {
-                            f(d);
-                        }
-                    }
-                }
-            }
+            self.scan_bus(bus, &mut f);
         }
     }
 
@@ -299,18 +324,47 @@ impl Ecam {
         );
     }
 
-    /// Probe a Type-0 PCI BAR (index `0..6`) for its physical base address and
-    /// exact byte size.
+    /// Probe a PCI BAR (`0..6` for Type-0 endpoints, `0..2` for Type-1 bridges)
+    /// for its physical base address and exact byte size.
+    ///
+    /// Returns `None` if the function is absent, `index` is out of range for the
+    /// device's header type, `index` is the upper half of a 64-bit BAR, or the
+    /// BAR is unimplemented.
     ///
     /// Temporarily disables Memory and I/O decode on the device while sizing,
     /// then restores both the BAR and Command register.
     pub fn probe_bar(&self, addr: PciAddr, index: u8) -> Option<PciBar> {
-        if index >= 6 {
+        let dev = self.read_device(addr)?;
+        let max_bars = match dev.header_type & PCI_HEADER_TYPE_MASK {
+            0x00 => 6,
+            0x01 => 2,
+            _ => return None,
+        };
+        if index >= max_bars {
             return None;
         }
-        let reg = 0x10 + (index as u16) * 4;
+
+        // Ensure `index` is not the upper 32 bits of a preceding 64-bit memory BAR.
+        let mut i = 0u8;
+        while i < index {
+            let val = self.read32(addr, PCI_BAR0_OFFSET + (i as u16) * 4);
+            let is_mem_64 = (val & 0x1) == 0 && ((val >> 1) & 0x3) == 0x2;
+            if is_mem_64 {
+                if i + 1 == index {
+                    return None;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
+        let reg = PCI_BAR0_OFFSET + (index as u16) * 4;
         let orig_cmd = self.read16(addr, PCI_COMMAND_OFFSET);
         let orig_low = self.read32(addr, reg);
+        if orig_low == 0xFFFF_FFFF {
+            return None;
+        }
 
         let is_io = (orig_low & 0x1) != 0;
         if is_io {
@@ -324,14 +378,14 @@ impl Ecam {
                 orig_cmd & !(PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEM_SPACE),
             );
             self.write32(addr, reg, 0xFFFF_FFFF);
-            let mask = (self.read32(addr, reg) & !0x3) as u64;
+            let mask = self.read32(addr, reg) & !0x3;
             self.write32(addr, reg, orig_low);
             self.write16(addr, PCI_COMMAND_OFFSET, orig_cmd);
-            let size = if mask == 0 {
-                0
-            } else {
-                (!(mask | 0xFFFF_FFFF_0000_0000)).wrapping_add(1) & 0xFFFF_FFFF
-            };
+            // Isolate lowest set bit so both 16-bit and 32-bit I/O BARs decode accurately.
+            let size = mask.isolate_lowest_one() as u64;
+            if size == 0 {
+                return None;
+            }
             return Some(PciBar {
                 index,
                 addr: base,
@@ -343,10 +397,14 @@ impl Ecam {
         }
 
         let bar_type = (orig_low >> 1) & 0x3;
-        let is_64bit = bar_type == 0x2;
+        let is_64bit = match bar_type {
+            0x0 => false,
+            0x2 => true,
+            _ => return None, // Reserved PCI BAR type (0x1 / 0x3).
+        };
         let prefetchable = (orig_low & 0x8) != 0;
 
-        if is_64bit && index >= 5 {
+        if is_64bit && index + 1 >= max_bars {
             return None;
         }
 
@@ -380,11 +438,18 @@ impl Ecam {
         }
         self.write16(addr, PCI_COMMAND_OFFSET, orig_cmd);
 
-        let full_mask = ((mask_high as u64) << 32) | (mask_low as u64);
-        if full_mask == 0 || (base == 0 && full_mask == 0xFFFF_FFFF_0000_0000) {
-            return None;
-        }
-        let size = (!full_mask).wrapping_add(1);
+        let size = if is_64bit {
+            let full_mask = ((mask_high as u64) << 32) | (mask_low as u64);
+            if full_mask == 0 {
+                return None;
+            }
+            (!full_mask).wrapping_add(1)
+        } else {
+            if mask_low == 0 {
+                return None;
+            }
+            (!mask_low).wrapping_add(1) as u64
+        };
         if size == 0 {
             return None;
         }
