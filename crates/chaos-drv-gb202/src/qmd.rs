@@ -27,6 +27,9 @@ pub const RELEASE_STRUCT_FOUR_WORDS: u32 = 0x0;
 /// `NVCEC0_QMDV05_00_RELEASE_MEMBAR_TYPE_FE_SYSMEMBAR`.
 pub const RELEASE_MEMBAR_FE_SYSMEMBAR: u32 = 0x1;
 
+/// `NVCEC0_QMDV05_00_DEPENDENT_QMD0_ACTION_QMD_INVALIDATE_COPY_SCHEDULE`.
+pub const DEPENDENT_QMD_ACTION_INVALIDATE_COPY_SCHEDULE: u32 = 0x3;
+
 impl Default for QmdV5 {
     fn default() -> Self {
         Self::zeroed()
@@ -179,6 +182,39 @@ impl QmdV5 {
         self.set_bits(477, 477, 0);
     }
 
+    /// Chain a successor QMD directly inside Blackwell's hardware SKED (`DEPENDENT_QMD0`),
+    /// eliminating front-end `WAIT_FOR_IDLE` stalls between dependent compute grids.
+    #[inline]
+    pub fn set_dependent_qmd0(&mut self, next_qmd_va: u64, prefetch: bool) {
+        debug_assert_eq!(next_qmd_va & 0xFF, 0);
+        self.set_bits(336, 336, 1); // DEPENDENT_QMD0_ENABLE_TRUE
+        self.set_bits(337, 339, DEPENDENT_QMD_ACTION_INVALIDATE_COPY_SCHEDULE);
+        self.set_bits(340, 340, prefetch as u32);
+        self.set_bits(384, 415, (next_qmd_va >> 8) as u32);
+    }
+
+    /// Patch `DEPENDENT_QMD0` directly into an already-serialized 384-byte QMD buffer.
+    #[inline]
+    pub fn patch_dependent_qmd0_bytes(qmd_bytes: &mut [u8], next_qmd_va: u64, prefetch: bool) {
+        debug_assert!(qmd_bytes.len() >= 384);
+        debug_assert_eq!(next_qmd_va & 0xFF, 0);
+        // Word 10 (`320..351`): bit 16 = ENABLE, bits 17..19 = ACTION, bit 20 = PREFETCH.
+        let mut w10 = u32::from_le_bytes([
+            qmd_bytes[40],
+            qmd_bytes[41],
+            qmd_bytes[42],
+            qmd_bytes[43],
+        ]);
+        w10 &= !(0x1Fu32 << 16);
+        w10 |= (1u32 << 16)
+            | (DEPENDENT_QMD_ACTION_INVALIDATE_COPY_SCHEDULE << 17)
+            | ((prefetch as u32) << 20);
+        qmd_bytes[40..44].copy_from_slice(&w10.to_le_bytes());
+        // Word 12 (`384..415`): DEPENDENT_QMD0_POINTER (`va >> 8`).
+        let ptr_s8 = (next_qmd_va >> 8) as u32;
+        qmd_bytes[48..52].copy_from_slice(&ptr_s8.to_le_bytes());
+    }
+
     /// Encode Blackwell/Volta+ SM shared-memory carveout enum (`(kb / 4) + 1`).
     #[inline]
     const fn smem_kb_to_hw(kb: u32) -> u32 {
@@ -265,5 +301,16 @@ mod tests {
         assert_eq!(q.get_bits(512, 536), 0x2);
         assert_eq!(q.get_bits(544, 575), 0x1234_5678);
         assert_eq!(q.get_bits(576, 607), 0xDEAD_BEEF);
+
+        let mut q2 = q;
+        q2.set_dependent_qmd0(0x0000_0002_0100_0200, true);
+        let mut raw = [0u8; 384];
+        for (i, &w) in q.as_words().iter().enumerate() {
+            raw[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        QmdV5::patch_dependent_qmd0_bytes(&mut raw, 0x0000_0002_0100_0200, true);
+        for (i, &w) in q2.as_words().iter().enumerate() {
+            assert_eq!(raw[i * 4..i * 4 + 4], w.to_le_bytes());
+        }
     }
 }

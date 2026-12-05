@@ -124,6 +124,8 @@ pub struct BlackwellRuntime {
     batch_pb_words: usize,
     batch_qmd_count: usize,
     batch_sem_word_idx: Option<usize>,
+    chain_active: bool,
+    chain_prev_slot: Option<usize>,
 
     // Async Copy Engine channel (0xCAB5)
     ce_runlist: u16,
@@ -424,6 +426,8 @@ impl BlackwellRuntime {
             batch_pb_words: 0,
             batch_qmd_count: 0,
             batch_sem_word_idx: None,
+            chain_active: false,
+            chain_prev_slot: None,
             ce_runlist,
             ce_token,
             ce_userd_vram,
@@ -1112,22 +1116,57 @@ impl BlackwellRuntime {
         self.batch_pb_words = 0;
         self.batch_qmd_count = 0;
         self.batch_sem_word_idx = None;
+        self.chain_active = false;
+        self.chain_prev_slot = None;
     }
 
     /// Mark the start of a reusable [`GraphSlice`] inside the current recording arena.
     #[inline]
-    pub fn begin_graph_slice(&self) -> usize {
+    pub fn begin_graph_slice(&mut self) -> usize {
+        self.chain_active = false;
+        self.chain_prev_slot = None;
+        self.batch_pb_words * 4
+    }
+
+    /// Start a hardware-chained [`GraphSlice`] where consecutive `push_kernel` calls link
+    /// directly via Blackwell SKED `DEPENDENT_QMD0` (1 pushbuffer launch + 1 trailing WFI).
+    #[inline]
+    pub fn begin_chained_graph_slice(&mut self) -> usize {
+        self.chain_active = true;
+        self.chain_prev_slot = None;
         self.batch_pb_words * 4
     }
 
     /// Finalize a [`GraphSlice`] started at `start_pb_offset`.
     #[inline]
-    pub fn end_graph_slice(&self, start_pb_offset: usize) -> GraphSlice {
+    pub fn end_graph_slice(&mut self, start_pb_offset: usize) -> GraphSlice {
+        self.chain_active = false;
+        self.chain_prev_slot = None;
         let cur = self.batch_pb_words * 4;
         GraphSlice {
             pb_offset: start_pb_offset,
             pb_bytes: (cur - start_pb_offset) as u32,
         }
+    }
+
+    /// Finalize a hardware-chained [`GraphSlice`], emitting one trailing `WAIT_FOR_IDLE`
+    /// so subsequent slices or host semaphores observe all chained kernels complete.
+    #[inline]
+    pub fn end_chained_graph_slice(
+        &mut self,
+        start_pb_offset: usize,
+    ) -> Result<GraphSlice, ExecError> {
+        let had_work = self.chain_prev_slot.is_some();
+        self.chain_active = false;
+        self.chain_prev_slot = None;
+        if had_work {
+            self.push_gr_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0))?;
+        }
+        let cur = self.batch_pb_words * 4;
+        Ok(GraphSlice {
+            pb_offset: start_pb_offset,
+            pb_bytes: (cur - start_pb_offset) as u32,
+        })
     }
 
     /// Upload all recorded QMD and CB0 descriptors ONCE into GDDR7 VRAM so subsequent
@@ -1295,15 +1334,32 @@ impl BlackwellRuntime {
             qmd_dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
 
-        self.push_gr_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1))?;
-        self.push_gr_word((va_qmd >> 8) as u32)?;
-        self.push_gr_word(method_immd(
-            SUBCH_COMPUTE,
-            COMPUTE_SEND_SIGNALING_PCAS2_B,
-            COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE,
-        ))?;
-        if wait_after {
-            self.push_gr_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0))?;
+        if self.chain_active {
+            if let Some(prev_slot) = self.chain_prev_slot {
+                let prev_off = prev_slot * QMD_STRIDE;
+                let prev_qmd = &mut self.qmd_ring.as_mut_slice()[prev_off..prev_off + 384];
+                QmdV5::patch_dependent_qmd0_bytes(prev_qmd, va_qmd, true);
+            } else {
+                self.push_gr_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1))?;
+                self.push_gr_word((va_qmd >> 8) as u32)?;
+                self.push_gr_word(method_immd(
+                    SUBCH_COMPUTE,
+                    COMPUTE_SEND_SIGNALING_PCAS2_B,
+                    COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE,
+                ))?;
+            }
+            self.chain_prev_slot = Some(slot);
+        } else {
+            self.push_gr_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1))?;
+            self.push_gr_word((va_qmd >> 8) as u32)?;
+            self.push_gr_word(method_immd(
+                SUBCH_COMPUTE,
+                COMPUTE_SEND_SIGNALING_PCAS2_B,
+                COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE,
+            ))?;
+            if wait_after {
+                self.push_gr_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0))?;
+            }
         }
         Ok(slot)
     }
