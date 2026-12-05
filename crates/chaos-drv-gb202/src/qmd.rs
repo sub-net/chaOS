@@ -204,6 +204,50 @@ impl QmdV5 {
         self.set_bits(458, 463, max_s8);
     }
 
+    /// Enable pre-launch instruction-cache prefetch (`PROGRAM_PREFETCH`) for a
+    /// 256-byte-aligned shader entry point of `code_size_bytes` bytes.
+    #[inline]
+    pub fn set_program_prefetch(&mut self, program_va: u64, code_size_bytes: u32) {
+        if code_size_bytes == 0 || (program_va & 0xFF) != 0 {
+            return;
+        }
+        let addr_s8 = program_va >> 8;
+        let sz_s8 = ((code_size_bytes + 255) >> 8).clamp(1, 511);
+        self.set_bits(1077, 1085, sz_s8);
+        self.set_bits(1086, 1087, 0); // PROGRAM_PREFETCH_TYPE_PREFETCH_LAUNCH
+        self.set_bits(1888, 1919, addr_s8 as u32);
+        self.set_bits(1920, 1936, (addr_s8 >> 32) as u32);
+    }
+
+    /// Patch a complete Blackwell PDL producer/consumer hardware latch edge between
+    /// two serialized 384-byte QMDs (`prev_qmd` -> `cur_qmd`) using `latch_id`.
+    #[inline]
+    pub fn patch_pdl_edge_bytes(
+        prev_qmd: &mut [u8],
+        cur_qmd: &mut [u8],
+        latch_id: u32,
+        at_last_cta_launch: bool,
+    ) {
+        debug_assert!(prev_qmd.len() >= 384 && cur_qmd.len() >= 384);
+        // Producer: ENABLE_PROGRAM_PRE_EXIT + optional PRE_EXIT_AT_LAST_CTA_LAUNCH (word 19)
+        Self::patch_program_pre_exit_bytes(prev_qmd, true, at_last_cta_launch);
+        // Producer: ARRIVE_AT_LATCH_ID (word 20, bits 640..671 -> bytes 80..84)
+        prev_qmd[80..84].copy_from_slice(&latch_id.to_le_bytes());
+        // Producer: ARRIVE_AT_LATCH_VALID (bit 730 = word 22 bit 26) + LATCH_RELEASE_INVALIDATE_ENABLE (bit 732 = word 22 bit 28)
+        let mut pw22 = u32::from_le_bytes([prev_qmd[88], prev_qmd[89], prev_qmd[90], prev_qmd[91]]);
+        pw22 |= (1u32 << 26) | (1u32 << 28);
+        prev_qmd[88..92].copy_from_slice(&pw22.to_le_bytes());
+
+        // Consumer: WAIT_ON_LATCH_ID (word 21, bits 672..703 -> bytes 84..88)
+        cur_qmd[84..88].copy_from_slice(&latch_id.to_le_bytes());
+        // Consumer: LATCH_ACQUIRE_INVALIDATE_SHADER_DATA_CACHE (word 14 bit 30), clear INVALIDATE_SHADER_DATA_CACHE (bit 27)
+        // + WAIT_ON_LATCH_VALID (word 22 bit 27) + HOLD_MEMBAR_UNTIL_LATCH_ACQUIRE (bit 30) + PRIORITY_DEMOTE_UNTIL_LATCH_ACQUIRE (bit 31)
+        Self::patch_pdl_consumer_bytes(cur_qmd, true);
+        let mut cw22 = u32::from_le_bytes([cur_qmd[88], cur_qmd[89], cur_qmd[90], cur_qmd[91]]);
+        cw22 |= (1u32 << 27) | (1u32 << 31);
+        cur_qmd[88..92].copy_from_slice(&cw22.to_le_bytes());
+    }
+
     /// Enable Hopper/Blackwell Programmatic Dependent Launch (PDL) producer mode
     /// (`ENABLE_PROGRAM_PRE_EXIT` = `MW(639:639)` and optional
     /// `PRE_EXIT_AT_LAST_CTA_LAUNCH` = `MW(638:638)`).
@@ -414,9 +458,14 @@ mod tests {
         let mut q3 = q2;
         q3.set_task_chasing(true);
         q3.set_cbuf_prefetch_pre(0, 1024);
+        q3.set_program_prefetch(0x0000_0010_0001_0400, 4096);
         assert_eq!(q3.get_bits(350, 350), 1);
         assert_eq!(q3.get_bits(458, 463), 4);
         assert_eq!(q3.get_bits(1857, 1858), 1);
+        assert_eq!(q3.get_bits(1077, 1085), 16);
+        assert_eq!(q3.get_bits(1086, 1087), 0);
+        let pf_s8 = (q3.get_bits(1888, 1919) as u64) | ((q3.get_bits(1920, 1936) as u64) << 32);
+        assert_eq!(pf_s8 << 8, 0x0000_0010_0001_0400);
 
         let mut q4 = q2;
         q4.set_program_pre_exit(true, true);

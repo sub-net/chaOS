@@ -1532,6 +1532,71 @@ impl BlackwellRuntime {
         self.qmd_cbuf0_prefetch = cbuf0_prefetch;
     }
 
+    /// Enable pre-launch instruction-cache prefetch (`PROGRAM_PREFETCH`) on an already-recorded
+    /// QMD slot for a 256-byte-aligned shader entry point of `code_size_bytes` bytes.
+    #[inline]
+    pub fn set_slot_program_prefetch(
+        &mut self,
+        slot: usize,
+        program_va: u64,
+        code_size_bytes: u32,
+    ) {
+        if slot >= self.batch_qmd_count || code_size_bytes == 0 || (program_va & 0xFF) != 0 {
+            return;
+        }
+        let off = slot * QMD_STRIDE;
+        let qmd_bytes = &mut self.qmd_ring.as_mut_slice()[off..off + 384];
+        let mut q = QmdV5::zeroed();
+        for i in 0..96 {
+            let w = u32::from_le_bytes([
+                qmd_bytes[i * 4],
+                qmd_bytes[i * 4 + 1],
+                qmd_bytes[i * 4 + 2],
+                qmd_bytes[i * 4 + 3],
+            ]);
+            q.set_bits(i * 32, i * 32 + 31, w);
+        }
+        q.set_program_prefetch(program_va, code_size_bytes);
+        for (i, &w) in q.as_words().iter().enumerate() {
+            qmd_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// Wire a complete Blackwell PDL producer/consumer hardware latch edge between two
+    /// already-recorded QMD slots (`prev_slot` -> `cur_slot`).
+    #[inline]
+    pub fn set_pdl_edge(
+        &mut self,
+        prev_slot: usize,
+        cur_slot: usize,
+        latch_id: u32,
+        at_last_cta_launch: bool,
+    ) {
+        if prev_slot >= self.batch_qmd_count || cur_slot >= self.batch_qmd_count || prev_slot == cur_slot {
+            return;
+        }
+        let ring = self.qmd_ring.as_mut_slice();
+        let prev_off = prev_slot * QMD_STRIDE;
+        let cur_off = cur_slot * QMD_STRIDE;
+        if prev_off < cur_off {
+            let (left, right) = ring.split_at_mut(cur_off);
+            QmdV5::patch_pdl_edge_bytes(
+                &mut left[prev_off..prev_off + 384],
+                &mut right[..384],
+                latch_id,
+                at_last_cta_launch,
+            );
+        } else {
+            let (left, right) = ring.split_at_mut(prev_off);
+            QmdV5::patch_pdl_edge_bytes(
+                &mut right[..384],
+                &mut left[cur_off..cur_off + 384],
+                latch_id,
+                at_last_cta_launch,
+            );
+        }
+    }
+
     /// Enable Hopper/Blackwell Programmatic Dependent Launch (PDL) producer bits on
     /// an already-recorded QMD slot (`ENABLE_PROGRAM_PRE_EXIT` + optional
     /// `PRE_EXIT_AT_LAST_CTA_LAUNCH`).
