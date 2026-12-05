@@ -42,7 +42,7 @@ pub const VRAM_ARENA_VA_BASE: u64 = 0x0000_0010_0000_0000;
 /// Sysmem DMA bounce buffer size for Copy Engine host <-> VRAM transfers (8 MiB).
 pub const CE_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum chained kernels across all pre-recorded compute graphs in one session.
-pub const MAX_BATCH_QMDS: usize = 2048;
+pub const MAX_BATCH_QMDS: usize = 4096;
 /// Stride per QMD v5.0 slot (384 B descriptor, 256 B hardware alignment -> 512 B stride).
 pub const QMD_STRIDE: usize = 512;
 /// Stride per constant-buffer `c[0x0]` slot (1 KiB, 64 B hardware alignment).
@@ -97,8 +97,8 @@ const VA_CE_GPFIFO: u64 = CLIENT_VA_BASE + 0x0004_0000;
 const VA_CE_PB: u64 = CLIENT_VA_BASE + 0x0005_0000;
 const VA_CE_SEM: u64 = CLIENT_VA_BASE + 0x0006_0000;
 const VA_CE_BOUNCE: u64 = CLIENT_VA_BASE + 0x0080_0000; // 8 MiB (2 MiB aligned)
-const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 1 MiB in GDDR7 VRAM (2 MiB aligned)
-const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0120_0000; // 2 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 2 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0120_0000; // 4 MiB in GDDR7 VRAM (2 MiB aligned)
 
 /// Persistent Ring-0 Blackwell (`GB202`) compute + async Copy Engine runtime.
 pub struct BlackwellRuntime {
@@ -327,16 +327,18 @@ impl BlackwellRuntime {
             .alloc_zeroed(CE_BOUNCE_BYTES, PAGE_2M as usize)
             .map_err(|_| ExecError::DmaOutOfMemory)?;
 
-        // Allocate VRAM-resident QMD (2 MiB) & CB0 (2 MiB) rings so GPU fetches hit GDDR7 L2
+        // Allocate VRAM-resident QMD & CB0 rings so GPU fetches hit GDDR7 L2
         // instead of PCIe sysmem on every QMD launch!
-        let qmd_vram_pa = valloc.alloc_aligned(PAGE_2M, PAGE_2M)?;
-        let cb0_vram_pa = valloc.alloc_aligned(PAGE_2M, PAGE_2M)?;
+        let qmd_vram_bytes = align_up((MAX_BATCH_QMDS * QMD_STRIDE) as u64, PAGE_2M);
+        let cb0_vram_bytes = align_up((MAX_BATCH_QMDS * CB0_STRIDE) as u64, PAGE_2M);
+        let qmd_vram_pa = valloc.alloc_aligned(qmd_vram_bytes, PAGE_2M)?;
+        let cb0_vram_pa = valloc.alloc_aligned(cb0_vram_bytes, PAGE_2M)?;
 
         map_range_4k(&vram, &mut valloc, pd4, VA_GR_GPFIFO, gr_gpfifo.phys, GPFIFO_BYTES as u64, false, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_GR_PB, gr_pb.phys, COMPUTE_PB_BYTES as u64, false, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_GR_SEM, gr_sem.phys, PAGE_SIZE as u64, false, false, false)?;
-        map_range_2m(&vram, &mut valloc, pd4, VA_VRAM_QMD_RING, qmd_vram_pa, PAGE_2M, true, false, false)?;
-        map_range_2m(&vram, &mut valloc, pd4, VA_VRAM_CB0_RING, cb0_vram_pa, PAGE_2M, true, false, false)?;
+        map_range_2m(&vram, &mut valloc, pd4, VA_VRAM_QMD_RING, qmd_vram_pa, qmd_vram_bytes, true, false, false)?;
+        map_range_2m(&vram, &mut valloc, pd4, VA_VRAM_CB0_RING, cb0_vram_pa, cb0_vram_bytes, true, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_CE_GPFIFO, ce_gpfifo.phys, GPFIFO_BYTES as u64, false, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_CE_PB, ce_pb.phys, PAGE_SIZE as u64, false, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_CE_SEM, ce_sem.phys, PAGE_SIZE as u64, false, false, false)?;
