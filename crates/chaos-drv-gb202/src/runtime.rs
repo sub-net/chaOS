@@ -42,7 +42,7 @@ pub const VRAM_ARENA_VA_BASE: u64 = 0x0000_0010_0000_0000;
 /// Sysmem DMA bounce buffer size for Copy Engine host <-> VRAM transfers (8 MiB).
 pub const CE_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum chained kernels across all pre-recorded compute graphs in one session.
-pub const MAX_BATCH_QMDS: usize = 4096;
+pub const MAX_BATCH_QMDS: usize = 8192;
 /// Stride per QMD v5.0 slot (384 B descriptor, 256 B hardware alignment -> 512 B stride).
 pub const QMD_STRIDE: usize = 512;
 /// Stride per constant-buffer `c[0x0]` slot (1 KiB, 64 B hardware alignment).
@@ -97,8 +97,8 @@ const VA_CE_GPFIFO: u64 = CLIENT_VA_BASE + 0x0004_0000;
 const VA_CE_PB: u64 = CLIENT_VA_BASE + 0x0005_0000;
 const VA_CE_SEM: u64 = CLIENT_VA_BASE + 0x0006_0000;
 const VA_CE_BOUNCE: u64 = CLIENT_VA_BASE + 0x0080_0000; // 8 MiB (2 MiB aligned)
-const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 2 MiB in GDDR7 VRAM (2 MiB aligned)
-const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0120_0000; // 4 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 4 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0140_0000; // 8 MiB in GDDR7 VRAM (2 MiB aligned)
 
 /// Persistent Ring-0 Blackwell (`GB202`) compute + async Copy Engine runtime.
 pub struct BlackwellRuntime {
