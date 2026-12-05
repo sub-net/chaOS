@@ -88,6 +88,17 @@ const CHID_CE: u16 = 17;
 
 const NV2080_CTRL_CMD_PERF_BOOST: u32 = 0x2080_200A;
 const NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET: u32 = 0x2080_A61D;
+const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET: u32 = 0x2080_E61E;
+const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET_ALT: u32 = 0x2080_261D;
+const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET_ALT: u32 = 0x2080_261E;
+const PMGR_PWR_POLICY_IDX_TGP: u8 = 0x01;
+const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
+
+/// Default Total GPU Power (TGP) cap in milliwatts (450 W) enforced after GSP-RM
+/// boot to keep dual-GPU servers inside PSU/12VHPWR transient budgets under
+/// continuous Tensor Core prefill load.
+pub const DEFAULT_POWER_LIMIT_MW: u32 = 450_000;
 
 // Client-owned GPU virtual addresses inside `[CLIENT_VA_BASE, CLIENT_VA_BASE + 32 MiB)`.
 const VA_GR_GPFIFO: u64 = CLIENT_VA_BASE;
@@ -479,6 +490,75 @@ impl BlackwellRuntime {
             u32::from_le_bytes(pstate_before),
             boost_st,
             u32::from_le_bytes(pstate_after),
+        );
+
+        // 8b. Enforce safe Total GPU Power (TGP) cap via GSP-RM PMGR policy control and verify read-back.
+        let (pwr_before_mw, get_cmd, set_cmd) = {
+            let mut p = [0u8; 12];
+            p[0] = PMGR_PWR_POLICY_IDX_TGP;
+            p[1] = PMGR_PWR_POLICY_LIMIT_ID_REQUESTED;
+            match session.rm_control_inout(
+                bar0,
+                H_CLIENT,
+                H_SUBDEV,
+                NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET,
+                &mut p,
+                MAX_POLLS,
+            ) {
+                Ok(0) => (
+                    u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+                    NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET,
+                    NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET,
+                ),
+                _ => {
+                    let mut p2 = [0u8; 12];
+                    p2[0] = PMGR_PWR_POLICY_IDX_TGP;
+                    p2[1] = PMGR_PWR_POLICY_LIMIT_ID_REQUESTED;
+                    let _ = session.rm_control_inout(
+                        bar0,
+                        H_CLIENT,
+                        H_SUBDEV,
+                        NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET_ALT,
+                        &mut p2,
+                        MAX_POLLS,
+                    );
+                    (
+                        u32::from_le_bytes([p2[4], p2[5], p2[6], p2[7]]),
+                        NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET_ALT,
+                        NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET_ALT,
+                    )
+                }
+            }
+        };
+        let target_mw = if pwr_before_mw > 0 && pwr_before_mw < DEFAULT_POWER_LIMIT_MW {
+            pwr_before_mw
+        } else {
+            DEFAULT_POWER_LIMIT_MW
+        };
+        let mut set_p = [0u8; 12];
+        set_p[0] = PMGR_PWR_POLICY_IDX_TGP;
+        set_p[1] = PMGR_PWR_POLICY_LIMIT_ID_REQUESTED;
+        set_p[4..8].copy_from_slice(&target_mw.to_le_bytes());
+        let pwr_set_st = session.rm_control_inout(
+            bar0,
+            H_CLIENT,
+            H_SUBDEV,
+            set_cmd,
+            &mut set_p,
+            MAX_POLLS,
+        );
+        let mut rb_p = [0u8; 12];
+        rb_p[0] = PMGR_PWR_POLICY_IDX_TGP;
+        rb_p[1] = PMGR_PWR_POLICY_LIMIT_ID_REQUESTED;
+        let _ = session.rm_control_inout(bar0, H_CLIENT, H_SUBDEV, get_cmd, &mut rb_p, MAX_POLLS);
+        let pwr_after_mw = u32::from_le_bytes([rb_p[4], rb_p[5], rb_p[6], rb_p[7]]);
+        let _ = writeln!(
+            log_sink,
+            "[perf] Power limit (TGP): before={}W target={}W set_st={:?} after={}W",
+            pwr_before_mw / 1000,
+            target_mw / 1000,
+            pwr_set_st,
+            pwr_after_mw / 1000,
         );
 
         // 9. Bind objects once on each persistent channel (`SET_OBJECT` + SMEM/LMEM windows).
