@@ -27,8 +27,12 @@ pub const RELEASE_STRUCT_FOUR_WORDS: u32 = 0x0;
 /// `NVCEC0_QMDV05_00_RELEASE_MEMBAR_TYPE_FE_SYSMEMBAR`.
 pub const RELEASE_MEMBAR_FE_SYSMEMBAR: u32 = 0x1;
 
+/// `NVCEC0_QMDV05_00_DEPENDENT_QMD0_ACTION_QMD_SCHEDULE`.
+pub const DEPENDENT_QMD_ACTION_SCHEDULE: u32 = 0x1;
 /// `NVCEC0_QMDV05_00_DEPENDENT_QMD0_ACTION_QMD_INVALIDATE_COPY_SCHEDULE`.
 pub const DEPENDENT_QMD_ACTION_INVALIDATE_COPY_SCHEDULE: u32 = 0x3;
+/// `NVCEC0_QMDV05_00_CONSTANT_BUFFER_PREFETCH_PREFETCH_PRE`.
+pub const CONSTANT_BUFFER_PREFETCH_PRE: u32 = 0x1;
 
 impl Default for QmdV5 {
     fn default() -> Self {
@@ -182,6 +186,100 @@ impl QmdV5 {
         self.set_bits(477, 477, 0);
     }
 
+    /// Enable Blackwell `CWD_MEMBAR_TASK_CHASING_ENABLE` (`MW(350:350)`) so SKED/CWD
+    /// can overlap dependent QMD launch preparation with the predecessor's tail membar.
+    #[inline]
+    pub fn set_task_chasing(&mut self, enable: bool) {
+        self.set_bits(350, 350, enable as u32);
+    }
+
+    /// Enable pre-launch prefetch (`PREFETCH_PRE`) for constant buffer `idx` (`0..8`)
+    /// up to `max_size_bytes` (encoded in 256-byte units, clamped to 16 KiB).
+    #[inline]
+    pub fn set_cbuf_prefetch_pre(&mut self, idx: usize, max_size_bytes: u32) {
+        debug_assert!(idx < 8);
+        let pref_lo = 1857 + idx * 4;
+        self.set_bits(pref_lo, pref_lo + 1, CONSTANT_BUFFER_PREFETCH_PRE);
+        let max_s8 = (max_size_bytes >> 8).clamp(1, 63);
+        self.set_bits(458, 463, max_s8);
+    }
+
+    /// Enable Hopper/Blackwell Programmatic Dependent Launch (PDL) producer mode
+    /// (`ENABLE_PROGRAM_PRE_EXIT` = `MW(639:639)` and optional
+    /// `PRE_EXIT_AT_LAST_CTA_LAUNCH` = `MW(638:638)`).
+    #[inline]
+    pub fn set_program_pre_exit(&mut self, enable: bool, at_last_cta_launch: bool) {
+        self.set_bits(638, 638, (enable && at_last_cta_launch) as u32);
+        self.set_bits(639, 639, enable as u32);
+    }
+
+    /// Enable Hopper/Blackwell PDL consumer mode (`HOLD_MEMBAR_UNTIL_LATCH_ACQUIRE`
+    /// = `MW(734:734)` + `LATCH_ACQUIRE_INVALIDATE_SHADER_DATA_CACHE` = `MW(478:478)`),
+    /// deferring L1 invalidation and predecessor completion wait until `griddepcontrol.wait`.
+    #[inline]
+    pub fn set_pdl_consumer(&mut self, enable: bool) {
+        self.set_bits(475, 475, (!enable) as u32);
+        self.set_bits(478, 478, enable as u32);
+        self.set_bits(734, 734, enable as u32);
+    }
+
+    /// Patch PDL producer bits (`MW(639:638)`) directly in a serialized 384-byte QMD buffer.
+    #[inline]
+    pub fn patch_program_pre_exit_bytes(
+        qmd_bytes: &mut [u8],
+        enable: bool,
+        at_last_cta_launch: bool,
+    ) {
+        debug_assert!(qmd_bytes.len() >= 384);
+        // Word 19 (`608..639`): bit 30 = PRE_EXIT_AT_LAST_CTA_LAUNCH, bit 31 = ENABLE_PROGRAM_PRE_EXIT.
+        let mut w19 = u32::from_le_bytes([
+            qmd_bytes[76],
+            qmd_bytes[77],
+            qmd_bytes[78],
+            qmd_bytes[79],
+        ]);
+        w19 &= !(0b11u32 << 30);
+        if enable {
+            w19 |= 1u32 << 31;
+            if at_last_cta_launch {
+                w19 |= 1u32 << 30;
+            }
+        }
+        qmd_bytes[76..80].copy_from_slice(&w19.to_le_bytes());
+    }
+
+    /// Patch PDL consumer bits (`MW(475)`, `MW(478)`, `MW(734)`) in a serialized 384-byte QMD buffer.
+    #[inline]
+    pub fn patch_pdl_consumer_bytes(qmd_bytes: &mut [u8], enable: bool) {
+        debug_assert!(qmd_bytes.len() >= 384);
+        // Word 14 (`448..479`): bit 27 = INVALIDATE_SHADER_DATA_CACHE, bit 30 = LATCH_ACQUIRE_INVALIDATE_SHADER_DATA_CACHE.
+        let mut w14 = u32::from_le_bytes([
+            qmd_bytes[56],
+            qmd_bytes[57],
+            qmd_bytes[58],
+            qmd_bytes[59],
+        ]);
+        w14 &= !((1u32 << 27) | (1u32 << 30));
+        if enable {
+            w14 |= 1u32 << 30;
+        } else {
+            w14 |= 1u32 << 27;
+        }
+        qmd_bytes[56..60].copy_from_slice(&w14.to_le_bytes());
+        // Word 22 (`704..735`): bit 30 = HOLD_MEMBAR_UNTIL_LATCH_ACQUIRE.
+        let mut w22 = u32::from_le_bytes([
+            qmd_bytes[88],
+            qmd_bytes[89],
+            qmd_bytes[90],
+            qmd_bytes[91],
+        ]);
+        w22 &= !(1u32 << 30);
+        if enable {
+            w22 |= 1u32 << 30;
+        }
+        qmd_bytes[88..92].copy_from_slice(&w22.to_le_bytes());
+    }
+
     /// Chain a successor QMD directly inside Blackwell's hardware SKED (`DEPENDENT_QMD0`),
     /// eliminating front-end `WAIT_FOR_IDLE` stalls between dependent compute grids.
     #[inline]
@@ -310,6 +408,22 @@ mod tests {
         }
         QmdV5::patch_dependent_qmd0_bytes(&mut raw, 0x0000_0002_0100_0200, true);
         for (i, &w) in q2.as_words().iter().enumerate() {
+            assert_eq!(raw[i * 4..i * 4 + 4], w.to_le_bytes());
+        }
+
+        let mut q3 = q2;
+        q3.set_task_chasing(true);
+        q3.set_cbuf_prefetch_pre(0, 1024);
+        assert_eq!(q3.get_bits(350, 350), 1);
+        assert_eq!(q3.get_bits(458, 463), 4);
+        assert_eq!(q3.get_bits(1857, 1858), 1);
+
+        let mut q4 = q2;
+        q4.set_program_pre_exit(true, true);
+        q4.set_pdl_consumer(true);
+        QmdV5::patch_program_pre_exit_bytes(&mut raw, true, true);
+        QmdV5::patch_pdl_consumer_bytes(&mut raw, true);
+        for (i, &w) in q4.as_words().iter().enumerate() {
             assert_eq!(raw[i * 4..i * 4 + 4], w.to_le_bytes());
         }
     }

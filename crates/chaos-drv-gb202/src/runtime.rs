@@ -4,7 +4,7 @@
 //! - One async Copy Engine channel (`0xCAB5`) with an 8 MiB 2 MiB-hugepage sysmem
 //!   DMA bounce buffer for multi-gigabyte weight uploads and VRAM zeroing.
 //! - One `GR0` compute channel (`BLACKWELL_COMPUTE_B` `0xCEC0`) with GDDR7-resident
-//!   QMD v5.0 and constant-buffer `c[0x0]` rings supporting up to 8192 SKED-chained
+//!   QMD v5.0 and constant-buffer `c[0x0]` rings supporting up to 16384 SKED-chained
 //!   (`DEPENDENT_QMD0`) pre-recorded kernels per session.
 
 use core::fmt::Write;
@@ -42,7 +42,7 @@ pub const VRAM_ARENA_VA_BASE: u64 = 0x0000_0010_0000_0000;
 /// Sysmem DMA bounce buffer size for Copy Engine host <-> VRAM transfers (8 MiB).
 pub const CE_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum chained kernels across all pre-recorded compute graphs in one session.
-pub const MAX_BATCH_QMDS: usize = 8192;
+pub const MAX_BATCH_QMDS: usize = 16384;
 /// Stride per QMD v5.0 slot (384 B descriptor, 256 B hardware alignment -> 512 B stride).
 pub const QMD_STRIDE: usize = 512;
 /// Stride per constant-buffer `c[0x0]` slot (1 KiB, 64 B hardware alignment).
@@ -100,7 +100,7 @@ const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
 /// continuous Tensor Core prefill load.
 pub const DEFAULT_POWER_LIMIT_MW: u32 = 450_000;
 
-// Client-owned GPU virtual addresses inside `[CLIENT_VA_BASE, CLIENT_VA_BASE + 32 MiB)`.
+// Client-owned GPU virtual addresses inside `[CLIENT_VA_BASE, CLIENT_VA_BASE + 64 MiB)`.
 const VA_GR_GPFIFO: u64 = CLIENT_VA_BASE;
 const VA_GR_PB: u64 = CLIENT_VA_BASE + 0x0001_0000;
 const VA_GR_SEM: u64 = CLIENT_VA_BASE + 0x0003_0000;
@@ -108,8 +108,8 @@ const VA_CE_GPFIFO: u64 = CLIENT_VA_BASE + 0x0004_0000;
 const VA_CE_PB: u64 = CLIENT_VA_BASE + 0x0005_0000;
 const VA_CE_SEM: u64 = CLIENT_VA_BASE + 0x0006_0000;
 const VA_CE_BOUNCE: u64 = CLIENT_VA_BASE + 0x0080_0000; // 8 MiB (2 MiB aligned)
-const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 4 MiB in GDDR7 VRAM (2 MiB aligned)
-const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0140_0000; // 8 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 8 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0180_0000; // 16 MiB in GDDR7 VRAM (2 MiB aligned)
 
 /// Persistent Ring-0 Blackwell (`GB202`) compute + async Copy Engine runtime.
 pub struct BlackwellRuntime {
@@ -137,6 +137,8 @@ pub struct BlackwellRuntime {
     batch_sem_word_idx: Option<usize>,
     chain_active: bool,
     chain_prev_slot: Option<usize>,
+    qmd_task_chasing: bool,
+    qmd_cbuf0_prefetch: bool,
 
     // Async Copy Engine channel (0xCAB5)
     ce_runlist: u16,
@@ -441,6 +443,8 @@ impl BlackwellRuntime {
             batch_sem_word_idx: None,
             chain_active: false,
             chain_prev_slot: None,
+            qmd_task_chasing: false,
+            qmd_cbuf0_prefetch: false,
             ce_runlist,
             ce_token,
             ce_userd_vram,
@@ -1478,6 +1482,12 @@ impl BlackwellRuntime {
             qmd.set_barrier_count(barriers);
         }
         qmd.set_cbuf(0, va_cb0, CB0_STRIDE as u32);
+        if self.qmd_task_chasing {
+            qmd.set_task_chasing(true);
+        }
+        if self.qmd_cbuf0_prefetch {
+            qmd.set_cbuf_prefetch_pre(0, CB0_STRIDE as u32);
+        }
         let qmd_dst = &mut self.qmd_ring.as_mut_slice()[qmd_off..qmd_off + 384];
         for (i, &w) in qmd.as_words().iter().enumerate() {
             qmd_dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -1511,6 +1521,39 @@ impl BlackwellRuntime {
             }
         }
         Ok(slot)
+    }
+
+    /// Configure Blackwell QMD v5.0 hardware scheduling hints applied to subsequent
+    /// [`Self::push_kernel`] launches (`CWD_MEMBAR_TASK_CHASING_ENABLE` and `c[0x0]`
+    /// `PREFETCH_PRE`).
+    #[inline]
+    pub fn set_qmd_tuning(&mut self, task_chasing: bool, cbuf0_prefetch: bool) {
+        self.qmd_task_chasing = task_chasing;
+        self.qmd_cbuf0_prefetch = cbuf0_prefetch;
+    }
+
+    /// Enable Hopper/Blackwell Programmatic Dependent Launch (PDL) producer bits on
+    /// an already-recorded QMD slot (`ENABLE_PROGRAM_PRE_EXIT` + optional
+    /// `PRE_EXIT_AT_LAST_CTA_LAUNCH`).
+    #[inline]
+    pub fn set_slot_pdl_producer(&mut self, slot: usize, at_last_cta_launch: bool) {
+        if slot < self.batch_qmd_count {
+            let off = slot * QMD_STRIDE;
+            let qmd_bytes = &mut self.qmd_ring.as_mut_slice()[off..off + 384];
+            QmdV5::patch_program_pre_exit_bytes(qmd_bytes, true, at_last_cta_launch);
+        }
+    }
+
+    /// Enable Hopper/Blackwell PDL consumer bits (`HOLD_MEMBAR_UNTIL_LATCH_ACQUIRE` +
+    /// `LATCH_ACQUIRE_INVALIDATE_SHADER_DATA_CACHE`) on an already-recorded QMD slot
+    /// whose shader executes `griddepcontrol.wait`.
+    #[inline]
+    pub fn set_slot_pdl_consumer(&mut self, slot: usize) {
+        if slot < self.batch_qmd_count {
+            let off = slot * QMD_STRIDE;
+            let qmd_bytes = &mut self.qmd_ring.as_mut_slice()[off..off + 384];
+            QmdV5::patch_pdl_consumer_bytes(qmd_bytes, true);
+        }
     }
 
     /// Patch a 32-bit parameter inside an already-recorded CB0 slot (`param_offset` relative
