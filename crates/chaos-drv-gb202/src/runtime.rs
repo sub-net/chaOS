@@ -1020,6 +1020,11 @@ impl BlackwellRuntime {
         Ok(())
     }
 
+    /// Return unallocated GDDR7 VRAM remaining in the runtime bump allocator.
+    pub fn free_vram_bytes(&self) -> u64 {
+        self.valloc.remaining_bytes()
+    }
+
     /// Fill `len_bytes` (must be a multiple of 4) in GDDR7 VRAM with `val` using CE remap memset.
     pub fn memset_vram_dma(
         &mut self,
@@ -1050,6 +1055,68 @@ impl BlackwellRuntime {
             ];
             self.submit_ce_words(bar0, bar1, &words)?;
             off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Copy `len_bytes` directly between two GDDR7 VRAM virtual addresses via async Copy Engine DMA.
+    pub fn copy_vram_dma(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        dst_gpu_va: u64,
+        src_gpu_va: u64,
+        len_bytes: u64,
+    ) -> Result<(), ExecError> {
+        if len_bytes == 0 || dst_gpu_va == src_gpu_va {
+            return Ok(());
+        }
+        self.copy_vram_dma_batch(bar0, bar1, &[(dst_gpu_va, src_gpu_va, len_bytes)])
+    }
+
+    /// Execute a batch of `(dst_gpu_va, src_gpu_va, len_bytes)` GDDR7-to-GDDR7 Copy Engine DMA
+    /// transfers with minimal doorbells (up to 100 CE launches per pushbuffer submission).
+    pub fn copy_vram_dma_batch(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        ops: &[(u64, u64, u64)],
+    ) -> Result<(), ExecError> {
+        const MAX_CHUNK: u64 = 64 * 1024 * 1024;
+        // 4 KiB CE pushbuffer holds 1024 u32 words; 6 words for semaphore release -> 1018 words.
+        // Each CE copy takes 9 words -> up to 113 copies per doorbell; cap safely at 96.
+        const MAX_WORDS: usize = 96 * 9;
+        let mut buf = [0u32; MAX_WORDS];
+        let mut n_words = 0usize;
+
+        for &(dst_base, src_base, total_len) in ops {
+            if total_len == 0 || dst_base == src_base {
+                continue;
+            }
+            let mut off = 0u64;
+            while off < total_len {
+                if n_words + 9 > MAX_WORDS {
+                    self.submit_ce_words(bar0, bar1, &buf[..n_words])?;
+                    n_words = 0;
+                }
+                let chunk = (total_len - off).min(MAX_CHUNK);
+                let src = src_base + off;
+                let dst = dst_base + off;
+                buf[n_words] = method_inc(SUBCH_COPY_ENGINE, CE_OFFSET_IN_UPPER, 4);
+                buf[n_words + 1] = (src >> 32) as u32;
+                buf[n_words + 2] = src as u32;
+                buf[n_words + 3] = (dst >> 32) as u32;
+                buf[n_words + 4] = dst as u32;
+                buf[n_words + 5] = method_inc(SUBCH_COPY_ENGINE, CE_LINE_LENGTH_IN, 1);
+                buf[n_words + 6] = chunk as u32;
+                buf[n_words + 7] = method_inc(SUBCH_COPY_ENGINE, CE_LAUNCH_DMA, 1);
+                buf[n_words + 8] = CE_LAUNCH_MEMCOPY_PIPELINED;
+                n_words += 9;
+                off += chunk;
+            }
+        }
+        if n_words > 0 {
+            self.submit_ce_words(bar0, bar1, &buf[..n_words])?;
         }
         Ok(())
     }

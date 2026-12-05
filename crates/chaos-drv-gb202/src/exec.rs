@@ -220,6 +220,10 @@ impl VramBumpAlloc {
         }
     }
 
+    pub const fn remaining_bytes(&self) -> u64 {
+        self.limit.saturating_sub(self.next)
+    }
+
     pub fn alloc_zeroed_4k(&mut self, vram: &Bar0Vram<'_>) -> Result<u64, ExecError> {
         let aligned = (self.next + 0xFFF) & !0xFFF;
         if aligned + 0x1000 > self.limit {
