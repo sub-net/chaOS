@@ -91,8 +91,8 @@ const NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 const NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
 const NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS: u32 = 0x2080_8513;
 const NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE: u32 = 0x0000_1500;
-const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_A607;
-const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS_ALT: u32 = 0x2080_2607;
+const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_A613;
+const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS_ALT: u32 = 0x2080_2613;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET: u32 = 0x2080_A61D;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET: u32 = 0x2080_E61E;
 const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_GET_ALT: u32 = 0x2080_261D;
@@ -1165,14 +1165,15 @@ impl BlackwellRuntime {
             ..Default::default()
         };
 
-        // 1. Primary GPU die temperature via `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` (792 B).
-        let mut th = [0u8; 792];
+        // 1. Primary GPU die temperature via `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` (1432 B).
+        //    NV2080_CTRL_THERMAL_SYSTEM_INSTRUCTION = 44 B (3x u32 + 8x u32 operands), x 32 + 24 B header = 1432 B.
+        let mut th = [0u8; 1432];
         th[0..4].copy_from_slice(&1u32.to_le_bytes()); // clientAPIVersion = 1
         th[4..8].copy_from_slice(&0u32.to_le_bytes()); // clientAPIRevision = 0
-        th[8..12].copy_from_slice(&24u32.to_le_bytes()); // clientInstructionSizeOf = 24
+        th[8..12].copy_from_slice(&44u32.to_le_bytes()); // clientInstructionSizeOf = 44
         th[12..16].copy_from_slice(&0u32.to_le_bytes()); // executeFlags = DEFAULT
         th[20..24].copy_from_slice(&1u32.to_le_bytes()); // instructionListSize = 1
-        // instructionList[0] at offset 24: [result, executed, opcode, sensorIndex, value, _]
+        // instructionList[0] at offset 24: [result(0), executed(4), opcode(8), sensorIndex(12), value(16), ...]
         th[32..36].copy_from_slice(
             &NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE.to_le_bytes(),
         );
@@ -1190,7 +1191,7 @@ impl BlackwellRuntime {
             _ => {
                 th.fill(0);
                 th[0..4].copy_from_slice(&1u32.to_le_bytes());
-                th[8..12].copy_from_slice(&24u32.to_le_bytes());
+                th[8..12].copy_from_slice(&44u32.to_le_bytes());
                 th[20..24].copy_from_slice(&1u32.to_le_bytes());
                 th[32..36].copy_from_slice(
                     &NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE.to_le_bytes(),
