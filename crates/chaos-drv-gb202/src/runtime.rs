@@ -1225,37 +1225,7 @@ impl BlackwellRuntime {
             }
         }
 
-        // 2. Best-effort live Total GPU Power draw (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`).
-        let mut pwr = [0u8; 4096];
-        let pwr_ok = matches!(
-            session.rm_control_inout(
-                bar0,
-                H_CLIENT,
-                H_SUBDEV,
-                NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
-                &mut pwr,
-                POLLS,
-            ),
-            Ok(0)
-        ) || matches!(
-            session.rm_control_inout(
-                bar0,
-                H_CLIENT,
-                H_SUBDEV,
-                NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS_ALT,
-                &mut pwr,
-                POLLS,
-            ),
-            Ok(0)
-        );
-        if pwr_ok {
-            let mw = u32::from_le_bytes([pwr[0], pwr[1], pwr[2], pwr[3]]);
-            if mw > 0 && mw <= 1_000_000 {
-                tel.power_mw = mw;
-            }
-        }
-
-        // 3. Current P-state.
+        // 2. Current P-state.
         let mut ps = [0u8; 4];
         if let Ok(0) = session.rm_control_inout(
             bar0,
