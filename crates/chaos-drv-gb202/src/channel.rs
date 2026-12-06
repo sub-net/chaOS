@@ -326,9 +326,10 @@ pub fn ring_channel_doorbell(bar0: &MmioRegion, token: u32) {
     bar0.write32(NV_USERMODE_BAR0_BASE + NV_USERMODE_NOTIFY_CHANNEL_PENDING, token);
 }
 
-/// Ring the channel doorbell once: use mapped BAR1 SMSKED doorbell when mapped,
-/// otherwise fall back to the BAR0 usermode doorbell (never double-ringing and
-/// never touching an unmapped BAR1+0x90).
+/// Ring the channel doorbell: write the mapped BAR1 SMSKED doorbell when mapped
+/// (never touching an unmapped BAR1+0x90) and always ring the BAR0 usermode
+/// doorbell so host submission wakes even when BAR1 is behind a non-UC mapping
+/// or VFIO BAR1 doorbell forwarding is inactive.
 #[inline]
 pub(crate) fn ring_doorbell(
     bar0: &MmioRegion,
@@ -341,9 +342,8 @@ pub(crate) fn ring_doorbell(
     {
         fence(Ordering::Release);
         b1.write32(NV_USERMODE_NOTIFY_CHANNEL_PENDING, token);
-    } else {
-        ring_channel_doorbell(bar0, token);
     }
+    ring_channel_doorbell(bar0, token);
 }
 
 #[cfg(test)]
