@@ -338,17 +338,24 @@ pub fn send_cot_and_boot_fmc(
 
     let mut rx_buf = [0u8; FSP_EMEM_CHANNEL_RM_SIZE];
     let rx_len = read_emem_packet(bar0, &mut rx_buf, max_polls)?;
-    if rx_len < 8 + core::mem::size_of::<FspCmdResponse>() {
-        return Err(FspError::InvalidResponseLength(rx_len));
+    parse_cot_response(&rx_buf[..rx_len])
+}
+
+/// Validate and decode an FSP COT command response packet (`NVDM_TYPE_FSP_RESPONSE`).
+pub fn parse_cot_response(rx: &[u8]) -> Result<FspCmdResponse, FspError> {
+    if rx.len() < 8 + core::mem::size_of::<FspCmdResponse>() {
+        return Err(FspError::InvalidResponseLength(rx.len()));
     }
 
-    let mctp_hdr = u32::from_le_bytes(rx_buf[0..4].try_into().unwrap());
-    let nvdm_hdr = u32::from_le_bytes(rx_buf[4..8].try_into().unwrap());
+    let mctp_hdr = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+    let nvdm_hdr = u32::from_le_bytes(rx[4..8].try_into().unwrap());
     let mctp_ver = mctp_hdr & 0xF;
     let som_eom = (mctp_hdr >> 30) & 0x3;
     let msg_type = nvdm_hdr & 0x7F;
     let vendor_id = (nvdm_hdr >> 8) & 0xFFFF;
-    if mctp_ver != MCTP_VERSION_1_0
+    // Real GB202 FSP firmware (ucode v4.76) returns `0xC000_0000` (SOM|EOM with version=0)
+    // rather than setting `MCTP_VERSION_1_0` in the response transport DWORD.
+    if (mctp_ver != 0 && mctp_ver != MCTP_VERSION_1_0)
         || som_eom != 0x3
         || msg_type != MCTP_MSG_TYPE_VENDOR_PCI
         || vendor_id != MCTP_VENDOR_ID_NVIDIA
@@ -365,9 +372,9 @@ pub fn send_cot_and_boot_fmc(
     }
 
     let resp = FspCmdResponse {
-        task_id: u32::from_le_bytes(rx_buf[8..12].try_into().unwrap()),
-        command_nvdm_type: u32::from_le_bytes(rx_buf[12..16].try_into().unwrap()),
-        error_code: u32::from_le_bytes(rx_buf[16..20].try_into().unwrap()),
+        task_id: u32::from_le_bytes(rx[8..12].try_into().unwrap()),
+        command_nvdm_type: u32::from_le_bytes(rx[12..16].try_into().unwrap()),
+        error_code: u32::from_le_bytes(rx[16..20].try_into().unwrap()),
     };
     if resp.command_nvdm_type != NVDM_TYPE_COT as u32 {
         return Err(FspError::UnexpectedCommandType {
@@ -405,5 +412,25 @@ mod tests {
         assert_eq!(n, 868);
         assert_eq!(u32::from_le_bytes(pkt[0..4].try_into().unwrap()), 0xC000_0001);
         assert_eq!(u32::from_le_bytes(pkt[4..8].try_into().unwrap()), 0x1410_DE7E);
+    }
+
+    #[test]
+    fn parse_cot_response_accepts_gb202_fsp_version_zero_mctp_header() {
+        let mut rx = [0u8; 20];
+        // Observed on GB202 FSP ucode v4.76: SOM|EOM with mctp_ver=0 (`0xC000_0000`).
+        rx[0..4].copy_from_slice(&0xC000_0000u32.to_le_bytes());
+        rx[4..8].copy_from_slice(&0x1510_DE7Eu32.to_le_bytes());
+        rx[8..12].copy_from_slice(&1u32.to_le_bytes());
+        rx[12..16].copy_from_slice(&(NVDM_TYPE_COT as u32).to_le_bytes());
+        rx[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let resp = parse_cot_response(&rx).expect("GB202 FSP COT response must parse");
+        assert_eq!(
+            resp,
+            FspCmdResponse {
+                task_id: 1,
+                command_nvdm_type: NVDM_TYPE_COT as u32,
+                error_code: 0,
+            }
+        );
     }
 }
