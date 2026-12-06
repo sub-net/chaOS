@@ -200,6 +200,15 @@ pub unsafe fn probe_nvidia_gpu(ecam: &Ecam, pci: PciDevice) -> Result<ProbedGpu,
     })
 }
 
+/// Detect PCIe BAR0 bus loss (`0xFFFF_FFFF` floating completions on both `NV_PMC_BOOT_0`
+/// and `NV_PMC_BOOT_42`), matching `nvdriver` commit `821fb8ea`.
+#[inline]
+pub fn bar0_bus_lost(bar0: &MmioRegion) -> bool {
+    bar0.len() >= NV_PMC_BOOT_42 + 4
+        && bar0.read32(NV_PMC_BOOT_0) == 0xFFFF_FFFF
+        && bar0.read32(NV_PMC_BOOT_42) == 0xFFFF_FFFF
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

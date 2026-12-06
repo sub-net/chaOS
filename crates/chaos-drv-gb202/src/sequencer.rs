@@ -79,6 +79,7 @@ pub enum SequencerError {
     PollTimeout { addr: u32, mask: u32, expected: u32, got: u32 },
     CoreResetTimeout,
     CoreHaltTimeout,
+    BusLost,
 }
 
 impl SeqCommand {
@@ -149,6 +150,11 @@ pub trait SeqBus {
     fn is_valid_reg(&self, offset: u32) -> bool {
         (offset & 3) == 0
     }
+
+    #[inline]
+    fn is_bus_lost(&self) -> bool {
+        false
+    }
 }
 
 /// Bare-metal BAR0 bus backed by `chaos_pci::MmioRegion`.
@@ -161,6 +167,11 @@ impl SeqBus for Bar0SeqBus<'_> {
     fn is_valid_reg(&self, offset: u32) -> bool {
         let off = offset as usize;
         off.is_multiple_of(4) && off.checked_add(4).is_some_and(|end| end <= self.bar0.len())
+    }
+
+    #[inline]
+    fn is_bus_lost(&self) -> bool {
+        crate::gpu::bar0_bus_lost(self.bar0)
     }
 
     #[inline]
@@ -201,7 +212,11 @@ pub struct SequencerOutcome {
 pub fn reset_gsp_falcon_gb202(bus: &mut impl SeqBus) -> Result<(), SequencerError> {
     let mut ready = false;
     for _ in 0..150 {
-        if (bus.read32(NV_PGSP_FALCON_HWCFG2 as u32) & (1 << 31)) != 0 {
+        let v = bus.read32(NV_PGSP_FALCON_HWCFG2 as u32);
+        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
+            return Err(SequencerError::BusLost);
+        }
+        if (v & (1 << 31)) != 0 {
             ready = true;
             break;
         }
@@ -213,10 +228,17 @@ pub fn reset_gsp_falcon_gb202(bus: &mut impl SeqBus) -> Result<(), SequencerErro
 
     // Assert reset (bit 0 = 1) and wait for reset status [10:8] == 0.
     let eng = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
+    if eng == 0xFFFF_FFFF && bus.is_bus_lost() {
+        return Err(SequencerError::BusLost);
+    }
     bus.write32(NV_PGSP_FALCON_ENGINE as u32, eng | 1);
     let mut asserted = false;
     for _ in 0..1000 {
-        if ((bus.read32(NV_PGSP_FALCON_ENGINE as u32) >> 8) & 0x7) == 0 {
+        let v = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
+        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
+            return Err(SequencerError::BusLost);
+        }
+        if ((v >> 8) & 0x7) == 0 {
             asserted = true;
             break;
         }
@@ -230,7 +252,11 @@ pub fn reset_gsp_falcon_gb202(bus: &mut impl SeqBus) -> Result<(), SequencerErro
     bus.write32(NV_PGSP_FALCON_ENGINE as u32, eng & !1);
     let mut deasserted = false;
     for _ in 0..1000 {
-        if ((bus.read32(NV_PGSP_FALCON_ENGINE as u32) >> 8) & 0x7) == 2 {
+        let v = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
+        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
+            return Err(SequencerError::BusLost);
+        }
+        if ((v >> 8) & 0x7) == 2 {
             deasserted = true;
             break;
         }
@@ -242,7 +268,11 @@ pub fn reset_gsp_falcon_gb202(bus: &mut impl SeqBus) -> Result<(), SequencerErro
 
     // Wait for IMEM/DMEM scrubbing bits [2:1] to clear.
     for _ in 0..5000 {
-        if (bus.read32(NV_PGSP_FALCON_DMACTL as u32) & 0x6) == 0 {
+        let v = bus.read32(NV_PGSP_FALCON_DMACTL as u32);
+        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
+            return Err(SequencerError::BusLost);
+        }
+        if (v & 0x6) == 0 {
             return Ok(());
         }
         bus.delay_us(10);

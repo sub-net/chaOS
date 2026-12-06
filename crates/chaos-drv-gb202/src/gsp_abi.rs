@@ -303,6 +303,7 @@ pub enum GspBootError {
     QueueFull,
     PayloadTooLarge,
     UnsupportedAbi,
+    BusLost,
 }
 
 impl From<DmaError> for GspBootError {

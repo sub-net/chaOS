@@ -25,7 +25,7 @@ const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
 pub const DEFAULT_POWER_LIMIT_MW: u32 = 450_000;
 
 /// Live Ring-0 GB202 hardware telemetry snapshot queried via GSP-RM.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct GpuTelemetry {
     /// Primary GPU die temperature in millidegrees Celsius (e.g. `54000` = `54.0 °C`, `0` if unavailable).
     pub temp_mc: u32,
@@ -33,7 +33,7 @@ pub struct GpuTelemetry {
     pub power_mw: u32,
     /// Enforced Total GPU Power (TGP) cap in milliwatts (`0` if unavailable/unverified).
     pub power_limit_mw: u32,
-    /// Current performance P-state bitmask (`1` = P0).
+    /// Current performance P-state bitmask (`1` = P0, `u32::MAX` if unavailable).
     pub pstate: u32,
     /// Allocated GDDR7 VRAM in MiB.
     pub vram_used_mib: u32,
@@ -41,6 +41,37 @@ pub struct GpuTelemetry {
     pub raw_temp: i32,
     /// RM status code of the thermal query (`0` = `NV_OK`).
     pub temp_status: u32,
+    /// `true` when the thermal sensor reading succeeded on this poll.
+    pub temp_valid: bool,
+    /// `true` when the P-state query succeeded on this poll.
+    pub pstate_valid: bool,
+    /// `true` when BAR0 returned floating `0xFFFF_FFFF` completions (PCIe bus lost).
+    pub bus_lost: bool,
+}
+
+impl Default for GpuTelemetry {
+    fn default() -> Self {
+        Self {
+            temp_mc: 0,
+            power_mw: 0,
+            power_limit_mw: 0,
+            pstate: u32::MAX,
+            vram_used_mib: 0,
+            raw_temp: 0,
+            temp_status: 0xFFFF_FFFF,
+            temp_valid: false,
+            pstate_valid: false,
+            bus_lost: false,
+        }
+    }
+}
+
+impl GpuTelemetry {
+    /// Returns `true` when BAR0 is alive and at least one live sensor channel responded.
+    #[inline]
+    pub const fn is_fresh(&self) -> bool {
+        !self.bus_lost && (self.temp_valid || self.pstate_valid)
+    }
 }
 
 /// Request P0 maximum compute clocks via `NV2080_CTRL_CMD_PERF_BOOST` and log the transition.
@@ -213,6 +244,10 @@ pub(crate) fn query_telemetry(
         vram_used_mib,
         ..Default::default()
     };
+    if crate::gpu::bar0_bus_lost(bar0) {
+        tel.bus_lost = true;
+        return tel;
+    }
 
     let mut th = [0u8; 1432];
     init_thermal_sensor_query(&mut th);
@@ -225,18 +260,27 @@ pub(crate) fn query_telemetry(
         POLLS,
     ) {
         Ok(0) => 0,
+        Err(crate::gsp::GspBootError::BusLost) => {
+            tel.bus_lost = true;
+            return tel;
+        }
         _ => {
             init_thermal_sensor_query(&mut th);
-            session
-                .rm_control_inout(
-                    bar0,
-                    client,
-                    subdev,
-                    NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS,
-                    &mut th,
-                    POLLS,
-                )
-                .unwrap_or(0xFFFF_FFFF)
+            match session.rm_control_inout(
+                bar0,
+                client,
+                subdev,
+                NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS,
+                &mut th,
+                POLLS,
+            ) {
+                Ok(v) => v,
+                Err(crate::gsp::GspBootError::BusLost) => {
+                    tel.bus_lost = true;
+                    return tel;
+                }
+                Err(_) => 0xFFFF_FFFF,
+            }
         }
     };
     tel.temp_status = st;
@@ -252,11 +296,12 @@ pub(crate) fn query_telemetry(
             } else {
                 (raw as u32) * 1000
             };
+            tel.temp_valid = true;
         }
     }
 
     let mut ps = [0u8; 4];
-    if let Ok(0) = session.rm_control_inout(
+    match session.rm_control_inout(
         bar0,
         client,
         subdev,
@@ -264,7 +309,14 @@ pub(crate) fn query_telemetry(
         &mut ps,
         POLLS,
     ) {
-        tel.pstate = u32::from_le_bytes(ps);
+        Ok(0) => {
+            tel.pstate = u32::from_le_bytes(ps);
+            tel.pstate_valid = true;
+        }
+        Err(crate::gsp::GspBootError::BusLost) => {
+            tel.bus_lost = true;
+        }
+        _ => {}
     }
 
     tel

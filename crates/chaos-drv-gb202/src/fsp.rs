@@ -141,6 +141,7 @@ pub enum FspError {
     BadResponseType(u8),
     UnexpectedCommandType { expected: u32, got: u32 },
     CommandFailed { task_id: u32, nvdm_type: u32, error_code: u32 },
+    BusLost,
 }
 
 pub fn read_diagnostics(bar0: &MmioRegion) -> FspDiagnostics {
@@ -168,6 +169,9 @@ pub fn wait_fsp_boot_complete(bar0: &MmioRegion, max_polls: u32) -> Result<FspDi
         let val = bar0.read32(NV_THERM_I2CS_SCRATCH);
         if val == FSP_BOOT_COMPLETE_SUCCESS {
             return Ok(read_diagnostics(bar0));
+        }
+        if val == 0xFFFF_FFFF && crate::gpu::bar0_bus_lost(bar0) {
+            return Err(FspError::BusLost);
         }
         core::hint::spin_loop();
     }
@@ -200,10 +204,13 @@ pub fn send_emem_packet(bar0: &MmioRegion, packet: &[u8], max_polls: u32) -> Res
     }
 
     let mut ready = false;
-    for _ in 0..max_polls {
+    for i in 0..max_polls {
         if can_send_packet(bar0) {
             ready = true;
             break;
+        }
+        if (i & 0xFF) == 0xFF && crate::gpu::bar0_bus_lost(bar0) {
+            return Err(FspError::BusLost);
         }
         core::hint::spin_loop();
     }
@@ -250,10 +257,13 @@ pub fn read_emem_packet(
     max_polls: u32,
 ) -> Result<usize, FspError> {
     let mut avail = false;
-    for _ in 0..max_polls {
+    for i in 0..max_polls {
         if response_available(bar0) {
             avail = true;
             break;
+        }
+        if (i & 0xFF) == 0xFF && crate::gpu::bar0_bus_lost(bar0) {
+            return Err(FspError::BusLost);
         }
         core::hint::spin_loop();
     }

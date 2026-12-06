@@ -270,7 +270,11 @@ pub const fn make_dual_pde(
 pub fn invalidate_tlb(bar0: &MmioRegion, pdb_phys: u64, is_sysmem: bool, max_polls: u32) -> bool {
     let mut idle = false;
     for _ in 0..max_polls {
-        if (bar0.read32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE) & (1 << 31)) == 0 {
+        let v = bar0.read32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE);
+        if v == 0xFFFF_FFFF && crate::gpu::bar0_bus_lost(bar0) {
+            return false;
+        }
+        if (v & (1 << 31)) == 0 {
             idle = true;
             break;
         }
@@ -295,7 +299,11 @@ pub fn invalidate_tlb(bar0: &MmioRegion, pdb_phys: u64, is_sysmem: bool, max_pol
     bar0.write32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE, trigger);
 
     for _ in 0..max_polls {
-        if (bar0.read32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE) & (1 << 31)) == 0 {
+        let v = bar0.read32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE);
+        if v == 0xFFFF_FFFF && crate::gpu::bar0_bus_lost(bar0) {
+            return false;
+        }
+        if (v & (1 << 31)) == 0 {
             return true;
         }
         core::hint::spin_loop();

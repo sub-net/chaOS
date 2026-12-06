@@ -466,6 +466,12 @@ impl ShmLayout {
             .store(odd.wrapping_add(1), Ordering::Release);
     }
 
+    /// Invalidate live sensor channels (`temp_mc`, `power_mw`, `pstate`) after a
+    /// telemetry acquisition failure while preserving static limit/VRAM metadata.
+    pub fn invalidate_gpu_telemetry(&self, power_limit_mw: u32, vram_used_mib: u32) {
+        self.record_gpu_telemetry(0, 0, power_limit_mw, u32::MAX, vram_used_mib);
+    }
+
     /// Read a tear-free telemetry snapshot (bounded seqlock retry).
     pub fn read_gpu_telemetry(&self) -> ShmGpuTelemetry {
         for _ in 0..64 {
@@ -539,6 +545,15 @@ mod tests {
         assert_eq!(t.power_limit_mw, 450_000);
         assert_eq!(t.vram_used_mib, 24_576);
         assert_eq!(t.seq, 1);
+
+        shm.invalidate_gpu_telemetry(450_000, 24_576);
+        let stale = shm.read_gpu_telemetry();
+        assert_eq!(stale.temp_mc, 0);
+        assert_eq!(stale.power_mw, 0);
+        assert_eq!(stale.power_limit_mw, 450_000);
+        assert_eq!(stale.pstate, u32::MAX);
+        assert_eq!(stale.vram_used_mib, 24_576);
+        assert_eq!(stale.seq, 2);
 
         shm.init_guest();
         assert_eq!(shm.read_gpu_telemetry().seq, 0);

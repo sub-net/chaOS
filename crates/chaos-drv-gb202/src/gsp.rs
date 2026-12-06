@@ -364,10 +364,13 @@ pub fn boot_gsp_rm(
     if fw.abi == GspAbiVersion::R620 {
         // R620: `GspStatusQueueInit` — wait for GSP-RM to initialize the 512 KiB status queue header.
         let mut linked = false;
-        for _ in 0..max_polls {
+        for poll_idx in 0..max_polls {
             if msgq.try_link_status_queue(bar0) {
                 linked = true;
                 break;
+            }
+            if (poll_idx & 0xFFF) == 0xFFF && crate::gpu::bar0_bus_lost(bar0) {
+                return Err(GspBootError::BusLost);
             }
             core::hint::spin_loop();
         }
@@ -404,7 +407,7 @@ pub fn boot_gsp_rm(
         );
 
         let resp_slice = rpc_resp_buf.as_mut_slice();
-        for _ in 0..max_polls {
+        for poll_idx in 0..max_polls {
             if let Some(msg) = msgq.try_recv_msg(bar0, resp_slice) {
                 match msg {
                     RxMessage::GmcApi(gmc) => {
@@ -481,6 +484,9 @@ pub fn boot_gsp_rm(
                     }
                 }
             }
+            if (poll_idx & 0xFFF) == 0xFFF && crate::gpu::bar0_bus_lost(bar0) {
+                return Err(GspBootError::BusLost);
+            }
             core::hint::spin_loop();
         }
 
@@ -502,6 +508,9 @@ pub fn boot_gsp_rm(
     let rpc_payload = rpc_resp_buf.as_mut_slice();
     for step in 0..max_polls {
         if step % 4096 == 0 {
+            if step > 0 && crate::gpu::bar0_bus_lost(bar0) {
+                return Err(GspBootError::BusLost);
+            }
             log_init.drain_to(log_sink);
             log_intr.drain_to(log_sink);
             log_rm.drain_to(log_sink);

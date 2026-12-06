@@ -38,7 +38,7 @@ impl GspSession {
         rx_buf: &mut [u8],
         max_polls: u32,
     ) -> Result<RxRpcHeader, GspBootError> {
-        for _ in 0..max_polls {
+        for poll_idx in 0..max_polls {
             if let Some(msg) = self.msgq.try_recv_msg(bar0, rx_buf) {
                 let RxMessage::Rpc(hdr) = msg else {
                     continue;
@@ -61,6 +61,9 @@ impl GspSession {
                     }
                     return Ok(hdr);
                 }
+            }
+            if (poll_idx & 0xFFF) == 0xFFF && crate::gpu::bar0_bus_lost(bar0) {
+                return Err(GspBootError::BusLost);
             }
             core::hint::spin_loop();
         }

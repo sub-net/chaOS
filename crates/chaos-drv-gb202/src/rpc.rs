@@ -144,8 +144,50 @@ const _: () = {
 /// `GSP_SET_SYSTEM_INFO` (`0x48`) wire size (`0x3a8` = 936 bytes).
 pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3A8;
 
-/// System/PCI handoff payload sent via `GSP_SET_SYSTEM_INFO` (`0x48`) before GSP boots.
-#[derive(Debug, Clone, Copy, Default)]
+/// `HYPERVISOR_TYPE` enum values from OpenRM `nv-hypervisor.h` (`nvdriver` `860fe117`).
+///
+/// `0` is `OS_HYPERVISOR_XEN`; bare-metal hosts must send `HYPERVISOR_UNKNOWN` (`4`)
+/// and Proxmox/QEMU VFIO guests send `HYPERVISOR_KVM` (`3`).
+pub const HYPERVISOR_XEN: u32 = 0;
+pub const HYPERVISOR_VMWARE: u32 = 1;
+pub const HYPERVISOR_HYPERV: u32 = 2;
+pub const HYPERVISOR_KVM: u32 = 3;
+pub const HYPERVISOR_UNKNOWN: u32 = 4;
+
+/// `OOR_ARCH` enum (`g_gpu_nvoc.h`): `0` = x86_64, `3` = aarch64, `4` = none.
+pub const OOR_ARCH_X86_64: u8 = 0;
+
+/// PCI host-bridge / chipset `BUSINFO` (`g_chipset_nvoc.h`, 10 bytes packed on R580).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciBusInfo {
+    pub device_id: u16,
+    pub vendor_id: u16,
+    pub subdevice_id: u16,
+    pub subvendor_id: u16,
+    pub revision_id: u8,
+}
+
+impl PciBusInfo {
+    #[inline]
+    fn write_r580(&self, out: &mut [u8], off: usize) {
+        out[off..off + 2].copy_from_slice(&self.device_id.to_le_bytes());
+        out[off + 2..off + 4].copy_from_slice(&self.vendor_id.to_le_bytes());
+        out[off + 4..off + 6].copy_from_slice(&self.subdevice_id.to_le_bytes());
+        out[off + 6..off + 8].copy_from_slice(&self.subvendor_id.to_le_bytes());
+        out[off + 8] = self.revision_id;
+    }
+
+    #[inline]
+    const fn pack_nvkv_u64(&self) -> u64 {
+        (self.device_id as u64)
+            | ((self.vendor_id as u64) << 16)
+            | ((self.subdevice_id as u64) << 32)
+            | ((self.subvendor_id as u64) << 48)
+    }
+}
+
+/// System/PCI handoff payload sent via `GSP_SET_SYSTEM_INFO` (`0x48`) or R620 `NVKV`.
+#[derive(Debug, Clone, Copy)]
 pub struct GspSystemInfo {
     pub gpu_phys_addr: u64,
     pub gpu_phys_fb_addr: u64,
@@ -158,11 +200,58 @@ pub struct GspSystemInfo {
     pub pci_vendor_device_id: u32,
     pub pci_sub_id: u32,
     pub pci_rev_id: u32,
+    pub oor_arch: u8,
+    pub behind_bridge: bool,
+    pub flr_supported: bool,
+    pub bar0_64b: bool,
+    pub upstream_l0s_unsupported: bool,
+    pub upstream_l1_unsupported: bool,
+    pub upstream_address_valid: bool,
+    pub fhb_bus_info: PciBusInfo,
+    pub chipset_id_info: PciBusInfo,
+    pub hypervisor_type: u32,
     pub is_passthru: bool,
     pub chip_flags: u32,
     pub pci_domain: u16,
+    pub link_cap: u32,
+    pub host_page_size: u64,
     pub gsp_log_timestamp_freq: u64,
     pub os_wall_clock_ns: u64,
+}
+
+impl Default for GspSystemInfo {
+    fn default() -> Self {
+        Self {
+            gpu_phys_addr: 0,
+            gpu_phys_fb_addr: 0,
+            gpu_phys_inst_addr: 0,
+            gpu_phys_io_addr: 0,
+            nv_domain_bus_device_func: 0,
+            pcie_config_bdf: 0,
+            os_tick_freq: 1_000_000_000,
+            max_user_va: 1u64 << 56,
+            pci_vendor_device_id: 0,
+            pci_sub_id: 0,
+            pci_rev_id: 0xA1,
+            oor_arch: OOR_ARCH_X86_64,
+            behind_bridge: false,
+            flr_supported: true,
+            bar0_64b: true,
+            upstream_l0s_unsupported: false,
+            upstream_l1_unsupported: false,
+            upstream_address_valid: false,
+            fhb_bus_info: PciBusInfo::default(),
+            chipset_id_info: PciBusInfo::default(),
+            hypervisor_type: HYPERVISOR_UNKNOWN,
+            is_passthru: false,
+            chip_flags: 0,
+            pci_domain: 0,
+            link_cap: 0,
+            host_page_size: 4096,
+            gsp_log_timestamp_freq: 1_000_000_000,
+            os_wall_clock_ns: 0,
+        }
+    }
 }
 
 impl GspSystemInfo {
@@ -182,20 +271,40 @@ impl GspSystemInfo {
         Self {
             gpu_phys_addr: bar0_phys,
             gpu_phys_fb_addr: bar1_phys,
-            gpu_phys_inst_addr: 0,
-            gpu_phys_io_addr: 0,
             nv_domain_bus_device_func: bdf,
             pcie_config_bdf: bdf,
-            os_tick_freq: 1_000_000_000,
-            max_user_va: 1u64 << 56,
             pci_vendor_device_id: (vendor_id as u32) | ((device_id as u32) << 16),
-            pci_sub_id: 0,
-            pci_rev_id: 0xA1,
+            behind_bridge: bus != 0,
+            hypervisor_type: if is_passthru {
+                HYPERVISOR_KVM
+            } else {
+                HYPERVISOR_UNKNOWN
+            },
             is_passthru,
-            chip_flags: 0,
-            pci_domain: 0,
-            gsp_log_timestamp_freq: 1_000_000_000,
-            os_wall_clock_ns: 0,
+            ..Self::default()
+        }
+    }
+
+    /// Populate `fhb_bus_info` from PCI `00:00.0` (first host bridge) via ECAM.
+    pub fn populate_host_bridge(&mut self, ecam: &chaos_pci::Ecam) {
+        if ecam.start_bus() != 0 {
+            return;
+        }
+        let fhb_addr = chaos_pci::pci::PciAddr {
+            bus: 0,
+            dev: 0,
+            func: 0,
+        };
+        if let Some(dev) = ecam.read_device(fhb_addr) {
+            let sub = ecam.read32(fhb_addr, 0x2C);
+            let rev = ecam.read8(fhb_addr, 0x08);
+            self.fhb_bus_info = PciBusInfo {
+                device_id: dev.device_id,
+                vendor_id: dev.vendor_id,
+                subvendor_id: (sub & 0xFFFF) as u16,
+                subdevice_id: (sub >> 16) as u16,
+                revision_id: rev,
+            };
         }
     }
 
@@ -230,11 +339,22 @@ impl GspSystemInfo {
         wr32(out, 0x58, self.pci_vendor_device_id);
         wr32(out, 0x5C, self.pci_sub_id);
         wr32(out, 0x60, self.pci_rev_id);
-        out[0x68] = u8::from(self.is_passthru);
-        wr32(out, 0x344, self.chip_flags);
+        out[0x68] = self.oor_arch;
+        wr64(out, 0x70, 1); // PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE
+        out[0x7C] = u8::from(self.behind_bridge);
+        out[0x7D] = u8::from(self.flr_supported);
+        out[0x7E] = u8::from(self.bar0_64b);
+        out[0x84] = u8::from(self.upstream_l0s_unsupported);
+        out[0x85] = u8::from(self.upstream_l1_unsupported);
+        out[0x89] = u8::from(self.upstream_address_valid);
+        self.fhb_bus_info.write_r580(out, 0x8A);
+        self.chipset_id_info.write_r580(out, 0x94);
+        wr32(out, 0x344, self.hypervisor_type);
         out[0x348..0x34A].copy_from_slice(&self.pci_domain.to_le_bytes());
+        out[0x34A] = u8::from(self.is_passthru);
         wr64(out, 0x350, self.gsp_log_timestamp_freq);
-        wr64(out, 0x398, self.os_wall_clock_ns);
+        wr32(out, 0x384, self.link_cap);
+        wr64(out, 0x398, self.host_page_size);
         Some(GSP_SET_SYSTEM_INFO_BYTES)
     }
 
@@ -263,22 +383,34 @@ impl GspSystemInfo {
         w.push_seq32(0x0010, &[0, 0])?;
         // L1SS / PCIe power / link cap / atomics
         w.push_imm32(0x0031, 0)?;
-        w.push_seq32(0x0050, &[0, 0, 0])?;
+        w.push_seq32(0x0050, &[0, 0, self.link_cap])?;
         w.push_seq64(0x1030, &[0])?;
         w.push_imm32(0x0020, 0)?;
         // CONSOLE_MEM_SIZE (0x1031), MAX_USER_VA (0x1032)
         w.push_seq64(0x1031, &[0, self.max_user_va])?;
         // CL_FLAGS (0x1033), FHB_BUSINFO (0x1090), CHIPSET_BUSINFO (0x1091), REV_IDs, CHIPSET
-        w.push_seq64(0x1033, &[0])?;
-        w.push_seq64(0x1090, &[0, 0])?;
-        w.push_seq32(0x0090, &[0, 0])?;
+        w.push_seq64(0x1033, &[1])?;
+        w.push_seq64(
+            0x1090,
+            &[
+                self.fhb_bus_info.pack_nvkv_u64(),
+                self.chipset_id_info.pack_nvkv_u64(),
+            ],
+        )?;
+        w.push_seq32(
+            0x0090,
+            &[
+                self.fhb_bus_info.revision_id as u32,
+                self.chipset_id_info.revision_id as u32,
+            ],
+        )?;
         w.push_imm32(0x0030, 0)?;
-        // HOST_PAGE_SIZE (0x0078) = 4096
-        w.push_imm32(0x0078, 4096)?;
+        // HOST_PAGE_SIZE (0x0078)
+        w.push_imm32(0x0078, self.host_page_size as u32)?;
         // Default timeouts (0x00A0..0x00A2): VGPU, GRAPHICS, COMPUTE (4_000_000 us)
         w.push_seq32(0x00A0, &[4_000_000, 4_000_000, 4_000_000])?;
-        // HYPERVISOR_TYPE (0x0040) = 0 (NONE/KVM), VIRTUAL_CONFIG_BITS (0x0041) = 0
-        w.push_seq32(0x0040, &[0, 0])?;
+        // HYPERVISOR_TYPE (0x0040): 3 = KVM, 4 = UNKNOWN (never 0 = XEN); VIRTUAL_CONFIG_BITS (0x0041)
+        w.push_seq32(0x0040, &[self.hypervisor_type, 0])?;
         // VF info (0x0080..0x0081, 0x1050..0x1052)
         w.push_seq32(0x0080, &[0, 0])?;
         w.push_seq64(0x1050, &[0, 0, 0])?;
@@ -287,7 +419,22 @@ impl GspSystemInfo {
         // GRID_BUILD_CSP (0x0060)
         w.push_imm32(0x0060, 0)?;
         // Flags: PCIE_FLAGS (0x1000), PLATFORM_FLAGS (0x1001), FEATURE_FLAGS (0x1002), VF_FLAGS (0x1003)
-        let pcie_flags = (1u64 << 1) | (1u64 << 2); // FLR_SUPPORTED | 64B_BAR0_SUPPORTED
+        let mut pcie_flags = 0u64;
+        if self.behind_bridge {
+            pcie_flags |= 1 << 0;
+        }
+        if self.flr_supported {
+            pcie_flags |= 1 << 1;
+        }
+        if self.bar0_64b {
+            pcie_flags |= 1 << 2;
+        }
+        if self.upstream_l0s_unsupported {
+            pcie_flags |= 1 << 4;
+        }
+        if self.upstream_l1_unsupported {
+            pcie_flags |= 1 << 5;
+        }
         let platform_flags = if self.is_passthru { 1u64 << 1 } else { 0 };
         let feature_flags = 1u64 << 8; // DEFAULT_CHANNEL_INTERLEAVED_SCHED
         w.push_seq64(0x1000, &[pcie_flags, platform_flags, feature_flags, 0])?;
@@ -599,8 +746,18 @@ mod tests {
         assert_eq!(u64::from_le_bytes(wire[0..8].try_into().unwrap()), 0xFB00_0000);
         assert_eq!(u64::from_le_bytes(wire[0x20..0x28].try_into().unwrap()), (3u64 << 16) | 0x0100);
         assert_eq!(u32::from_le_bytes(wire[0x58..0x5C].try_into().unwrap()), 0x2B85_10DE);
-        assert_eq!(wire[0x68], 1);
+        assert_eq!(wire[0x68], OOR_ARCH_X86_64);
+        assert_eq!(wire[0x7C], 1); // behind_bridge (bus=1)
+        assert_eq!(u32::from_le_bytes(wire[0x344..0x348].try_into().unwrap()), HYPERVISOR_KVM);
         assert_eq!(u16::from_le_bytes(wire[0x348..0x34A].try_into().unwrap()), 3);
+        assert_eq!(wire[0x34A], 1); // bIsPassthru
+        assert_eq!(u64::from_le_bytes(wire[0x398..0x3A0].try_into().unwrap()), 4096);
+
+        // Bare-metal default must encode HYPERVISOR_UNKNOWN (4), never HYPERVISOR_XEN (0).
+        let mut bm = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        GspSystemInfo::default().encode(&mut bm).unwrap();
+        assert_eq!(u32::from_le_bytes(bm[0x344..0x348].try_into().unwrap()), HYPERVISOR_UNKNOWN);
+        assert_eq!(bm[0x34A], 0);
 
         let mut reg = [0u8; 256];
         let n = encode_packed_registry_dwords(&[("RMDynBar1P2PEnable", 1)], &mut reg).unwrap();
