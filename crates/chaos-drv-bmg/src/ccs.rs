@@ -136,6 +136,26 @@ pub const fn encode_xe2_slm_size(bytes: u32) -> u8 {
     }
 }
 
+/// Encode SLM byte size to Xe2 `INTERFACE_DESCRIPTOR_DATA.Preferred SLM Allocation Size` (`dw7[3:0]`).
+/// Required on Xe2 (`xe2.xml` `PREF_SLM_ALLOCATION_SIZE`): must be >= requested SLM size whenever
+/// `Shared Local Memory Size > 0`, otherwise the thread dispatcher stalls waiting for 0 KiB SLM.
+#[inline]
+pub const fn encode_xe2_pref_slm_size(bytes: u32) -> u8 {
+    if bytes == 0 {
+        0 // SLM_ENCODES_0K
+    } else if bytes <= 16_384 {
+        1 // SLM_ENCODES_16K
+    } else if bytes <= 32_768 {
+        2 // SLM_ENCODES_32K
+    } else if bytes <= 65_536 {
+        3 // SLM_ENCODES_64K
+    } else if bytes <= 98_304 {
+        4 // SLM_ENCODES_96K
+    } else {
+        5 // SLM_ENCODES_128K
+    }
+}
+
 /// Extracted `.text.<kernel>` Xe2 ISA slice from an `ocloc`-compiled ZEBin ELF64 blob.
 #[derive(Debug, Clone, Copy)]
 pub struct ZebinKernel<'a> {
@@ -281,6 +301,7 @@ pub struct ComputeDispatchDesc {
     pub systolic: bool,
     pub l1_uncached: bool,
     pub slm_size_enc: u8,
+    pub pref_slm_size_enc: u8,
     pub num_barriers_enc: u8,
     pub threads_per_tg: u16,
     pub max_threads: u16,
@@ -408,7 +429,7 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(0); // idd[4]
     push(idd_dw5); // idd[5]: Barriers, TG Dispatch Size, SLM Size, Threads/TG
     push(0); // idd[6]
-    push(0); // idd[7]
+    push(desc.pref_slm_size_enc as u32 & 0xF); // idd[7]: Preferred SLM Allocation Size [3:0]
     // cmd[27..31] = body.dw26..30: POSTSYNC_DATA (5 dwords, No Write — fence via PIPE_CONTROL)
     for _ in 0..5 {
         push(0);
@@ -756,6 +777,7 @@ impl CcsRuntime {
                 systolic: loaded.cfg.systolic,
                 l1_uncached: loaded.cfg.l1_uncached,
                 slm_size_enc: encode_xe2_slm_size(loaded.cfg.slm_bytes),
+                pref_slm_size_enc: encode_xe2_pref_slm_size(loaded.cfg.slm_bytes),
                 num_barriers_enc: loaded.cfg.num_barriers_enc,
                 threads_per_tg: loaded.cfg.threads_per_tg,
                 max_threads: loaded.cfg.max_threads,
@@ -904,6 +926,7 @@ pub fn selftest_ccs_vecadd(
                 systolic: false,
                 l1_uncached: true,
                 slm_size_enc: 0,
+                pref_slm_size_enc: 0,
                 num_barriers_enc: 0,
                 threads_per_tg: 1,
                 max_threads: 63,
@@ -1014,6 +1037,7 @@ mod tests {
                 systolic: true,
                 l1_uncached: false,
                 slm_size_enc: encode_xe2_slm_size(2304),
+                pref_slm_size_enc: encode_xe2_pref_slm_size(2304),
                 num_barriers_enc: 1,
                 threads_per_tg: 2,
                 max_threads: 2047,
@@ -1044,6 +1068,7 @@ mod tests {
         assert_eq!(buf[33 + 8], 16);
         assert_eq!(buf[33 + 19], 0x1_0000); // Kernel Start Pointer
         assert_eq!(buf[33 + 24], (1 << 28) | (2 << 26) | (3 << 16) | 2); // B1, TG2, 4K SLM, 2 threads
+        assert_eq!(buf[33 + 26], 1); // Preferred SLM Allocation Size = 16K
         assert_eq!(buf[33 + 36], 0x1000);
         assert_eq!(buf[33 + 38], 0x2000);
         assert_eq!(buf[79], MI_BATCH_BUFFER_END);
