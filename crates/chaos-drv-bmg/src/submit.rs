@@ -334,7 +334,6 @@ pub unsafe fn selftest_bcs_gpu_exec(
     clflush_range(fence_buf.ptr(), fence_buf.len());
     ppgtt
         .map_sysmem_4k(
-            dma,
             GPU_VA_FENCE_PAGE,
             fence_buf.phys(),
             PAGE_SIZE,
@@ -391,10 +390,10 @@ pub unsafe fn selftest_bcs_gpu_exec(
     // 4. If BAR2 VRAM is available and covers VRAM_BLT_DST_OFF + 4096, run XY_FAST_COPY_BLT!
     if bar2_addr != 0 && VRAM_BLT_DST_OFF + PAGE_SIZE as u64 <= bar2_size {
         ppgtt
-            .map_vram_4k(dma, GPU_VA_VRAM_SRC, VRAM_BLT_SRC_OFF, PAGE_SIZE, PAT_IDX_VRAM_UC)
+            .map_vram_4k(GPU_VA_VRAM_SRC, VRAM_BLT_SRC_OFF, PAGE_SIZE, PAT_IDX_VRAM_UC)
             .map_err(SubmitError::Ppgtt)?;
         ppgtt
-            .map_vram_4k(dma, GPU_VA_VRAM_DST, VRAM_BLT_DST_OFF, PAGE_SIZE, PAT_IDX_VRAM_UC)
+            .map_vram_4k(GPU_VA_VRAM_DST, VRAM_BLT_DST_OFF, PAGE_SIZE, PAT_IDX_VRAM_UC)
             .map_err(SubmitError::Ppgtt)?;
 
         let src_cpu = (bar2_addr + VRAM_BLT_SRC_OFF) as usize as *mut u64;

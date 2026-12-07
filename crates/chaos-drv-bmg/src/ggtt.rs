@@ -138,7 +138,7 @@ pub fn init_xe2_pat_and_mocs(bar0: &MmioRegion) {
     for (idx, val) in pats {
         bar0.write32(XE2_PAT_INDEX_0 + idx * 4, val);
     }
-    bar0.write32(XE2_PAT_PTA, XE2_PAT_UC_COH1);
+    bar0.write32(XE2_PAT_PTA, XE2_PAT_UC_COH0);
     bar0.write32(XE2_PAT_ATS, XE2_PAT_WB_COH2);
 
     // Program Global MOCS[0..16] matching Linux drm/xe `xe2_mocs_table`.

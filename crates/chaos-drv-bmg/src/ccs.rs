@@ -385,7 +385,7 @@ pub fn selftest_ccs_vecadd(
     ] {
         clflush_range(buf.ptr(), buf.len());
         ppgtt
-            .map_sysmem_4k(dma, va, buf.phys(), PAGE_SIZE, PAT_IDX_SYSMEM_UC_COH1)
+            .map_sysmem_4k(va, buf.phys(), PAGE_SIZE, PAT_IDX_SYSMEM_UC_COH1)
             .map_err(CcsError::Ppgtt)?;
     }
 

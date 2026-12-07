@@ -956,7 +956,7 @@ pub fn parse_hwconfig_blob(raw: &[u8]) -> HwConfigInfo {
         let val = rd(i);
         info.entry_count = info.entry_count.saturating_add(1);
         if len_dw == 1 {
-            // Standard Intel hwconfig attribute keys (`intel_hwconfig_types.h` / `xe_guc_hwconfig.c`).
+            // Standard Intel hwconfig attribute keys (`intel_hwconfig_types.h`).
             match key {
                 1 => info.max_slices = val,
                 2 | 70 => {
@@ -969,11 +969,11 @@ pub fn parse_hwconfig_blob(raw: &[u8]) -> HwConfigInfo {
                         info.max_eu_per_dss = val;
                     }
                 }
-                16 => info.max_rcs = val,
-                17 => info.max_ccs = val,
-                20 => info.max_bcs = val,
-                21 => info.l3_cache_kb = val,
-                47 => info.threads_per_eu = val,
+                6 => info.l3_cache_kb = val,
+                15 => info.threads_per_eu = val,
+                23 => info.max_rcs = val,
+                24 => info.max_ccs = val,
+                27 => info.max_bcs = val,
                 _ => {}
             }
         }
@@ -1104,8 +1104,8 @@ mod tests {
             1, 1, 8, // max_slices = 8
             2, 1, 32, // max_subslices = 32
             3, 1, 8, // max_eu_per_dss = 8
-            17, 1, 4, // max_ccs = 4
-            20, 1, 2, // max_bcs = 2
+            24, 1, 4, // max_ccs = 4
+            27, 1, 2, // max_bcs = 2
         ];
         let mut bytes = [0u8; 60];
         for (i, w) in words.iter().enumerate() {
