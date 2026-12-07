@@ -103,9 +103,10 @@ const VA_GR_SEM: u64 = CLIENT_VA_BASE + 0x0003_0000;
 const VA_CE_GPFIFO: u64 = CLIENT_VA_BASE + 0x0004_0000;
 const VA_CE_PB: u64 = CLIENT_VA_BASE + 0x0005_0000;
 const VA_CE_SEM: u64 = CLIENT_VA_BASE + 0x0006_0000;
-const VA_CE_BOUNCE: u64 = CLIENT_VA_BASE + 0x0080_0000; // 8 MiB (2 MiB aligned)
+const VA_CE_BOUNCE_0: u64 = CLIENT_VA_BASE + 0x0080_0000; // 8 MiB (2 MiB aligned)
 const VA_VRAM_QMD_RING: u64 = CLIENT_VA_BASE + 0x0100_0000; // 8 MiB in GDDR7 VRAM (2 MiB aligned)
 const VA_VRAM_CB0_RING: u64 = CLIENT_VA_BASE + 0x0180_0000; // 16 MiB in GDDR7 VRAM (2 MiB aligned)
+const VA_CE_BOUNCE_1: u64 = CLIENT_VA_BASE + 0x0280_0000; // 8 MiB (2 MiB aligned)
 
 /// Persistent Ring-0 Blackwell (`GB202`) compute + async Copy Engine runtime.
 pub struct BlackwellRuntime {
@@ -243,7 +244,10 @@ impl BlackwellRuntime {
         let ce_sem = dma
             .alloc_zeroed(PAGE_SIZE, PAGE_SIZE)
             .map_err(|_| ExecError::DmaOutOfMemory)?;
-        let ce_bounce = dma
+        let ce_bounce_0 = dma
+            .alloc_zeroed(CE_BOUNCE_BYTES, PAGE_2M as usize)
+            .map_err(|_| ExecError::DmaOutOfMemory)?;
+        let ce_bounce_1 = dma
             .alloc_zeroed(CE_BOUNCE_BYTES, PAGE_2M as usize)
             .map_err(|_| ExecError::DmaOutOfMemory)?;
 
@@ -261,7 +265,8 @@ impl BlackwellRuntime {
         map_range_4k(&vram, &mut valloc, pd4, VA_CE_GPFIFO, ce_gpfifo.phys(), GPFIFO_BYTES as u64, false, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_CE_PB, ce_pb.phys(), PAGE_SIZE as u64, false, false, false)?;
         map_range_4k(&vram, &mut valloc, pd4, VA_CE_SEM, ce_sem.phys(), PAGE_SIZE as u64, false, false, false)?;
-        map_range_2m(&vram, &mut valloc, pd4, VA_CE_BOUNCE, ce_bounce.phys(), CE_BOUNCE_BYTES as u64, false, false, false)?;
+        map_range_2m(&vram, &mut valloc, pd4, VA_CE_BOUNCE_0, ce_bounce_0.phys(), CE_BOUNCE_BYTES as u64, false, false, false)?;
+        map_range_2m(&vram, &mut valloc, pd4, VA_CE_BOUNCE_1, ce_bounce_1.phys(), CE_BOUNCE_BYTES as u64, false, false, false)?;
 
         // 5. Create GR0 TSG + Channel (`0xCA6F`) + Promote Context + Compute (`0xCEC0`).
         let gr_tsg_params = TsgAllocParams {
@@ -411,11 +416,11 @@ impl BlackwellRuntime {
             gpfifo: ce_gpfifo,
             pb: ce_pb,
             sem: ce_sem,
-            bounce: ce_bounce,
+            bounce: [ce_bounce_0, ce_bounce_1],
             mthd: ce_mthd,
             va_pb: VA_CE_PB,
             va_sem: VA_CE_SEM,
-            va_bounce: VA_CE_BOUNCE,
+            va_bounce: [VA_CE_BOUNCE_0, VA_CE_BOUNCE_1],
         });
 
         let mut rt = Self {
@@ -606,6 +611,33 @@ impl BlackwellRuntime {
         src: &[u8],
     ) -> Result<(), ExecError> {
         self.ce.upload_vram_dma(bar0, bar1, dst_gpu_va, src)
+    }
+
+    /// Coalesce multiple `(dst_gpu_va, src)` host->VRAM uploads into one CE submission & doorbell.
+    pub fn upload_vram_dma_batch(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        ops: &[(u64, &[u8])],
+    ) -> Result<(), ExecError> {
+        self.ce.upload_vram_dma_batch(bar0, bar1, ops)
+    }
+
+    /// Submit one `<= CE_BOUNCE_BYTES` upload on ping-pong bounce slot `slot & 1` asynchronously.
+    pub fn submit_upload_vram_dma_async(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot: usize,
+        dst_gpu_va: u64,
+        src: &[u8],
+    ) -> Result<u64, ExecError> {
+        self.ce.submit_upload_vram_dma_async(bar0, bar1, slot, dst_gpu_va, src)
+    }
+
+    /// Wait for all in-flight asynchronous Copy Engine uploads to finish.
+    pub fn flush_ce(&mut self) -> Result<(), ExecError> {
+        self.ce.flush_ce()
     }
 
     /// Download `dst.len()` bytes from GDDR7 VRAM at `src_gpu_va` into host RAM using async CE DMA.
