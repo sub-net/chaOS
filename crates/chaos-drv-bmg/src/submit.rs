@@ -48,9 +48,12 @@ pub const XY_FAST_COPY_BLT_CMD: u32 = (2 << 29) | (0x42 << 22) | 8;
 pub const XY_FAST_COPY_BLT_DEPTH_32: u32 = 3 << 24;
 pub const XE2_XY_FAST_COPY_BLT_MOCS_SHIFT: u32 = 20;
 
-/// `GFX_OP_PIPE_CONTROL` (6 dwords -> len = 4).
+/// `GFX_OP_PIPE_CONTROL` (6 dwords -> len = 4, `xe2.xml`).
 pub const PIPE_CONTROL_DW0: u32 = (3 << 29) | (3 << 27) | (2 << 24) | (6 - 2);
 pub const PIPE_CONTROL_HDC_PIPELINE_FLUSH: u32 = 1 << 9;
+pub const PIPE_CONTROL_L3_RO_CACHE_INVALIDATE: u32 = 1 << 10;
+pub const PIPE_CONTROL_UNTYPED_DATAPORT_FLUSH: u32 = 1 << 11;
+pub const PIPE_CONTROL_FLUSH_LLC: u32 = 1 << 26;
 pub const PIPE_CONTROL_CS_STALL: u32 = 1 << 20;
 pub const PIPE_CONTROL_TLB_INVALIDATE: u32 = 1 << 18;
 pub const PIPE_CONTROL_QW_WRITE: u32 = 1 << 14;

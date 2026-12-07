@@ -242,7 +242,8 @@ impl Xe2Lrc {
             | LRC_PRIVILEGE
     }
 
-    /// Append command dwords to the 4 KiB circular ring buffer.
+    /// Append command dwords to the 4 KiB circular ring buffer without splitting a command
+    /// across the end-of-ring wrap boundary (`MI_NOOP`-pads to offset 0 when needed).
     pub fn emit_dwords(&mut self, dwords: &[u32]) -> Result<(), LrcError> {
         let bytes = dwords.len().checked_mul(4).ok_or(LrcError::RingFull)?;
         if bytes >= LRC_RING_BYTES {
@@ -251,6 +252,16 @@ impl Xe2Lrc {
         let ring_ptr = self.ring_buf.ptr() as *mut u32;
         let ring_dwords = (LRC_RING_BYTES / 4) as u32;
         let mut dw_idx = (self.ring_tail_bytes / 4) % ring_dwords;
+        // Pad with MI_NOOP to ring end so multi-dword commands never straddle the wrap boundary.
+        if (dw_idx as usize) + dwords.len() > ring_dwords as usize {
+            while dw_idx < ring_dwords {
+                unsafe {
+                    core::ptr::write_volatile(ring_ptr.add(dw_idx as usize), MI_NOOP);
+                }
+                dw_idx += 1;
+            }
+            dw_idx = 0;
+        }
         for &w in dwords {
             unsafe {
                 core::ptr::write_volatile(ring_ptr.add(dw_idx as usize), w);
@@ -276,10 +287,11 @@ impl Xe2Lrc {
         unsafe {
             let hwctx = self.lrc_buf.ptr().add(LRC_PPHWSP_BYTES) as *mut u32;
             core::ptr::write_volatile(hwctx.add(CTX_RING_TAIL), tail);
+            clflush_range(hwctx.add(CTX_RING_TAIL) as *const u8, 64);
             let ind = self.lrc_buf.ptr().add(self.indirect_ring_off) as *mut u32;
             core::ptr::write_volatile(ind.add(INDIRECT_CTX_RING_TAIL), tail);
+            clflush_range(ind.add(INDIRECT_CTX_RING_TAIL) as *const u8, 64);
         }
-        clflush_range(self.lrc_buf.ptr(), self.lrc_buf.len());
     }
 
     /// Read saved `RING_HEAD` from the Indirect Ring State page.
@@ -450,5 +462,46 @@ mod tests {
         assert_eq!(ind[INDIRECT_CTX_RING_START], 0x0400_1000);
         assert_eq!(ind[INDIRECT_CTX_RING_CTL], RING_VALID);
         assert_eq!(ind[0x30], MI_BATCH_BUFFER_END | 1);
+    }
+
+    #[test]
+    fn xe2_lrc_ring_wraparound_no_straddle() {
+        extern crate alloc;
+        use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+        let layout = Layout::from_size_align(LRC_RING_BYTES, PAGE_SIZE).unwrap();
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ring = unsafe { core::slice::from_raw_parts_mut(raw as *mut u32, LRC_RING_BYTES / 4) };
+        let ring_dwords = (LRC_RING_BYTES / 4) as u32;
+        let mut tail_bytes: u32 = 8; // after initial MI_ARB_ON_OFF + MI_NOOP
+        let cmd = [0x1880_0101u32, 0x1000, 0x4, MI_NOOP];
+
+        let mut wraps = 0u32;
+        for _ in 0..300 {
+            let prev = tail_bytes;
+            let mut dw_idx = (tail_bytes / 4) % ring_dwords;
+            if (dw_idx as usize) + cmd.len() > ring_dwords as usize {
+                while dw_idx < ring_dwords {
+                    ring[dw_idx as usize] = MI_NOOP;
+                    dw_idx += 1;
+                }
+                dw_idx = 0;
+            }
+            for &w in &cmd {
+                ring[dw_idx as usize] = w;
+                dw_idx = (dw_idx + 1) % ring_dwords;
+            }
+            tail_bytes = dw_idx * 4;
+            assert!(tail_bytes < LRC_RING_BYTES as u32);
+            assert_eq!(tail_bytes & 7, 0);
+            if tail_bytes < prev {
+                wraps += 1;
+                // When wrapping from 0xFF8, last 2 dwords must be MI_NOOP and cmd starts at 0.
+                assert_eq!(ring[ring_dwords as usize - 2], MI_NOOP);
+                assert_eq!(ring[ring_dwords as usize - 1], MI_NOOP);
+                assert_eq!(ring[0], cmd[0]);
+            }
+        }
+        assert!(wraps >= 1);
+        unsafe { dealloc(raw, layout) };
     }
 }

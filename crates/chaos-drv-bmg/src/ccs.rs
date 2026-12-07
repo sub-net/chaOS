@@ -1,24 +1,26 @@
-//! Clean-room Intel Battlemage (Xe2-HPG) Compute Command Streamer (CCS0) dispatch pipeline
-//! and ZEBin ELF64 kernel loader (`PIPELINE_SELECT`, `STATE_BASE_ADDRESS`, `STATE_COMPUTE_MODE`,
-//! `CFE_STATE`, `COMPUTE_WALKER`, `INTERFACE_DESCRIPTOR_DATA`, `PIPE_CONTROL`).
+//! Clean-room Intel Battlemage (Xe2-HPG) Compute Command Streamer (CCS0) dispatch pipeline,
+//! ZEBin ELF64 kernel loader, and reusable multi-kernel VRAM compute runtime (`PIPELINE_SELECT`,
+//! `STATE_BASE_ADDRESS`, `STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER`,
+//! `INTERFACE_DESCRIPTOR_DATA`, `PIPE_CONTROL`).
 //!
 //! Command bit layouts follow Mesa's MIT-licensed `src/intel/genxml/xe2.xml` and `gen125.xml`.
 
 use core::fmt::Write;
 
-use chaos_dma::{DmaAllocator, DmaError, PAGE_SIZE};
+use chaos_dma::{DmaAllocator, DmaBuf, DmaError, PAGE_SIZE};
 use chaos_pci::MmioRegion;
 
 use crate::ctb::GucCtb;
-use crate::ggtt::{PAT_IDX_SYSMEM_UC_COH1, clflush_range};
+use crate::ggtt::{PAT_IDX_SYSMEM_UC_COH1, PAT_IDX_VRAM_UC, PAT_IDX_VRAM_WB, clflush_range};
 use crate::lrc::{LrcError, MI_BATCH_BUFFER_END, MI_NOOP, Xe2Lrc};
 use crate::ppgtt::{Ppgtt, PpgttError};
 use crate::submit::{
     PIPE_CONTROL_CS_STALL, PIPE_CONTROL_DC_FLUSH_ENABLE, PIPE_CONTROL_DW0,
-    PIPE_CONTROL_FLUSH_ENABLE, PIPE_CONTROL_HDC_PIPELINE_FLUSH,
-    PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE, PIPE_CONTROL_QW_WRITE,
-    PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH, PIPE_CONTROL_STATE_CACHE_INVALIDATE,
-    PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE, PIPE_CONTROL_TLB_INVALIDATE, SubmitError,
+    PIPE_CONTROL_FLUSH_ENABLE, PIPE_CONTROL_FLUSH_LLC, PIPE_CONTROL_HDC_PIPELINE_FLUSH,
+    PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE, PIPE_CONTROL_L3_RO_CACHE_INVALIDATE,
+    PIPE_CONTROL_QW_WRITE, PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH,
+    PIPE_CONTROL_STATE_CACHE_INVALIDATE, PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE,
+    PIPE_CONTROL_TLB_INVALIDATE, PIPE_CONTROL_UNTYPED_DATAPORT_FLUSH, SubmitError,
     emit_mi_batch_buffer_start, read_engine_ring_regs, register_context, schedule_context,
     wait_fence_eq,
 };
@@ -32,8 +34,10 @@ pub const STATE_BASE_ADDRESS_DW0: u32 = (3 << 29) | (0 << 27) | (1 << 24) | (1 <
 pub const STATE_COMPUTE_MODE_DW0: u32 = (3 << 29) | (0 << 27) | (1 << 24) | (5 << 16) | (3 - 2);
 pub const CFE_STATE_DW0: u32 = (3 << 29) | (2 << 27) | (2 << 24) | (0 << 18) | (6 - 2);
 pub const COMPUTE_WALKER_DW0: u32 = (3 << 29) | (2 << 27) | (2 << 24) | (2 << 18) | (40 - 2);
+/// `COMPUTE_WALKER` DW0 bit 14: `Systolic Mode Enable` (required for Xe2 XMX `dpas`).
+pub const COMPUTE_WALKER_SYSTOLIC_ENABLE: u32 = 1 << 14;
 
-/// Fixed PPGTT GPU virtual addresses for the CCS0 compute selftest arena.
+/// Fixed PPGTT GPU virtual addresses for the standalone `selftest_ccs_vecadd` arena.
 pub const GPU_VA_CCS_BATCH: u64 = 0x0000_0003_0000_0000;
 pub const GPU_VA_CCS_ISA: u64 = 0x0000_0003_0010_0000;
 pub const GPU_VA_CCS_INDIRECT: u64 = 0x0000_0003_0020_0000;
@@ -42,13 +46,34 @@ pub const GPU_VA_CCS_DATA_B: u64 = 0x0000_0003_0040_0000;
 pub const GPU_VA_CCS_DATA_OUT: u64 = 0x0000_0003_0050_0000;
 pub const GPU_VA_CCS_FENCE: u64 = 0x0000_0003_0060_0000;
 
+/// Fixed PPGTT GPU virtual addresses for the reusable multi-kernel `CcsRuntime`.
+pub const GPU_VA_CCS_RT_BATCH: u64 = 0x0000_0004_0000_0000;
+pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0001_0000;
+pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0002_0000;
+pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0010_0000;
+pub const GPU_VA_CCS_RT_ARENA_BASE: u64 = 0x0000_0004_0100_0000;
+
+/// BAR2 VRAM layout for the reusable `CcsRuntime` (starts at 16 MiB into GDDR6).
+pub const VRAM_CCS_ISA_BASE: u64 = 0x0100_0000;
+pub const VRAM_CCS_ARENA_BASE: u64 = 0x0110_0000;
+/// Number of distinct kernel ISA slots in `CcsRuntime` (each 64 KiB = 512 KiB total).
+pub const MAX_KERNEL_SLOTS: usize = 8;
+pub const KERNEL_SLOT_STRIDE: usize = 64 * 1024;
+/// Size of the reusable uncached BAR2 VRAM compute RPC arena (512 KiB).
+pub const CCS_ARENA_BYTES: usize = 512 * 1024;
+
 /// Completion fence magic written by CCS0 `PIPE_CONTROL` after `COMPUTE_WALKER` finishes.
 pub const CCS_VECADD_FENCE_MAGIC: u64 = 0xB70C_CC50_C0DE_0001;
+const CCS_RT_FENCE_PREFIX: u64 = 0xB70C_CC51_0000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CcsError {
     InvalidZebin,
     KernelTooLarge,
+    InvalidSlot,
+    KernelNotLoaded,
+    InvalidVramRange,
+    IndirectTooLarge,
     Dma(DmaError),
     Ppgtt(PpgttError),
     Lrc(LrcError),
@@ -58,6 +83,57 @@ pub enum CcsError {
         expected: u32,
         observed: u32,
     },
+}
+
+/// Xe2 execution SIMD width (`xe2.xml` `COMPUTE_WALKER_BODY.SIMD Size`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdWidth {
+    Simd16,
+    Simd32,
+}
+
+impl SimdWidth {
+    #[inline]
+    pub const fn encode(self) -> u32 {
+        match self {
+            Self::Simd16 => 1,
+            Self::Simd32 => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn exec_mask(self) -> u32 {
+        match self {
+            Self::Simd16 => 0x0000_FFFF,
+            Self::Simd32 => 0xFFFF_FFFF,
+        }
+    }
+}
+
+/// Encode SLM byte size to Xe2 `INTERFACE_DESCRIPTOR_DATA.Shared Local Memory Size` (`[20:16]`).
+#[inline]
+pub const fn encode_xe2_slm_size(bytes: u32) -> u8 {
+    if bytes == 0 {
+        0
+    } else if bytes <= 1024 {
+        1
+    } else if bytes <= 2048 {
+        2
+    } else if bytes <= 4096 {
+        3
+    } else if bytes <= 8192 {
+        4
+    } else if bytes <= 16384 {
+        5
+    } else if bytes <= 32768 {
+        6
+    } else if bytes <= 65536 {
+        7
+    } else if bytes <= 98304 {
+        10
+    } else {
+        11
+    }
 }
 
 /// Extracted `.text.<kernel>` Xe2 ISA slice from an `ocloc`-compiled ZEBin ELF64 blob.
@@ -104,7 +180,11 @@ pub fn parse_zebin_kernel(blob: &[u8]) -> Result<ZebinKernel<'_>, CcsError> {
         return Err(CcsError::InvalidZebin);
     }
     let sh_table_end = e_shoff
-        .checked_add(e_shnum.checked_mul(e_shentsize).ok_or(CcsError::InvalidZebin)?)
+        .checked_add(
+            e_shnum
+                .checked_mul(e_shentsize)
+                .ok_or(CcsError::InvalidZebin)?,
+        )
         .ok_or(CcsError::InvalidZebin)?;
     if sh_table_end > blob.len() {
         return Err(CcsError::InvalidZebin);
@@ -128,7 +208,9 @@ pub fn parse_zebin_kernel(blob: &[u8]) -> Result<ZebinKernel<'_>, CcsError> {
         }
         let name_tail = &shstrtab[name_off..];
         if name_tail.starts_with(b".text.") {
-            let end = sh_offset.checked_add(sh_size).ok_or(CcsError::InvalidZebin)?;
+            let end = sh_offset
+                .checked_add(sh_size)
+                .ok_or(CcsError::InvalidZebin)?;
             if end > blob.len() {
                 return Err(CcsError::InvalidZebin);
             }
@@ -141,15 +223,73 @@ pub fn parse_zebin_kernel(blob: &[u8]) -> Result<ZebinKernel<'_>, CcsError> {
     Err(CcsError::InvalidZebin)
 }
 
-/// Parameters for building a minimal Xe2 CCS0 `COMPUTE_WALKER` dispatch batch buffer.
+/// Static execution profile of a loaded Xe2 compute kernel (matches `.ze_info` `execution_env`).
+#[derive(Debug, Clone, Copy)]
+pub struct KernelConfig {
+    pub simd: SimdWidth,
+    pub large_grf: bool,
+    pub systolic: bool,
+    pub l1_uncached: bool,
+    pub slm_bytes: u32,
+    pub num_barriers_enc: u8,
+    pub threads_per_tg: u16,
+    pub max_threads: u16,
+    pub local_size: [u32; 3],
+}
+
+impl KernelConfig {
+    /// Standard 1-thread SIMD32 kernel (128 GRFs, no SLM/barriers, L1 UC for coherent RPC).
+    pub const fn simd32_rpc(slm_bytes: u32) -> Self {
+        Self {
+            simd: SimdWidth::Simd32,
+            large_grf: false,
+            systolic: false,
+            l1_uncached: true,
+            slm_bytes,
+            num_barriers_enc: 0,
+            threads_per_tg: 1,
+            max_threads: 511,
+            local_size: [32, 1, 1],
+        }
+    }
+
+    /// Xe2 XMX systolic SIMD16 kernel (128 GRFs, L1 WBP cached, full GT thread concurrency).
+    pub const fn simd16_xmx() -> Self {
+        Self {
+            simd: SimdWidth::Simd16,
+            large_grf: false,
+            systolic: true,
+            l1_uncached: false,
+            slm_bytes: 0,
+            num_barriers_enc: 0,
+            threads_per_tg: 1,
+            max_threads: 2047,
+            local_size: [16, 1, 1],
+        }
+    }
+}
+
+/// Parameters for building a complete Xe2 CCS0 `COMPUTE_WALKER` dispatch batch buffer.
 #[derive(Debug, Clone, Copy)]
 pub struct ComputeDispatchDesc {
     pub instruction_base_va: u64,
     pub indirect_base_va: u64,
     pub kernel_start_offset: u32,
     pub indirect_data_len: u32,
+    pub simd: SimdWidth,
+    pub large_grf: bool,
+    pub systolic: bool,
+    pub l1_uncached: bool,
+    pub slm_size_enc: u8,
+    pub num_barriers_enc: u8,
+    pub threads_per_tg: u16,
+    pub max_threads: u16,
     pub num_groups_x: u32,
+    pub num_groups_y: u32,
+    pub num_groups_z: u32,
     pub local_x_size: u32,
+    pub local_y_size: u32,
+    pub local_z_size: u32,
     pub inline_data: [u32; 8],
     pub fence_va: u64,
     pub fence_magic: u64,
@@ -159,11 +299,11 @@ pub struct ComputeDispatchDesc {
 ///
 /// Emits:
 /// 1. `PIPELINE_SELECT` (`GPGPU`)
-/// 2. `STATE_BASE_ADDRESS` (Instruction + General/Indirect/Surface/Dynamic bases, L1 UC, MOCS=0/PAT)
-/// 3. `STATE_COMPUTE_MODE` (128 GRF mode)
-/// 4. `CFE_STATE` (max threads = 63)
-/// 5. `COMPUTE_WALKER` (SIMD32, inline parameter enabled, 1 thread/group)
-/// 6. `PIPE_CONTROL` (CS stall + HDC/DC/cache/TLB flush + 64-bit post-sync fence write)
+/// 2. `STATE_BASE_ADDRESS` (Instruction + General/Indirect/Surface/Dynamic bases, MOCS=0/PAT, L1 UC or WBP)
+/// 3. `STATE_COMPUTE_MODE` (128 or 256 GRF mode)
+/// 4. `CFE_STATE` (`Maximum Number of Threads`)
+/// 5. `COMPUTE_WALKER` (SIMD16/SIMD32, optional Systolic Mode Enable, SLM/barriers, inline data)
+/// 6. `PIPE_CONTROL` (CS stall + UGM/HDC/L3/LLC/cache/TLB flush + 64-bit post-sync fence write)
 /// 7. `MI_BATCH_BUFFER_END`
 pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usize {
     let mut n = 0usize;
@@ -176,16 +316,17 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(PIPELINE_SELECT_GPGPU);
     push(MI_NOOP);
 
-    // 2. STATE_BASE_ADDRESS (22 dwords) — MOCS=0 defers to PAT; L1 Cache Control = 1 (UC).
+    // 2. STATE_BASE_ADDRESS (22 dwords) — MOCS=0 defers to PAT; L1 Cache Control: 1=UC, 0=WBP.
     let ind_lo = (desc.indirect_base_va as u32 & !0xFFF) | 1;
     let ind_hi = (desc.indirect_base_va >> 32) as u32;
     let isa_lo = (desc.instruction_base_va as u32 & !0xFFF) | 1;
     let isa_hi = (desc.instruction_base_va >> 32) as u32;
+    let sba_dw3 = if desc.l1_uncached { 1u32 << 23 } else { 0u32 };
 
     push(STATE_BASE_ADDRESS_DW0); // dw0
     push(ind_lo); // dw1: General State Base lo + modify
     push(ind_hi); // dw2: General State Base hi
-    push(1 << 23); // dw3: Stateless Data Port Access MOCS=0, L1=UC(1)
+    push(sba_dw3); // dw3: Stateless Data Port Access MOCS=0, L1=UC(1) or WBP(0)
     push(ind_lo); // dw4: Surface State Base lo + modify
     push(ind_hi); // dw5: Surface State Base hi
     push(ind_lo); // dw6: Dynamic State Base lo + modify
@@ -205,31 +346,57 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(ind_hi); // dw20: Bindless Sampler Base hi
     push(0); // dw21: Bindless Sampler Size
 
-    // 3. STATE_COMPUTE_MODE (3 dwords): Large GRF Mode = 0 (128 GRFs), mask bit 31 = 1.
+    // 3. STATE_COMPUTE_MODE (3 dwords): Large GRF Mode [15], mask bit [31] = 1.
     push(STATE_COMPUTE_MODE_DW0);
-    push(1 << 31);
+    push((1u32 << 31) | if desc.large_grf { 1u32 << 15 } else { 0u32 });
     push(0);
 
-    // 4. CFE_STATE (6 dwords): Maximum Number of Threads = 63 (bits [31:16] of dw3).
+    // 4. CFE_STATE (6 dwords): Maximum Number of Threads in bits [31:16] of dw3.
+    let max_threads = (desc.max_threads.max(1) as u32) << 16;
     push(CFE_STATE_DW0);
     push(0); // dw1: scratch space buffer
     push(0); // dw2
-    push(63 << 16); // dw3: max threads
+    push(max_threads); // dw3: max threads
     push(0); // dw4
     push(0); // dw5
 
     // 5. COMPUTE_WALKER (40 dwords: dw0 + 39-dword COMPUTE_WALKER_BODY).
-    push(COMPUTE_WALKER_DW0); // cmd[0]
+    let walker_dw0 = COMPUTE_WALKER_DW0
+        | if desc.systolic {
+            COMPUTE_WALKER_SYSTOLIC_ENABLE
+        } else {
+            0
+        };
+    let simd_enc = desc.simd.encode();
+    let local_dims = (desc.local_x_size.saturating_sub(1) & 0x3FF)
+        | ((desc.local_y_size.saturating_sub(1) & 0x3FF) << 10)
+        | ((desc.local_z_size.saturating_sub(1) & 0x3FF) << 20);
+    let threads = desc.threads_per_tg.max(1) as u32;
+    let tg_disp: u32 = if threads <= 1 {
+        3 // TG size 1
+    } else if threads <= 2 {
+        2 // TG size 2
+    } else if threads <= 4 {
+        1 // TG size 4
+    } else {
+        0 // TG size 8
+    };
+    let idd_dw5 = ((desc.num_barriers_enc as u32 & 0x7) << 28)
+        | ((tg_disp & 0x3) << 26)
+        | ((desc.slm_size_enc as u32 & 0x1F) << 16)
+        | (threads & 0x3FF);
+
+    push(walker_dw0); // cmd[0]
     push(0); // cmd[1] = body.dw0 (reserved)
     push(desc.indirect_data_len & 0x1FFFF); // cmd[2] = body.dw1 (Indirect Data Length)
     push(0); // cmd[3] = body.dw2 (Indirect Data Start Address = 0)
-    // cmd[4] = body.dw3: SIMD Size=SIMT32(2) [31:30], Emit Inline=1 [25], Message SIMD=SIMT32(2) [18:17]
-    push((2 << 30) | (1 << 25) | (2 << 17));
-    push(0xFFFF_FFFF); // cmd[5] = body.dw4 (Execution Mask = all 32 lanes)
-    push(desc.local_x_size.saturating_sub(1) & 0x3FF); // cmd[6] = body.dw5 (Local X Max)
-    push(desc.num_groups_x); // cmd[7] = body.dw6 (TG X dim)
-    push(1); // cmd[8] = body.dw7 (TG Y dim)
-    push(1); // cmd[9] = body.dw8 (TG Z dim)
+    // cmd[4] = body.dw3: SIMD Size [31:30], Emit Inline=1 [25], Message SIMD [18:17]
+    push((simd_enc << 30) | (1 << 25) | (simd_enc << 17));
+    push(desc.simd.exec_mask()); // cmd[5] = body.dw4 (Execution Mask)
+    push(local_dims); // cmd[6] = body.dw5 (Local X/Y/Z Max)
+    push(desc.num_groups_x.max(1)); // cmd[7] = body.dw6 (TG X dim)
+    push(desc.num_groups_y.max(1)); // cmd[8] = body.dw7 (TG Y dim)
+    push(desc.num_groups_z.max(1)); // cmd[9] = body.dw8 (TG Z dim)
     for _ in 0..9 {
         push(0); // cmd[10..18] = body.dw9..17 (start X/Y/Z, partition, preempt, walker id)
     }
@@ -239,7 +406,7 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(0); // idd[2]
     push(0); // idd[3]
     push(0); // idd[4]
-    push((3 << 26) | 1); // idd[5]: TG Dispatch Size = 1 (3<<26), 1 thread per TG
+    push(idd_dw5); // idd[5]: Barriers, TG Dispatch Size, SLM Size, Threads/TG
     push(0); // idd[6]
     push(0); // idd[7]
     // cmd[27..31] = body.dw26..30: POSTSYNC_DATA (5 dwords, No Write — fence via PIPE_CONTROL)
@@ -251,11 +418,17 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
         push(w);
     }
 
-    // 6. PIPE_CONTROL (6 dwords): CS stall + HDC/DC/cache flush + 64-bit post-sync fence write.
-    push(PIPE_CONTROL_DW0 | PIPE_CONTROL_HDC_PIPELINE_FLUSH);
+    // 6. PIPE_CONTROL (6 dwords): CS stall + UGM/HDC/L3/LLC/cache/TLB flush + 64-bit fence write.
+    push(
+        PIPE_CONTROL_DW0
+            | PIPE_CONTROL_HDC_PIPELINE_FLUSH
+            | PIPE_CONTROL_L3_RO_CACHE_INVALIDATE
+            | PIPE_CONTROL_UNTYPED_DATAPORT_FLUSH,
+    );
     push(
         PIPE_CONTROL_CS_STALL
             | PIPE_CONTROL_QW_WRITE
+            | PIPE_CONTROL_FLUSH_LLC
             | PIPE_CONTROL_FLUSH_ENABLE
             | PIPE_CONTROL_DC_FLUSH_ENABLE
             | PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH
@@ -273,6 +446,369 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(MI_BATCH_BUFFER_END);
     push(MI_NOOP);
     n
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoadedKernel {
+    isa_offset: u32,
+    isa_bytes: usize,
+    cfg: KernelConfig,
+}
+
+/// Per-dispatch parameters passed to [`CcsRuntime::dispatch`].
+#[derive(Debug, Clone, Copy)]
+pub struct DispatchParams<'a> {
+    pub num_groups: [u32; 3],
+    pub inline_data: [u32; 8],
+    pub indirect_data: &'a [u8],
+    pub max_polls: u32,
+}
+
+/// Live execution metrics returned by [`CcsRuntime::dispatch`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DispatchMetrics {
+    pub gpu_us: u32,
+    pub ring_head: u32,
+    pub ring_tail: u32,
+    pub dispatch_count: u64,
+}
+
+/// Reusable bare-metal Xe2 CCS0 multi-kernel compute runtime.
+///
+/// Manages:
+/// - Up to [`MAX_KERNEL_SLOTS`] compiled ZEBin `.text.*` shaders staged in BAR2 GDDR6 VRAM
+///   at [`VRAM_CCS_ISA_BASE`] (64 KiB per slot, mapped at [`GPU_VA_CCS_RT_ISA_BASE`]).
+/// - A reusable 512 KiB BAR2 GDDR6 VRAM RPC arena at [`VRAM_CCS_ARENA_BASE`]
+///   (mapped at [`GPU_VA_CCS_RT_ARENA_BASE`], `PAT_IDX_VRAM_UC` for zero stale L3 lines).
+/// - Dynamic 5-level PPGTT mapping for larger cached VRAM buffers (e.g. XMX GEMM matrices).
+/// - Fast repeated `COMPUTE_WALKER` dispatches with ring-buffer wraparound safety and
+///   live microsecond timing (`last_gpu_us`).
+pub struct CcsRuntime {
+    bar0: MmioRegion,
+    bar2_addr: u64,
+    bar2_size: u64,
+    ctb: GucCtb,
+    ppgtt: Ppgtt,
+    ccs_lrc: Xe2Lrc,
+    batch_buf: DmaBuf,
+    indirect_buf: DmaBuf,
+    fence_buf: DmaBuf,
+    fence_seq: u64,
+    kernels: [Option<LoadedKernel>; MAX_KERNEL_SLOTS],
+    dispatch_count: u64,
+    last_gpu_us: u32,
+}
+
+impl CcsRuntime {
+    /// Initialize a reusable multi-kernel CCS0 compute runtime over an existing GuC CTB,
+    /// 5-level VRAM-backed PPGTT, and CCS0 LRC.
+    ///
+    /// # Safety
+    /// `bar0` and `bar2_addr..bar2_addr + bar2_size` must remain valid identity-mapped MMIO/VRAM
+    /// regions for the entire lifetime of the runtime.
+    pub unsafe fn new(
+        bar0: MmioRegion,
+        bar2_addr: u64,
+        bar2_size: u64,
+        dma: &mut DmaAllocator,
+        mut ctb: GucCtb,
+        mut ppgtt: Ppgtt,
+        mut ccs_lrc: Xe2Lrc,
+        max_polls: u32,
+    ) -> Result<Self, CcsError> {
+        let isa_total = (MAX_KERNEL_SLOTS * KERNEL_SLOT_STRIDE) as u64;
+        let arena_end = VRAM_CCS_ARENA_BASE + CCS_ARENA_BYTES as u64;
+        if bar2_addr == 0
+            || VRAM_CCS_ISA_BASE + isa_total > bar2_size
+            || arena_end > bar2_size
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+
+        let batch_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
+        let indirect_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
+        let fence_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
+
+        for (va, buf) in [
+            (GPU_VA_CCS_RT_BATCH, &batch_buf),
+            (GPU_VA_CCS_RT_INDIRECT, &indirect_buf),
+            (GPU_VA_CCS_RT_FENCE, &fence_buf),
+        ] {
+            clflush_range(buf.ptr(), buf.len());
+            ppgtt
+                .map_sysmem_4k(va, buf.phys(), PAGE_SIZE, PAT_IDX_SYSMEM_UC_COH1)
+                .map_err(CcsError::Ppgtt)?;
+        }
+
+        // Map all 8 shader ISA slots in BAR2 VRAM (L3 cached WB for fast instruction fetch).
+        ppgtt
+            .map_vram_4k(
+                GPU_VA_CCS_RT_ISA_BASE,
+                VRAM_CCS_ISA_BASE,
+                MAX_KERNEL_SLOTS * KERNEL_SLOT_STRIDE,
+                PAT_IDX_VRAM_WB,
+            )
+            .map_err(CcsError::Ppgtt)?;
+
+        // Map the 512 KiB reusable RPC scratch arena in BAR2 VRAM (UC so CPU writes are immediately visible).
+        ppgtt
+            .map_vram_4k(
+                GPU_VA_CCS_RT_ARENA_BASE,
+                VRAM_CCS_ARENA_BASE,
+                CCS_ARENA_BYTES,
+                PAT_IDX_VRAM_UC,
+            )
+            .map_err(CcsError::Ppgtt)?;
+
+        register_context(&bar0, &mut ctb, &mut ccs_lrc, max_polls).map_err(CcsError::Submit)?;
+
+        Ok(Self {
+            bar0,
+            bar2_addr,
+            bar2_size,
+            ctb,
+            ppgtt,
+            ccs_lrc,
+            batch_buf,
+            indirect_buf,
+            fence_buf,
+            fence_seq: 1,
+            kernels: [None; MAX_KERNEL_SLOTS],
+            dispatch_count: 0,
+            last_gpu_us: 0,
+        })
+    }
+
+    pub const fn bar2_addr(&self) -> u64 {
+        self.bar2_addr
+    }
+
+    pub const fn bar2_size(&self) -> u64 {
+        self.bar2_size
+    }
+
+    pub const fn dispatch_count(&self) -> u64 {
+        self.dispatch_count
+    }
+
+    pub const fn last_gpu_us(&self) -> u32 {
+        self.last_gpu_us
+    }
+
+    pub const fn ring_tail_bytes(&self) -> u32 {
+        self.ccs_lrc.ring_tail_bytes()
+    }
+
+    pub fn has_kernel(&self, slot: usize) -> bool {
+        slot < MAX_KERNEL_SLOTS && self.kernels[slot].is_some()
+    }
+
+    /// Map an arbitrary BAR2 VRAM region into the runtime's 5-level PPGTT (e.g. XMX GEMM matrices).
+    pub fn map_vram_region(
+        &mut self,
+        gpu_va: u64,
+        vram_off: u64,
+        byte_len: usize,
+        l3_cached: bool,
+    ) -> Result<(), CcsError> {
+        if vram_off
+            .checked_add(byte_len as u64)
+            .is_none_or(|e| e > self.bar2_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        let pat = if l3_cached {
+            PAT_IDX_VRAM_WB
+        } else {
+            PAT_IDX_VRAM_UC
+        };
+        self.ppgtt
+            .map_vram_4k(gpu_va, vram_off, byte_len, pat)
+            .map_err(CcsError::Ppgtt)
+    }
+
+    /// Parse an `ocloc`-compiled ZEBin ELF64 blob and stage its `.text.*` Xe2 ISA into
+    /// VRAM slot `slot` (`0..MAX_KERNEL_SLOTS`). Returns the staged ISA length in bytes.
+    pub fn load_kernel(
+        &mut self,
+        slot: usize,
+        zebin_blob: &[u8],
+        cfg: KernelConfig,
+    ) -> Result<usize, CcsError> {
+        if slot >= MAX_KERNEL_SLOTS {
+            return Err(CcsError::InvalidSlot);
+        }
+        let kernel = parse_zebin_kernel(zebin_blob)?;
+        if kernel.isa.len() > KERNEL_SLOT_STRIDE {
+            return Err(CcsError::KernelTooLarge);
+        }
+
+        let isa_offset = (slot * KERNEL_SLOT_STRIDE) as u32;
+        let dst = (self.bar2_addr + VRAM_CCS_ISA_BASE + isa_offset as u64) as usize as *mut u8;
+        unsafe {
+            for (i, &b) in kernel.isa.iter().enumerate() {
+                core::ptr::write_volatile(dst.add(i), b);
+            }
+            // Zero-pad 64 bytes past ISA end for clean EU instruction prefetch.
+            let pad_end = (kernel.isa.len() + 64).min(KERNEL_SLOT_STRIDE);
+            for i in kernel.isa.len()..pad_end {
+                core::ptr::write_volatile(dst.add(i), 0);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let _ = core::ptr::read_volatile(dst);
+        }
+
+        self.kernels[slot] = Some(LoadedKernel {
+            isa_offset,
+            isa_bytes: kernel.isa.len(),
+            cfg,
+        });
+        Ok(kernel.isa.len())
+    }
+
+    /// Write a slice of `u32` words into BAR2 GDDR6 VRAM at `vram_off` and fence.
+    pub fn write_vram_u32(&self, vram_off: u64, src: &[u32]) -> Result<(), CcsError> {
+        let byte_len = core::mem::size_of_val(src) as u64;
+        if vram_off
+            .checked_add(byte_len)
+            .is_none_or(|e| e > self.bar2_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let dst = (self.bar2_addr + vram_off) as usize as *mut u32;
+        unsafe {
+            for (i, &w) in src.iter().enumerate() {
+                core::ptr::write_volatile(dst.add(i), w);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let _ = core::ptr::read_volatile(dst);
+        }
+        Ok(())
+    }
+
+    /// Read a slice of `u32` words from BAR2 GDDR6 VRAM at `vram_off`.
+    pub fn read_vram_u32(&self, vram_off: u64, dst: &mut [u32]) -> Result<(), CcsError> {
+        let byte_len = core::mem::size_of_val(dst) as u64;
+        if vram_off
+            .checked_add(byte_len)
+            .is_none_or(|e| e > self.bar2_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let src = (self.bar2_addr + vram_off) as usize as *const u32;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = unsafe { core::ptr::read_volatile(src.add(i)) };
+        }
+        Ok(())
+    }
+
+    /// Dispatch a loaded kernel synchronously on CCS0, measuring GPU execution duration
+    /// in microseconds via `now_us`.
+    pub fn dispatch(
+        &mut self,
+        slot: usize,
+        params: &DispatchParams<'_>,
+        now_us: impl Fn() -> u64,
+    ) -> Result<DispatchMetrics, CcsError> {
+        if slot >= MAX_KERNEL_SLOTS {
+            return Err(CcsError::InvalidSlot);
+        }
+        let loaded = self.kernels[slot].ok_or(CcsError::KernelNotLoaded)?;
+        if params.indirect_data.len() > PAGE_SIZE {
+            return Err(CcsError::IndirectTooLarge);
+        }
+
+        // Populate Indirect Data page (minimum 64 bytes zeroed if empty).
+        let ind_len = if params.indirect_data.is_empty() {
+            0x40u32
+        } else {
+            let ind = self.indirect_buf.as_mut_slice();
+            let aligned = params.indirect_data.len().div_ceil(64) * 64;
+            let clear_len = aligned.min(PAGE_SIZE);
+            ind[..params.indirect_data.len()].copy_from_slice(params.indirect_data);
+            for b in &mut ind[params.indirect_data.len()..clear_len] {
+                *b = 0;
+            }
+            clflush_range(self.indirect_buf.ptr(), clear_len);
+            clear_len as u32
+        };
+
+        let fence_magic = CCS_RT_FENCE_PREFIX | self.fence_seq;
+        self.fence_seq = self.fence_seq.wrapping_add(1).max(1);
+
+        // Encode COMPUTE_WALKER + PIPE_CONTROL batch buffer.
+        let batch_slice = unsafe {
+            core::slice::from_raw_parts_mut(self.batch_buf.ptr() as *mut u32, PAGE_SIZE / 4)
+        };
+        let dwords = encode_compute_batch(
+            batch_slice,
+            &ComputeDispatchDesc {
+                instruction_base_va: GPU_VA_CCS_RT_ISA_BASE,
+                indirect_base_va: GPU_VA_CCS_RT_INDIRECT,
+                kernel_start_offset: loaded.isa_offset,
+                indirect_data_len: ind_len,
+                simd: loaded.cfg.simd,
+                large_grf: loaded.cfg.large_grf,
+                systolic: loaded.cfg.systolic,
+                l1_uncached: loaded.cfg.l1_uncached,
+                slm_size_enc: encode_xe2_slm_size(loaded.cfg.slm_bytes),
+                num_barriers_enc: loaded.cfg.num_barriers_enc,
+                threads_per_tg: loaded.cfg.threads_per_tg,
+                max_threads: loaded.cfg.max_threads,
+                num_groups_x: params.num_groups[0],
+                num_groups_y: params.num_groups[1],
+                num_groups_z: params.num_groups[2],
+                local_x_size: loaded.cfg.local_size[0],
+                local_y_size: loaded.cfg.local_size[1],
+                local_z_size: loaded.cfg.local_size[2],
+                inline_data: params.inline_data,
+                fence_va: GPU_VA_CCS_RT_FENCE,
+                fence_magic,
+            },
+        );
+        clflush_range(self.batch_buf.ptr(), dwords * 4);
+
+        // Drain any stale async G2H events before submitting.
+        let _ = self.ctb.drain_g2h();
+
+        let t0 = now_us();
+        emit_mi_batch_buffer_start(&mut self.ccs_lrc, GPU_VA_CCS_RT_BATCH)
+            .map_err(CcsError::Lrc)?;
+        schedule_context(&self.bar0, &mut self.ctb, &mut self.ccs_lrc, params.max_polls)
+            .map_err(CcsError::Submit)?;
+
+        wait_fence_eq(
+            &self.bar0,
+            self.ccs_lrc.engine.mmio_base(),
+            self.fence_buf.ptr() as *const u64,
+            fence_magic,
+            params.max_polls,
+        )
+        .map_err(CcsError::Submit)?;
+        let gpu_us = now_us().saturating_sub(t0) as u32;
+
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        self.last_gpu_us = gpu_us;
+
+        let (ring_head, ring_tail, _) =
+            read_engine_ring_regs(&self.bar0, self.ccs_lrc.engine.mmio_base());
+
+        Ok(DispatchMetrics {
+            gpu_us,
+            ring_head,
+            ring_tail,
+            dispatch_count: self.dispatch_count,
+        })
+    }
+
+    /// Return the ISA size (in bytes) of a loaded kernel slot.
+    pub fn kernel_isa_bytes(&self, slot: usize) -> Option<usize> {
+        self.kernels.get(slot).and_then(|k| k.map(|m| m.isa_bytes))
+    }
 }
 
 /// Summary of a live CCS0 `vecadd` compute shader selftest.
@@ -363,8 +899,20 @@ pub fn selftest_ccs_vecadd(
                 indirect_base_va: GPU_VA_CCS_INDIRECT,
                 kernel_start_offset: 0,
                 indirect_data_len: 0x80,
+                simd: SimdWidth::Simd32,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: true,
+                slm_size_enc: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 1,
+                max_threads: 63,
                 num_groups_x: (NUM_ELEMS / 32) as u32,
+                num_groups_y: 1,
+                num_groups_z: 1,
                 local_x_size: 32,
+                local_y_size: 1,
+                local_z_size: 1,
                 inline_data,
                 fence_va: GPU_VA_CCS_FENCE,
                 fence_magic: CCS_VECADD_FENCE_MAGIC,
@@ -459,10 +1007,22 @@ mod tests {
             &ComputeDispatchDesc {
                 instruction_base_va: GPU_VA_CCS_ISA,
                 indirect_base_va: GPU_VA_CCS_INDIRECT,
-                kernel_start_offset: 0,
+                kernel_start_offset: 0x1_0000,
                 indirect_data_len: 0x80,
-                num_groups_x: 2,
-                local_x_size: 32,
+                simd: SimdWidth::Simd16,
+                large_grf: true,
+                systolic: true,
+                l1_uncached: false,
+                slm_size_enc: encode_xe2_slm_size(2304),
+                num_barriers_enc: 1,
+                threads_per_tg: 2,
+                max_threads: 2047,
+                num_groups_x: 32,
+                num_groups_y: 16,
+                num_groups_z: 1,
+                local_x_size: 16,
+                local_y_size: 1,
+                local_z_size: 1,
                 inline_data: [0, 0, 0, 0, 0x1000, 0, 0x2000, 0],
                 fence_va: GPU_VA_CCS_FENCE,
                 fence_magic: CCS_VECADD_FENCE_MAGIC,
@@ -472,9 +1032,18 @@ mod tests {
         assert_eq!(count, 81);
         assert_eq!(buf[0], PIPELINE_SELECT_GPGPU);
         assert_eq!(buf[2], STATE_BASE_ADDRESS_DW0);
+        assert_eq!(buf[5], 0); // L1 WBP
         assert_eq!(buf[24], STATE_COMPUTE_MODE_DW0);
+        assert_eq!(buf[25], (1 << 31) | (1 << 15)); // Large GRF enabled
         assert_eq!(buf[27], CFE_STATE_DW0);
-        assert_eq!(buf[33], COMPUTE_WALKER_DW0);
+        assert_eq!(buf[30], 2047 << 16);
+        assert_eq!(buf[33], COMPUTE_WALKER_DW0 | COMPUTE_WALKER_SYSTOLIC_ENABLE);
+        assert_eq!(buf[33 + 4], (1 << 30) | (1 << 25) | (1 << 17)); // SIMD16 + inline
+        assert_eq!(buf[33 + 5], 0x0000_FFFF);
+        assert_eq!(buf[33 + 7], 32);
+        assert_eq!(buf[33 + 8], 16);
+        assert_eq!(buf[33 + 19], 0x1_0000); // Kernel Start Pointer
+        assert_eq!(buf[33 + 24], (1 << 28) | (2 << 26) | (3 << 16) | 2); // B1, TG2, 4K SLM, 2 threads
         assert_eq!(buf[33 + 36], 0x1000);
         assert_eq!(buf[33 + 38], 0x2000);
         assert_eq!(buf[79], MI_BATCH_BUFFER_END);

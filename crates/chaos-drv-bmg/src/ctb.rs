@@ -284,8 +284,44 @@ impl GucCtb {
             });
         }
 
+        // Wait briefly for GuC to drain H2G if wrap-around or free space is tight.
+        let needs_wrap = self.h2g_tail + full_len > CTB_H2G_DWORDS;
+        let mut space_ok = false;
+        for _ in 0..100_000u32 {
+            clflush_range(self.h2g_desc_ptr() as *const u8, CTB_DESC_BYTES);
+            let h2g_head = unsafe { core::ptr::read_volatile(&(*self.h2g_desc_ptr()).head) };
+            if needs_wrap {
+                // Ensure GuC has moved past the tail end of the ring before zero-padding,
+                // and that [0..full_len] is free once we wrap to 0.
+                if h2g_head <= self.h2g_tail && h2g_head > full_len {
+                    space_ok = true;
+                    break;
+                }
+                // If GuC is completely caught up at h2g_head == h2g_tail, wrapping is safe
+                // unless h2g_tail == 0 (already handled by !needs_wrap).
+                if h2g_head == self.h2g_tail {
+                    space_ok = true;
+                    break;
+                }
+            } else {
+                let free = if h2g_head > self.h2g_tail {
+                    h2g_head - self.h2g_tail - 1
+                } else {
+                    (CTB_H2G_DWORDS - self.h2g_tail) + h2g_head - 1
+                };
+                if full_len <= free {
+                    space_ok = true;
+                    break;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        if !space_ok {
+            return Err(CtbError::H2gFull);
+        }
+
         // Handle wrap-around by zero-filling (CTB NOPs) to end of ring.
-        if self.h2g_tail + full_len > CTB_H2G_DWORDS {
+        if needs_wrap {
             let rem = CTB_H2G_DWORDS - self.h2g_tail;
             unsafe {
                 let ring = self.h2g_ring_ptr();
@@ -298,17 +334,6 @@ impl GucCtb {
                 (rem as usize) * 4,
             );
             self.h2g_tail = 0;
-        }
-
-        // Check space against GuC's current H2G head.
-        let h2g_head = unsafe { core::ptr::read_volatile(&(*self.h2g_desc_ptr()).head) };
-        let free = if h2g_head > self.h2g_tail {
-            h2g_head - self.h2g_tail - 1
-        } else {
-            (CTB_H2G_DWORDS - self.h2g_tail) + h2g_head - 1
-        };
-        if full_len > free {
-            return Err(CtbError::H2gFull);
         }
 
         let ct_hdr: u32 = ((fence as u32) << 16) | (action.len() as u32);
@@ -351,6 +376,18 @@ impl GucCtb {
     pub fn send_fast(&mut self, bar0: &MmioRegion, action: &[u32]) -> Result<(), CtbError> {
         let fence = self.alloc_fence();
         self.write_h2g(bar0, action, fence, false)
+    }
+
+    /// Drain any pending asynchronous G2H notifications so the G2H ring cannot fill up.
+    pub fn drain_g2h(&mut self) -> usize {
+        let mut drained = 0usize;
+        while let Ok(Some(_)) = self.poll_g2h() {
+            drained += 1;
+            if drained >= 64 {
+                break;
+            }
+        }
+        drained
     }
 
     /// Pop one G2H message if available in the G2H ring buffer.

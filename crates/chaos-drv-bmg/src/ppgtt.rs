@@ -29,8 +29,9 @@ pub const PPGTT_PTE_PAT4: u64 = 1 << 61;
 /// Default BAR2 VRAM offset reserved for PPGTT page-table pages (4 MiB into GDDR6).
 pub const VRAM_PPGTT_BASE: u64 = 0x0040_0000;
 
-/// Maximum number of 4 KiB VRAM page-table pages managed by one `Ppgtt` instance (128 KiB total).
-const MAX_PT_PAGES: usize = 32;
+/// Maximum number of 4 KiB VRAM page-table pages managed by one `Ppgtt` instance (256 KiB total,
+/// enough for >110 MiB of contiguous 4 KiB GPU virtual mappings).
+const MAX_PT_PAGES: usize = 64;
 const ENTRIES_PER_PAGE: usize = PAGE_SIZE / 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
