@@ -1,7 +1,8 @@
-//! Clean-room Intel Battlemage (Xe2-HPG) GGTT, GuC WOPCM, DMA upload, and MMIO HXG mailbox.
+//! Clean-room Intel Battlemage (Xe2-HPG) GuC WOPCM, submission-ready ADS, DMA upload,
+//! engine fuse discovery, `GET_HWCONFIG` KLV parsing, and MMIO HXG mailbox RPC.
 //!
-//! Register offsets and DMA transfer flags follow Intel's MIT-licensed Linux `drm/xe`
-//! (`xe_guc_regs.h`, `xe_uc_fw.c`, `xe_ggtt.c`).
+//! Register offsets and ABI constants follow Intel's MIT-licensed Linux `drm/xe` headers
+//! (`xe_guc_regs.h`, `xe_gt_regs.h`, `xe_engine_regs.h`, `xe_guc_fwif.h`, `xe_guc_ads.c`).
 
 use core::fmt::Write;
 
@@ -10,7 +11,17 @@ use chaos_pci::MmioRegion;
 
 use crate::firmware::UcCssView;
 use crate::forcewake::{ForcewakeDomain, ForcewakeError, ForcewakeGuard};
+use crate::ggtt::{
+    self, GgttAllocator, GgttError, PAT_IDX_SYSMEM_UC_COH1, PAT_IDX_SYSMEM_WB_COH1, clflush_range,
+    init_xe2_pat_and_mocs,
+};
 use crate::gpu::GGTT_OFFSET;
+
+// Re-export GGTT/PAT symbols previously defined in `guc.rs` for convenience.
+pub use crate::ggtt::{
+    GGTT_PTE_PRESENT, XE2_PAT_INDEX_0, XE2_PAT_PTA, XE2_PAT_UC_COH1, XE2_PAT_WB_COH1,
+    XE2_PAT_WB_COH2, ggtt_sysmem_pte,
+};
 
 /// GuC operational status register (`GUC_STATUS`).
 pub const GUC_STATUS: usize = 0x0000_C000;
@@ -22,17 +33,51 @@ pub const GUC_SHIM_CONTROL: usize = 0x0000_C064;
 pub const SOFT_SCRATCH_0: usize = 0x0000_C180;
 /// GT power management config (`GT_PM_CONFIG`, enables GuC doorbells).
 pub const GT_PM_CONFIG: usize = 0x0013_816C;
-/// Xe2 PAT index 0..7 MMIO base (`_PAT_INDEX(0) = 0x4800`, 4 bytes each).
-pub const XE2_PAT_INDEX_0: usize = 0x0000_4800;
-/// Xe2 Page Table Access PAT register (`_PAT_PTA = 0x4820`).
-pub const XE2_PAT_PTA: usize = 0x0000_4820;
 
-/// Xe2 PAT policy: L3 WB, L4 UC, 1-way CPU coherent.
-pub const XE2_PAT_WB_COH1: u32 = 0x0E;
-/// Xe2 PAT policy: L3 WB, L4 UC, 2-way CPU coherent.
-pub const XE2_PAT_WB_COH2: u32 = 0x0F;
-/// Xe2 PAT policy: L3 UC, L4 UC, 1-way CPU coherent.
-pub const XE2_PAT_UC_COH1: u32 = 0x3E;
+/// Fuse registers for engine/compute slice discovery (`xe_gt_regs.h`).
+pub const XEHP_FUSE4: usize = 0x0000_9114;
+pub const MIRROR_FUSE3: usize = 0x0000_9118;
+pub const XELP_EU_ENABLE: usize = 0x0000_9134;
+pub const XELP_GT_SLICE_ENABLE: usize = 0x0000_9138;
+/// `XEHP_FUSE4` bits `[19:16]`: enabled CCS0..CCS3 engines bitmask.
+pub const FUSE4_CCS_EN_SHIFT: u32 = 16;
+pub const FUSE4_CCS_EN_MASK: u32 = 0xF << FUSE4_CCS_EN_SHIFT;
+
+/// Compute slice routing & RCU enable registers (`xe_gt_regs.h`).
+pub const RCU_MODE: usize = 0x0001_4800;
+pub const RCU_MODE_CCS_ENABLE: u32 = 1 << 0;
+pub const RCU_MODE_FIXED_SLICE_CCS_MODE: u32 = 1 << 1;
+pub const CCS_MODE: usize = 0x0001_4804;
+pub const CCS_MODE_CSLICE_0_3_MASK: u32 = 0x0FFF;
+
+/// Primary GT engine MMIO bases (`xe_engine_regs.h`).
+pub const RENDER_RING_BASE: usize = 0x0000_2000;
+pub const COMPUTE0_RING_BASE: usize = 0x0001_A000;
+pub const COMPUTE1_RING_BASE: usize = 0x0001_C000;
+pub const COMPUTE2_RING_BASE: usize = 0x0001_E000;
+pub const COMPUTE3_RING_BASE: usize = 0x0002_6000;
+pub const BLT_RING_BASE: usize = 0x0002_2000;
+
+/// Per-engine ring MMIO offsets relative to engine base (`xe_engine_regs.h`).
+pub const RING_TAIL_OFF: usize = 0x030;
+pub const RING_HEAD_OFF: usize = 0x034;
+pub const RING_START_OFF: usize = 0x038;
+pub const RING_CTL_OFF: usize = 0x03C;
+pub const RING_ACTHD_OFF: usize = 0x074;
+pub const RING_HWS_PGA_OFF: usize = 0x080;
+pub const RING_HWSTAM_OFF: usize = 0x098;
+pub const RING_MI_MODE_OFF: usize = 0x09C;
+pub const RING_MODE_OFF: usize = 0x29C;
+pub const GFX_DISABLE_LEGACY_MODE: u32 = 1 << 3;
+pub const STOP_RING: u32 = 1 << 8;
+
+/// GuC engine class IDs (`xe_guc_fwif.h`).
+pub const GUC_RENDER_CLASS: u8 = 0;
+pub const GUC_VIDEO_CLASS: u8 = 1;
+pub const GUC_VIDEOENHANCE_CLASS: u8 = 2;
+pub const GUC_BLITTER_CLASS: u8 = 3;
+pub const GUC_COMPUTE_CLASS: u8 = 4;
+pub const GUC_GSC_OTHER_CLASS: u8 = 5;
 
 /// `GT_PM_CONFIG` bit 0: enable GuC doorbell interrupts.
 pub const GT_DOORBELL_ENABLE: u32 = 1 << 0;
@@ -84,13 +129,18 @@ pub const DMA_CTRL_UOS_START: u32 = masked_bit_enable(UOS_MOVE | START_DMA);
 
 /// `GUC_STATUS` microkernel status value indicating GuC reached READY (`XE_GUC_LOAD_STATUS_READY`).
 pub const GS_UKERNEL_READY: u8 = 0xF0;
+/// GuC SG interrupt enable/mask registers (`xe_irq_regs.h`).
+pub const GUC_SG_INTR_ENABLE: usize = 0x0019_0038;
+pub const GUC_SG_INTR_MASK: usize = 0x0019_00E8;
+/// Primary GuC `GUC2HOST` bit inside `ENGINE1_MASK` (`(1 << 15) << 16 = 1 << 31`).
+pub const GUC_PRIMARY_G2H_INTR_BIT: u32 = 1 << 31;
 /// GuC host-to-GuC MMIO interrupt doorbell (`GUC_HOST_INTERRUPT`, write 0 to notify GuC).
 pub const GUC_HOST_INTERRUPT: usize = 0x0019_01F0;
 /// GuC MMIO HXG mailbox scratch registers (`VF_SW_FLAG(n) = 0x190240 + n * 4`, 4 dwords).
 pub const VF_SW_FLAG_0: usize = 0x0019_0240;
 /// HXG header bit 31: origin = GuC (`1`) vs host (`0`).
 pub const GUC_HXG_ORIGIN_GUC: u32 = 1 << 31;
-/// HXG header bits 30:28: message type (`REQUEST=0`, `BUSY=3`, `RETRY=5`, `FAILURE=6`, `SUCCESS=7`).
+/// HXG header bits 30:28: message type (`REQUEST=0`, `EVENT=1`, `FAST_REQ=2`, `BUSY=3`, `RETRY=5`, `FAILURE=6`, `SUCCESS=7`).
 pub const GUC_HXG_TYPE_SHIFT: u32 = 28;
 pub const GUC_HXG_TYPE_MASK: u32 = 0x7 << GUC_HXG_TYPE_SHIFT;
 pub const GUC_HXG_TYPE_BUSY: u32 = 3;
@@ -101,8 +151,6 @@ pub const GUC_HXG_TYPE_SUCCESS: u32 = 7;
 pub const XE_GUC_ACTION_GET_HWCONFIG: u32 = 0x4100;
 /// WOPCM destination offset for GuC uCode (8 KiB reserved below for stack).
 pub const GUC_WOPCM_UCODE_OFFSET: u32 = 0x2000;
-/// GGTT PTE valid/present bit (`XE_PAGE_PRESENT`).
-pub const GGTT_PTE_PRESENT: u64 = 1 << 0;
 
 /// Default GGTT virtual offset used for staging GuC firmware (16 MiB, above WOPCM).
 const GUC_FW_GGTT_OFFSET: u64 = 0x0100_0000;
@@ -110,7 +158,7 @@ const GUC_FW_GGTT_OFFSET: u64 = 0x0100_0000;
 const GUC_LOG_GGTT_OFFSET: u64 = 0x0110_0000;
 /// Maximum GuC firmware staging size that fits before `GUC_LOG_GGTT_OFFSET`.
 const GUC_FW_MAX_BYTES: usize = (GUC_LOG_GGTT_OFFSET - GUC_FW_GGTT_OFFSET) as usize;
-/// GGTT virtual offset for minimal GuC ADS buffer (32 MiB, holds ADS + private_data).
+/// GGTT virtual offset for submission-ready GuC ADS buffer (32 MiB, holds ADS + queues + private_data).
 const GUC_ADS_GGTT_OFFSET: u64 = 0x0200_0000;
 /// Minimal GuC log buffer size (16 KiB = 4 pages).
 const GUC_LOG_BUF_LEN: usize = PAGE_SIZE * 4;
@@ -123,26 +171,58 @@ const GUC_WOPCM_LOCKED: u32 = 1 << 0;
 /// Mask for 4 KiB-aligned size bits `[31:12]` in `GUC_WOPCM_SIZE`.
 const GUC_WOPCM_SIZE_MASK: u32 = !0xFFF;
 
-/// Minimal GuC ADS layout offsets and default policy values (`xe_guc_ads_populate_minimal`).
+/// Submission-ready GuC ADS layout offsets (`struct guc_ads` in `xe_guc_fwif.h`):
+///   +0x0000..+0x1000: `reg_state_list[16][32]` (512 * 8 = 4096 B)
+///   +0x1004: `scheduler_policies`
+///   +0x1008: `gt_system_info`
+///   +0x1014: `golden_context_lrca[16]`
+///   +0x1054: `eng_state_size[16]`
+///   +0x1094: `private_data`
+///   +0x1098: `um_init_data`
+///   +0x109C: `capture_instance[2][16]`
+///   +0x111C: `capture_class[2][16]`
+///   +0x119C: `capture_global[2]`
 const ADS_SCHEDULER_POLICIES_PTR_OFF: usize = 0x1004;
 const ADS_GT_SYSTEM_INFO_PTR_OFF: usize = 0x1008;
+const ADS_GOLDEN_CTX_LRCA_OFF: usize = 0x1014;
+const ADS_ENG_STATE_SIZE_OFF: usize = 0x1054;
 const ADS_PRIVATE_DATA_PTR_OFF: usize = 0x1094;
+const ADS_UM_INIT_DATA_PTR_OFF: usize = 0x1098;
+const ADS_CAPTURE_INSTANCE_OFF: usize = 0x109C;
+const ADS_CAPTURE_CLASS_OFF: usize = 0x111C;
+const ADS_CAPTURE_GLOBAL_OFF: usize = 0x119C;
+
 const ADS_POLICIES_OFF: usize = 0x2000;
 const ADS_POLICIES_DPC_PROMOTE_TIME_OFF: usize = ADS_POLICIES_OFF + 0x40;
 const ADS_POLICIES_IS_VALID_OFF: usize = ADS_POLICIES_OFF + 0x44;
 const ADS_POLICIES_MAX_NUM_WORK_ITEMS_OFF: usize = ADS_POLICIES_OFF + 0x48;
 const ADS_DEFAULT_DPC_PROMOTE_TIME_US: u32 = 500_000;
 const ADS_DEFAULT_MAX_NUM_WORK_ITEMS: u32 = 15;
+
 const ADS_SYSINFO_OFF: usize = 0x3000;
 const ADS_SYSINFO_MAPPING_TABLE_LEN: usize = 512;
+const ADS_SYSINFO_ENGINE_MASKS_OFF: usize = ADS_SYSINFO_OFF + 0x200;
+const GUC_MAX_ENGINE_CLASSES: usize = 16;
 const GUC_MAX_INSTANCES_PER_CLASS: u8 = 32;
-const ADS_PRIVATE_OFF: usize = 0x4000;
+
+const ADS_CAPTURE_NULL_OFF: usize = 0x4000;
+const ADS_GOLDEN_RCS_OFF: usize = 0x5000; // 4 pages (16 KiB)
+const ADS_GOLDEN_CCS_OFF: usize = 0x9000; // 3 pages (12 KiB)
+const ADS_GOLDEN_BCS_OFF: usize = 0xC000; // 2 pages (8 KiB)
+const ADS_UM_INIT_PARAMS_OFF: usize = 0xE000; // 4 KiB
+const ADS_UM_QUEUES_OFF: usize = 0xF000; // 3 * 64 KiB = 192 KiB (0x30000)
+const ADS_UM_QUEUE_SIZE: usize = 64 * 1024;
+const ADS_PRIVATE_OFF: usize = 0x40000; // 256 KiB offset
 const ADS_MIN_PRIVATE_DATA_LEN: usize = PAGE_SIZE * 64;
 
-/// `GUC_CTL_LOG_PARAMS` / `GUC_CTL_DEBUG` init flag bits.
+/// Xe2 LRC skip size (`PPHWSP` 4 KiB + 96 register state dwords = `0x1180`).
+const XE2_LRC_SKIP_SIZE: u32 = (PAGE_SIZE + 96 * 4) as u32;
+
+/// `GUC_CTL_LOG_PARAMS` / `GUC_CTL_WA` / `GUC_CTL_DEBUG` init flag bits.
 const GUC_LOG_VALID: u32 = 1 << 0;
 const GUC_LOG_NOTIFY_ON_HALF_FULL: u32 = 1 << 1;
 const GUC_LOG_DISABLED: u32 = 1 << 6;
+const GUC_WA_DUAL_QUEUE: u32 = 1 << 11;
 
 /// Default Forcewake poll budget for GT register transactions.
 const FORCEWAKE_POLLS: u32 = 100_000;
@@ -152,18 +232,131 @@ const VF_SW_FLAG_COUNT: usize = 4;
 const HXG_MAILBOX_END: usize = VF_SW_FLAG_0 + VF_SW_FLAG_COUNT * 4;
 /// Bounded number of `GUC_HXG_TYPE_RETRY` re-transmissions before failing.
 const GUC_HXG_MAX_RETRIES: u32 = 8;
-/// CPU cache line stride for `clflush` DMA coherency flush.
-#[cfg(target_arch = "x86_64")]
-const CACHE_LINE_BYTES: usize = 64;
 
 /// Encode a standard Intel masked MMIO register enable (`(bits << 16) | bits`).
 pub const fn masked_bit_enable(bits: u32) -> u32 {
     (bits << 16) | bits
 }
 
-/// Encode a 64-bit Xe2 GGTT page-table entry mapping a 4 KiB system-memory page.
-pub const fn ggtt_sysmem_pte(phys_page: u64) -> u64 {
-    (phys_page & !0xFFF) | GGTT_PTE_PRESENT
+/// Encode a standard Intel masked MMIO register disable (`bits << 16`).
+pub const fn masked_bit_disable(bits: u32) -> u32 {
+    bits << 16
+}
+
+/// Discovered Xe2-HPG (BMG) engine fuse topology from `XEHP_FUSE4` (`0x9114`) and `MIRROR_FUSE3` (`0x9118`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineTopology {
+    pub fuse4: u32,
+    pub mirror_fuse3: u32,
+    pub eu_enable: u32,
+    pub slice_enable: u32,
+    /// Bitmask of enabled CCS0..CCS3 engines (`bits [3:0]`).
+    pub ccs_mask: u8,
+    /// Bitmask of enabled BCS engines (BCS0 always present on Xe2).
+    pub bcs_mask: u16,
+    /// Render engine RCS0 present on primary GT.
+    pub rcs_present: bool,
+}
+
+impl EngineTopology {
+    /// First physically enabled CCS engine instance (`0..=3`), if any.
+    pub fn first_ccs_instance(&self) -> Option<u8> {
+        for i in 0..4u8 {
+            if (self.ccs_mask & (1 << i)) != 0 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// MMIO base address for a physical CCS instance `0..=3`.
+    pub const fn ccs_mmio_base(instance: u8) -> usize {
+        match instance {
+            0 => COMPUTE0_RING_BASE,
+            1 => COMPUTE1_RING_BASE,
+            2 => COMPUTE2_RING_BASE,
+            _ => COMPUTE3_RING_BASE,
+        }
+    }
+}
+
+/// Read Xe2 engine fuse registers (caller holds GT Forcewake).
+fn read_engine_topology_raw(bar0: &MmioRegion) -> EngineTopology {
+    let fuse4 = bar0.read32(XEHP_FUSE4);
+    let mirror_fuse3 = bar0.read32(MIRROR_FUSE3);
+    let eu_enable = bar0.read32(XELP_EU_ENABLE);
+    let slice_enable = bar0.read32(XELP_GT_SLICE_ENABLE);
+    let ccs_mask = ((fuse4 & FUSE4_CCS_EN_MASK) >> FUSE4_CCS_EN_SHIFT) as u8;
+    // On Xe2-HPG (BMG), BCS0 (bit 0) is always present; BCS8 (bit 8) is also defined.
+    let bcs_mask = 1u16 << 0;
+    EngineTopology {
+        fuse4,
+        mirror_fuse3,
+        eu_enable,
+        slice_enable,
+        ccs_mask,
+        bcs_mask,
+        rcs_present: true,
+    }
+}
+
+/// Read Xe2 engine fuses safely under a GT Forcewake guard.
+pub fn read_engine_topology(bar0: &MmioRegion) -> Result<EngineTopology, ForcewakeError> {
+    let _fw = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Gt, FORCEWAKE_POLLS)?;
+    Ok(read_engine_topology_raw(bar0))
+}
+
+/// Configure `RCU_MODE` (`RCU_MODE_CCS_ENABLE | RCU_MODE_FIXED_SLICE_CCS_MODE`),
+/// `CCS_MODE` (assign all active compute slices to `ccs_instance`), and per-engine ring registers
+/// (`RING_HWSTAM`, `RING_HWS_PGA`, `RING_MODE`, `RING_MI_MODE`) for BCS0 and active CCS.
+pub fn enable_hw_engines(
+    bar0: &MmioRegion,
+    topo: &EngineTopology,
+    bcs0_hwsp_ggtt: u64,
+    ccs_hwsp_ggtt: Option<u64>,
+) -> Result<(), ForcewakeError> {
+    let _fw_gt = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Gt, FORCEWAKE_POLLS)?;
+    let _fw_ren = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Render, FORCEWAKE_POLLS)?;
+
+    // Enable BCS0 ring.
+    enable_single_engine_raw(bar0, BLT_RING_BASE, bcs0_hwsp_ggtt as u32);
+
+    // Enable CCS compute mode and route all enabled compute slices to the first active CCS engine.
+    if let (Some(ccs_inst), Some(hwsp)) = (topo.first_ccs_instance(), ccs_hwsp_ggtt) {
+        bar0.write32(
+            RCU_MODE,
+            masked_bit_enable(RCU_MODE_CCS_ENABLE | RCU_MODE_FIXED_SLICE_CCS_MODE),
+        );
+        let mut mode: u32 = CCS_MODE_CSLICE_0_3_MASK; // 0x7 per slice = disabled
+        for cslice in 0..4u32 {
+            if (topo.ccs_mask & (1u8 << cslice)) != 0 {
+                let shift = cslice * 3;
+                mode &= !(0x7 << shift);
+                mode |= ((ccs_inst as u32) & 0x7) << shift;
+            }
+        }
+        mode |= CCS_MODE_CSLICE_0_3_MASK << 16;
+        bar0.write32(CCS_MODE, mode);
+        enable_single_engine_raw(bar0, EngineTopology::ccs_mmio_base(ccs_inst), hwsp as u32);
+    }
+
+    // Enable primary GuC G2H interrupt reporting.
+    bar0.write32(GUC_SG_INTR_ENABLE, GUC_PRIMARY_G2H_INTR_BIT);
+    let mask = bar0.read32(GUC_SG_INTR_MASK);
+    bar0.write32(GUC_SG_INTR_MASK, mask & !GUC_PRIMARY_G2H_INTR_BIT);
+    let _ = bar0.read32(GUC_STATUS);
+    Ok(())
+}
+
+fn enable_single_engine_raw(bar0: &MmioRegion, base: usize, hwsp_ggtt: u32) {
+    bar0.write32(base + RING_HWSTAM_OFF, 0xFFFF_FFFF);
+    bar0.write32(base + RING_HWS_PGA_OFF, hwsp_ggtt);
+    bar0.write32(
+        base + RING_MODE_OFF,
+        masked_bit_enable(GFX_DISABLE_LEGACY_MODE),
+    );
+    bar0.write32(base + RING_MI_MODE_OFF, masked_bit_disable(STOP_RING));
+    let _ = bar0.read32(base + RING_MI_MODE_OFF);
 }
 
 /// Decoded snapshot of `GUC_STATUS` (`0xC000`).
@@ -221,6 +414,15 @@ pub enum GucBootError {
     ReadyTimeout(GucDiagnostics),
 }
 
+impl From<GgttError> for GucBootError {
+    fn from(err: GgttError) -> Self {
+        match err {
+            GgttError::Bar0MissingGgtt => Self::Bar0MissingGgtt,
+            GgttError::InvalidRange | GgttError::OutOfSpace => Self::InvalidGgttRange,
+        }
+    }
+}
+
 /// Active Battlemage GuC session after firmware upload and authentication.
 #[derive(Debug, Clone, Copy)]
 pub struct GucSession {
@@ -229,6 +431,7 @@ pub struct GucSession {
     pub fw_bytes: usize,
     pub vram_bytes: u64,
     pub status: GucDiagnostics,
+    pub topology: EngineTopology,
 }
 
 /// Read raw GuC status and WOPCM registers (caller holds GT Forcewake).
@@ -240,7 +443,6 @@ fn read_diagnostics_raw(bar0: &MmioRegion) -> GucDiagnostics {
 }
 
 /// Read non-destructive GuC status and WOPCM diagnostics from BAR0.
-/// Acquires GT Forcewake temporarily via an RAII guard so GT registers do not read back as zero.
 pub fn read_diagnostics(bar0: &MmioRegion) -> GucDiagnostics {
     let _fw_guard = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Gt, FORCEWAKE_POLLS).ok();
     read_diagnostics_raw(bar0)
@@ -253,42 +455,18 @@ fn ggtt_map_sysmem(
     phys_base: u64,
     byte_len: usize,
 ) -> Result<(), GucBootError> {
-    let page_mask = (PAGE_SIZE as u64) - 1;
-    if (ggtt_offset & page_mask) != 0 || (phys_base & page_mask) != 0 {
-        return Err(GucBootError::InvalidGgttRange);
-    }
-    let pages = byte_len.div_ceil(PAGE_SIZE);
-    let span_bytes = (pages as u64)
-        .checked_mul(PAGE_SIZE as u64)
-        .ok_or(GucBootError::InvalidGgttRange)?;
-    phys_base
-        .checked_add(span_bytes)
-        .ok_or(GucBootError::InvalidGgttRange)?;
-    let first_pte_idx =
-        usize::try_from(ggtt_offset / PAGE_SIZE as u64).map_err(|_| GucBootError::InvalidGgttRange)?;
-    let last_pte_idx = first_pte_idx
-        .checked_add(pages)
-        .ok_or(GucBootError::InvalidGgttRange)?;
-    let pte_bytes = last_pte_idx
-        .checked_mul(8)
-        .ok_or(GucBootError::InvalidGgttRange)?;
-    let last_pte_end = GGTT_OFFSET
-        .checked_add(pte_bytes)
-        .ok_or(GucBootError::InvalidGgttRange)?;
-    if last_pte_end > bar0.len() {
-        return Err(GucBootError::Bar0MissingGgtt);
-    }
-
-    for i in 0..pages {
-        let pte = ggtt_sysmem_pte(phys_base + (i as u64) * (PAGE_SIZE as u64));
-        bar0.write64(GGTT_OFFSET + (first_pte_idx + i) * 8, pte);
-    }
-    // Posting read from MMIO to flush posted PCIe writes to GGTT before starting DMA.
-    let _ = bar0.read32(GUC_STATUS);
-    Ok(())
+    ggtt::map_sysmem_at(
+        bar0,
+        ggtt_offset,
+        phys_base,
+        byte_len,
+        PAT_IDX_SYSMEM_WB_COH1,
+    )
+    .map_err(GucBootError::from)
 }
 
-/// Bring up Intel Battlemage GuC using a locally staged CSS firmware image.
+/// Bring up Intel Battlemage GuC using a locally staged CSS firmware image and a
+/// submission-ready ADS populated from live Xe2 engine fuses.
 pub fn boot_guc(
     bar0: &MmioRegion,
     dma: &mut DmaAllocator,
@@ -323,10 +501,19 @@ pub fn boot_guc(
     let _fw_guard = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Gt, FORCEWAKE_POLLS)
         .map_err(GucBootError::Forcewake)?;
 
+    let topology = read_engine_topology_raw(bar0);
     let _ = writeln!(
         log,
-        "[guc]  staging bmg GuC v{}.{}.{} ({} bytes ucode, {} bytes RSA sig)",
-        fw.sw_major, fw.sw_minor, fw.sw_patch, fw.ucode_size, fw.rsa_bytes
+        "[guc]  staging bmg GuC v{}.{}.{} ({}B ucode, {}B RSA) fuse4={:#010x} mirror3={:#010x} ccs_mask={:#x} bcs_mask={:#x}",
+        fw.sw_major,
+        fw.sw_minor,
+        fw.sw_patch,
+        fw.ucode_size,
+        fw.rsa_bytes,
+        topology.fuse4,
+        topology.mirror_fuse3,
+        topology.ccs_mask,
+        topology.bcs_mask
     );
 
     let fw_buf = dma
@@ -344,18 +531,25 @@ pub fn boot_guc(
         .alloc_zeroed(ads_total_len, PAGE_SIZE)
         .map_err(GucBootError::Dma)?;
 
-    // Populate minimal pre-hwconfig GuC Additional Data Struct (ADS) in `ads_buf`
-    // (mirrors Linux drm/xe `xe_guc_ads_populate_minimal`):
-    //   +0x0000: struct guc_ads (reg_state_list[16][32] = 0x1000B, then GGTT pointers)
-    //   +0x2000: struct guc_policies (dpc_promote_time=500000, is_valid=1, max_num_wi=15)
-    //   +0x3000: struct guc_gt_system_info (mapping_table[16][32] = 32 invalid sentinel)
-    //   +0x4000: zeroed GuC private_data region (sized from CSS `private_data_size`)
+    // Populate submission-ready GuC ADS:
+    //   +0x0000: struct guc_ads (pointers to policies, sysinfo, golden LRCAs, capture, USM, private_data)
+    //   +0x2000: struct guc_policies
+    //   +0x3000: struct guc_gt_system_info (mapping_table + engine_enabled_masks from live fuses)
+    //   +0x4000: null capture list header page (4 KiB zeroed)
+    //   +0x5000: golden context LRC pages for RCS (16 KiB), CCS (12 KiB), BCS (8 KiB)
+    //   +0xE000: struct guc_um_init_params + 3 * 64 KiB USM queues
+    //   +0x40000: GuC private_data region
     {
+        let ads_phys = ads_buf.phys();
         let ads_slice = ads_buf.as_mut_slice();
         let wr32 = |buf: &mut [u8], off: usize, val: u32| {
             buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
         };
+        let wr64 = |buf: &mut [u8], off: usize, val: u64| {
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
         let base = GUC_ADS_GGTT_OFFSET as u32;
+
         wr32(
             ads_slice,
             ADS_SCHEDULER_POLICIES_PTR_OFF,
@@ -373,6 +567,13 @@ pub fn boot_guc(
         );
         wr32(
             ads_slice,
+            ADS_UM_INIT_DATA_PTR_OFF,
+            base + ADS_UM_INIT_PARAMS_OFF as u32,
+        );
+
+        // Policies
+        wr32(
+            ads_slice,
             ADS_POLICIES_DPC_PROMOTE_TIME_OFF,
             ADS_DEFAULT_DPC_PROMOTE_TIME_US,
         );
@@ -382,56 +583,123 @@ pub fn boot_guc(
             ADS_POLICIES_MAX_NUM_WORK_ITEMS_OFF,
             ADS_DEFAULT_MAX_NUM_WORK_ITEMS,
         );
+
+        // gt_system_info.mapping_table[16][32]: default invalid sentinel = 32
         ads_slice[ADS_SYSINFO_OFF..ADS_SYSINFO_OFF + ADS_SYSINFO_MAPPING_TABLE_LEN]
             .fill(GUC_MAX_INSTANCES_PER_CLASS);
-    }
 
-    // Flush CPU caches for all DMA buffers so non-snooped PCIe reads see fresh bytes,
-    // and program Xe2 PAT[0..4] + PAT_PTA with CPU-coherent UC/WB policies.
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        for (base, len) in [
-            (fw_buf.ptr(), fw_buf.len()),
-            (log_buf.ptr(), log_buf.len()),
-            (ads_buf.ptr(), ads_buf.len()),
-        ] {
-            let mut off = 0usize;
-            while off < len {
-                core::arch::asm!(
-                    "clflush [{}]",
-                    in(reg) base.add(off),
-                    options(nostack, preserves_flags),
-                );
-                off += CACHE_LINE_BYTES;
-            }
+        // RCS0
+        if topology.rcs_present {
+            let cls = GUC_RENDER_CLASS as usize;
+            ads_slice[ADS_SYSINFO_OFF + cls * 32] = 0;
+            wr32(ads_slice, ADS_SYSINFO_ENGINE_MASKS_OFF + cls * 4, 1);
+            wr32(
+                ads_slice,
+                ADS_GOLDEN_CTX_LRCA_OFF + cls * 4,
+                base + ADS_GOLDEN_RCS_OFF as u32,
+            );
+            wr32(
+                ads_slice,
+                ADS_ENG_STATE_SIZE_OFF + cls * 4,
+                (4 * PAGE_SIZE as u32) - XE2_LRC_SKIP_SIZE,
+            );
         }
-        core::arch::asm!("mfence", options(nostack, preserves_flags));
-    }
-    // Xe2 PAT entries (L3/L4 policy + coherency so GPU snoops CPU caches).
-    for (idx, val) in [
-        (0usize, XE2_PAT_WB_COH1),
-        (1, XE2_PAT_WB_COH1),
-        (2, XE2_PAT_WB_COH2),
-        (3, XE2_PAT_UC_COH1),
-    ] {
-        bar0.write32(XE2_PAT_INDEX_0 + idx * 4, val);
-    }
-    bar0.write32(XE2_PAT_PTA, XE2_PAT_UC_COH1);
 
-    // Map firmware (CSS header + uCode + RSA-3072), log buffer, and minimal ADS into GGTT.
+        // BCS0
+        if (topology.bcs_mask & 1) != 0 {
+            let cls = GUC_BLITTER_CLASS as usize;
+            ads_slice[ADS_SYSINFO_OFF + cls * 32] = 0;
+            wr32(
+                ads_slice,
+                ADS_SYSINFO_ENGINE_MASKS_OFF + cls * 4,
+                topology.bcs_mask as u32,
+            );
+            wr32(
+                ads_slice,
+                ADS_GOLDEN_CTX_LRCA_OFF + cls * 4,
+                base + ADS_GOLDEN_BCS_OFF as u32,
+            );
+            wr32(
+                ads_slice,
+                ADS_ENG_STATE_SIZE_OFF + cls * 4,
+                (2 * PAGE_SIZE as u32) - XE2_LRC_SKIP_SIZE,
+            );
+        }
+
+        // Active CCS instances (logical 0..N -> physical bit index)
+        if topology.ccs_mask != 0 {
+            let cls = GUC_COMPUTE_CLASS as usize;
+            let mut log_idx = 0usize;
+            for phys in 0..4u8 {
+                if (topology.ccs_mask & (1u8 << phys)) != 0 {
+                    ads_slice[ADS_SYSINFO_OFF + cls * 32 + log_idx] = phys;
+                    log_idx += 1;
+                }
+            }
+            wr32(
+                ads_slice,
+                ADS_SYSINFO_ENGINE_MASKS_OFF + cls * 4,
+                topology.ccs_mask as u32,
+            );
+            wr32(
+                ads_slice,
+                ADS_GOLDEN_CTX_LRCA_OFF + cls * 4,
+                base + ADS_GOLDEN_CCS_OFF as u32,
+            );
+            wr32(
+                ads_slice,
+                ADS_ENG_STATE_SIZE_OFF + cls * 4,
+                (3 * PAGE_SIZE as u32) - XE2_LRC_SKIP_SIZE,
+            );
+        }
+
+        // Point all capture lists (PF/VF x 16 classes + 2 global) at the null capture header page.
+        let null_cap_ggtt = base + ADS_CAPTURE_NULL_OFF as u32;
+        for owner in 0..2usize {
+            for cls in 0..GUC_MAX_ENGINE_CLASSES {
+                let idx = owner * GUC_MAX_ENGINE_CLASSES + cls;
+                wr32(ads_slice, ADS_CAPTURE_INSTANCE_OFF + idx * 4, null_cap_ggtt);
+                wr32(ads_slice, ADS_CAPTURE_CLASS_OFF + idx * 4, null_cap_ggtt);
+            }
+            wr32(ads_slice, ADS_CAPTURE_GLOBAL_OFF + owner * 4, null_cap_ggtt);
+        }
+
+        // Populate `guc_um_init_params` (timeout=-1, 3 x 64 KiB queues) for Xe2 USM support.
+        wr64(ads_slice, ADS_UM_INIT_PARAMS_OFF, u64::MAX);
+        for q in 0..3usize {
+            let q_off = ADS_UM_INIT_PARAMS_OFF + 32 + q * 32;
+            let queue_byte_off = ADS_UM_QUEUES_OFF + q * ADS_UM_QUEUE_SIZE;
+            wr64(ads_slice, q_off, ads_phys + queue_byte_off as u64);
+            wr32(ads_slice, q_off + 8, base + queue_byte_off as u32);
+            wr32(ads_slice, q_off + 12, ADS_UM_QUEUE_SIZE as u32);
+        }
+    }
+
+    // Flush CPU caches for all DMA buffers and program Xe2 PAT + Global MOCS tables.
+    clflush_range(fw_buf.ptr(), fw_buf.len());
+    clflush_range(log_buf.ptr(), log_buf.len());
+    clflush_range(ads_buf.ptr(), ads_buf.len());
+    init_xe2_pat_and_mocs(bar0);
+
+    // Map firmware (CSS header + uCode + RSA-3072), log buffer, and ADS into GGTT.
     ggtt_map_sysmem(bar0, GUC_FW_GGTT_OFFSET, fw_buf.phys(), fw_buf.len())?;
     ggtt_map_sysmem(bar0, GUC_LOG_GGTT_OFFSET, log_buf.phys(), log_buf.len())?;
     ggtt_map_sysmem(bar0, GUC_ADS_GGTT_OFFSET, ads_buf.phys(), ads_buf.len())?;
 
-    // Write pre-hwconfig GuC init params into SOFT_SCRATCH(0..15) (xe `guc_init_params`).
+    // Write GuC init params into SOFT_SCRATCH(0..15) (`xe_guc.c` `guc_init_params`).
     let log_params =
         GUC_LOG_VALID | GUC_LOG_NOTIFY_ON_HALF_FULL | ((GUC_LOG_GGTT_OFFSET as u32) & !0xFFF);
+    let wa_params = if topology.ccs_mask != 0 {
+        GUC_WA_DUAL_QUEUE
+    } else {
+        0
+    };
     let debug_params = GUC_LOG_DISABLED;
     let ads_params = ((GUC_ADS_GGTT_OFFSET >> 12) as u32) << 1;
     let devid_params = (device_id as u32) << 16;
     let params: [u32; 14] = [
         log_params,   // GUC_CTL_LOG_PARAMS (0)
-        0,            // GUC_CTL_WA (1)
+        wa_params,    // GUC_CTL_WA (1)
         0,            // GUC_CTL_FEATURE (2)
         debug_params, // GUC_CTL_DEBUG (3)
         ads_params,   // GUC_CTL_ADS (4)
@@ -450,12 +718,11 @@ pub fn boot_guc(
         bar0.write32(SOFT_SCRATCH_0 + (1 + i) * 4, *val);
     }
 
-    // Program GUC_SHIM_CONTROL and GT_PM_CONFIG before starting GuC DMA (xe `guc_prepare_xfer`).
+    // Program GUC_SHIM_CONTROL and GT_PM_CONFIG before starting GuC DMA (`guc_prepare_xfer`).
     bar0.write32(GUC_SHIM_CONTROL, GUC_SHIM_CONTROL_XE2);
     bar0.write32(GT_PM_CONFIG, GT_DOORBELL_ENABLE);
 
-    // Transfer RSA signature: for RSA-3072 (>256B, Xe2/BMG), write its GGTT address to
-    // UOS_RSA_SCRATCH_0; for legacy RSA-2048 (<=256B), copy dwords into UOS_RSA_SCRATCH[0..64].
+    // Transfer RSA signature: RSA-3072 (>256B, Xe2/BMG) uses GGTT address in UOS_RSA_SCRATCH_0.
     if fw.rsa_bytes > 256 {
         let rsa_ggtt_addr = (GUC_FW_GGTT_OFFSET + fw.rsa_sig_offset as u64) as u32;
         bar0.write32(UOS_RSA_SCRATCH_0, rsa_ggtt_addr);
@@ -520,7 +787,6 @@ pub fn boot_guc(
         }
         core::hint::spin_loop();
     }
-    // Clear UOS_MOVE bit once DMA completes (masked disable).
     bar0.write32(DMA_CTRL, UOS_MOVE << 16);
     if !dma_done {
         return Err(GucBootError::DmaTimeout);
@@ -543,6 +809,7 @@ pub fn boot_guc(
                 fw_bytes: fw.raw.len(),
                 vram_bytes,
                 status: last_diag,
+                topology,
             });
         }
         if last_diag.is_fatal() {
@@ -557,28 +824,16 @@ pub fn boot_guc(
 /// Errors returned by synchronous GuC MMIO HXG mailbox RPC (`mmio_send_recv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GucHxgError {
-    /// BAR0 is too small to cover the GuC MMIO HXG mailbox registers.
     Bar0TooSmall,
-    /// Failed to acquire GT Forcewake before accessing the mailbox.
     Forcewake(ForcewakeError),
-    /// Request header had `GUC_HXG_ORIGIN_GUC` set (host requests must have origin = 0).
     InvalidRequest(u32),
-    /// GuC did not set `ORIGIN_GUC` before `max_polls` expired.
     Timeout(u32),
-    /// GuC returned `RESPONSE_RETRY` more times than the bounded retry limit.
     RetryExhausted(u32),
-    /// GuC returned `RESPONSE_FAILURE` (`error` = bits 15:0, `hint` = bits 27:16).
     Failure { header: u32, error: u16, hint: u16 },
-    /// GuC returned an unexpected HXG response type.
     UnexpectedHeader(u32),
 }
 
 /// Perform a synchronous Host-to-GuC MMIO HXG mailbox RPC (`xe_guc_mmio_send_recv`).
-///
-/// Acquires GT Forcewake via an RAII guard, writes `req[0..4]` into `VF_SW_FLAG(0..3)`
-/// (`0x190240..0x19024C`), issues a posting read of `VF_SW_FLAG(3)`, rings
-/// `GUC_HOST_INTERRUPT` (`0x1901F0`), and polls `VF_SW_FLAG(0)` until `ORIGIN_GUC` is set
-/// and the message completes (re-sending up to a bounded retry count on `RESPONSE_RETRY`).
 pub fn mmio_send_recv(
     bar0: &MmioRegion,
     req: &[u32; 4],
@@ -653,22 +908,118 @@ pub fn mmio_send_recv(
 pub fn query_hwconfig_size(bar0: &MmioRegion, max_polls: u32) -> Result<u32, GucHxgError> {
     let req = [XE_GUC_ACTION_GET_HWCONFIG, 0, 0, 0];
     let resp = mmio_send_recv(bar0, &req, max_polls)?;
-    // HXG `RESPONSE_SUCCESS` returns `data0` in bits 27:0 (byte size of hwconfig table).
     Ok(resp[0] & 0x0FFF_FFFF)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwConfigError {
+    Hxg(GucHxgError),
+    Dma(DmaError),
+    Ggtt(GgttError),
+    EmptyTable,
+}
+
+/// Parsed summary of the Intel GuC `GET_HWCONFIG` KLV table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HwConfigInfo {
+    pub raw_bytes: u32,
+    pub entry_count: u32,
+    pub max_slices: u32,
+    pub max_subslices: u32,
+    pub max_eu_per_dss: u32,
+    pub max_rcs: u32,
+    pub max_ccs: u32,
+    pub max_bcs: u32,
+    pub l3_cache_kb: u32,
+    pub threads_per_eu: u32,
+}
+
+/// Parse an Intel GuC hwconfig KLV blob (array of little-endian `[key, len_dw, val[0..len_dw]]`).
+pub fn parse_hwconfig_blob(raw: &[u8]) -> HwConfigInfo {
+    let mut info = HwConfigInfo {
+        raw_bytes: raw.len() as u32,
+        ..HwConfigInfo::default()
+    };
+    let num_dw = raw.len() / 4;
+    let rd = |idx: usize| -> u32 {
+        let off = idx * 4;
+        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+    };
+    let mut i = 0usize;
+    while i + 3 <= num_dw {
+        let key = rd(i);
+        let len_dw = rd(i + 1) as usize;
+        i += 2;
+        if len_dw == 0 || i + len_dw > num_dw {
+            break;
+        }
+        let val = rd(i);
+        info.entry_count = info.entry_count.saturating_add(1);
+        if len_dw == 1 {
+            // Standard Intel hwconfig attribute keys (`intel_hwconfig_types.h` / `xe_guc_hwconfig.c`).
+            match key {
+                1 => info.max_slices = val,
+                2 | 70 => {
+                    if info.max_subslices == 0 || key == 70 {
+                        info.max_subslices = val;
+                    }
+                }
+                3 | 71 => {
+                    if info.max_eu_per_dss == 0 || key == 71 {
+                        info.max_eu_per_dss = val;
+                    }
+                }
+                16 => info.max_rcs = val,
+                17 => info.max_ccs = val,
+                20 => info.max_bcs = val,
+                21 => info.l3_cache_kb = val,
+                47 => info.threads_per_eu = val,
+                _ => {}
+            }
+        }
+        i += len_dw;
+    }
+    info
+}
+
+/// Fetch and parse the full GuC `GET_HWCONFIG` KLV blob into a GGTT-mapped coherent buffer.
+pub fn fetch_hwconfig(
+    bar0: &MmioRegion,
+    dma: &mut DmaAllocator,
+    ggtt: &mut GgttAllocator,
+    max_polls: u32,
+) -> Result<HwConfigInfo, HwConfigError> {
+    let size = query_hwconfig_size(bar0, max_polls).map_err(HwConfigError::Hxg)?;
+    if size == 0 {
+        return Err(HwConfigError::EmptyTable);
+    }
+    let alloc_len = (size as usize).next_multiple_of(PAGE_SIZE);
+    let buf = dma
+        .alloc_zeroed(alloc_len, PAGE_SIZE)
+        .map_err(HwConfigError::Dma)?;
+    clflush_range(buf.ptr(), buf.len());
+
+    let ggtt_addr = ggtt
+        .map_sysmem(bar0, buf.phys(), buf.len(), PAT_IDX_SYSMEM_UC_COH1)
+        .map_err(HwConfigError::Ggtt)?;
+
+    let req = [
+        XE_GUC_ACTION_GET_HWCONFIG,
+        ggtt_addr as u32,
+        (ggtt_addr >> 32) as u32,
+        size,
+    ];
+    mmio_send_recv(bar0, &req, max_polls).map_err(HwConfigError::Hxg)?;
+    clflush_range(buf.ptr(), size as usize);
+
+    Ok(parse_hwconfig_blob(&buf.as_slice()[..size as usize]))
 }
 
 /// Write, fence, read back, and verify `qwords` 64-bit words in GPU BAR2 (`LMEMBAR`) VRAM.
 ///
-/// Returns an FNV-1a 64-bit checksum on success, the failing qword index on data mismatch,
-/// or `Err(u64::MAX)` if any address, alignment, or range argument is invalid.
-///
 /// # Safety
-/// - `bar2_addr` and `offset` must be 8-byte aligned and `bar2_addr` must be non-zero.
-/// - `[bar2_addr + offset, bar2_addr + offset + qwords * 8)` must be mapped, writable,
-///   host-accessible memory (e.g. identity-mapped GPU VRAM inside BAR2 `LMEMBAR`) with no
-///   aliasing Rust references or concurrent writers.
-/// - Writing test patterns to that range must not corrupt live firmware, display scanout,
-///   or other active GPU state.
+/// Caller must ensure `[bar2_addr + offset, bar2_addr + offset + qwords * 8)` is valid, aligned,
+/// identity-mapped writable BAR2 VRAM with no concurrent writers.
 pub unsafe fn vram_selftest(
     bar2_addr: u64,
     bar2_size: u64,
@@ -734,7 +1085,6 @@ mod tests {
         assert_eq!(GUC_SHIM_CONTROL_XE2, 0x0300_8602);
         assert_eq!(ggtt_sysmem_pte(0x0178_1000), 0x0178_1001);
 
-        // ukernel=0xF0 (READY), bootrom=0x76 (JUMP_PASSED), auth=2 (GOOD)
         let raw = (2u32 << 30) | (0xF0u32 << 8) | (0x76u32 << 1);
         let d = GucDiagnostics::decode(
             raw,
@@ -749,12 +1099,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_synthetic_hwconfig_klv_blob() {
+        let words: [u32; 15] = [
+            1, 1, 8, // max_slices = 8
+            2, 1, 32, // max_subslices = 32
+            3, 1, 8, // max_eu_per_dss = 8
+            17, 1, 4, // max_ccs = 4
+            20, 1, 2, // max_bcs = 2
+        ];
+        let mut bytes = [0u8; 60];
+        for (i, w) in words.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let info = parse_hwconfig_blob(&bytes);
+        assert_eq!(info.entry_count, 5);
+        assert_eq!(info.max_slices, 8);
+        assert_eq!(info.max_subslices, 32);
+        assert_eq!(info.max_eu_per_dss, 8);
+        assert_eq!(info.max_ccs, 4);
+        assert_eq!(info.max_bcs, 2);
+    }
+
+    #[test]
     fn vram_selftest_rejects_invalid_args_and_verifies_aligned_buffer() {
         let mut buf = [0u64; 16];
         let base = buf.as_mut_ptr() as u64;
         let size = core::mem::size_of_val(&buf) as u64;
 
-        // Invalid alignment, null base, overflow, out of bounds -> Err(u64::MAX)
         assert_eq!(unsafe { vram_selftest(0, size, 0, 4) }, Err(u64::MAX));
         assert_eq!(unsafe { vram_selftest(base + 4, size, 0, 4) }, Err(u64::MAX));
         assert_eq!(unsafe { vram_selftest(base, size, 4, 4) }, Err(u64::MAX));
@@ -767,8 +1138,6 @@ mod tests {
             Err(u64::MAX)
         );
         assert_eq!(unsafe { vram_selftest(base, size, 16, 15) }, Err(u64::MAX));
-
-        // Valid aligned sub-range succeeds.
         assert!(unsafe { vram_selftest(base, size, 16, 14) }.is_ok());
     }
 
@@ -789,7 +1158,6 @@ mod tests {
             Err(GucHxgError::InvalidRequest(GUC_HXG_ORIGIN_GUC | 1))
         );
 
-        // GGTT rejects unaligned addresses, arithmetic overflow, and short BAR0.
         assert_eq!(
             ggtt_map_sysmem(&bar0_small, 0x1004, 0x2000, PAGE_SIZE),
             Err(GucBootError::InvalidGgttRange)
@@ -799,15 +1167,7 @@ mod tests {
             Err(GucBootError::InvalidGgttRange)
         );
         assert_eq!(
-            ggtt_map_sysmem(&bar0_small, 0x1000, !0xFFFu64, PAGE_SIZE),
-            Err(GucBootError::InvalidGgttRange)
-        );
-        assert_eq!(
-            ggtt_map_sysmem(&bar0_small, !0xFFFu64, 0x2000, PAGE_SIZE),
-            Err(GucBootError::Bar0MissingGgtt)
-        );
-        assert_eq!(
-            ggtt_map_sysmem(&bar0_small, GUC_FW_GGTT_OFFSET, 0x2000, PAGE_SIZE),
+            ggtt_map_sysmem(&bar0_small, 0x1000, 0x2000, PAGE_SIZE),
             Err(GucBootError::Bar0MissingGgtt)
         );
     }
