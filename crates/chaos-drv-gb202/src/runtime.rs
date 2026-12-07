@@ -55,7 +55,7 @@ pub const QMD_STRIDE: usize = 512;
 /// Stride per constant-buffer `c[0x0]` slot (1 KiB, 64 B hardware alignment).
 pub const CB0_STRIDE: usize = 1024;
 /// Compute pushbuffer capacity in bytes (64 KiB = 16,384 u32 words; last 64 B reserved for tail WFI sem).
-pub const COMPUTE_PB_BYTES: usize = 64 * 1024;
+pub const COMPUTE_PB_BYTES: usize = 128 * 1024;
 const COMPUTE_PB_USABLE_WORDS: usize = (COMPUTE_PB_BYTES - 64) / 4;
 const COMPUTE_PB_SEM_OFF: usize = COMPUTE_PB_BYTES - 64;
 
@@ -137,6 +137,7 @@ pub struct BlackwellRuntime {
     slice_entry_pending: bool,
     chain_active: bool,
     chain_prev_slot: Option<usize>,
+    wave_open: bool,
     qmd_task_chasing: bool,
     qmd_cbuf0_prefetch: bool,
 
@@ -442,6 +443,7 @@ impl BlackwellRuntime {
             slice_entry_pending: true,
             chain_active: false,
             chain_prev_slot: None,
+            wave_open: false,
             qmd_task_chasing: false,
             qmd_cbuf0_prefetch: false,
             ce,
@@ -686,6 +688,7 @@ impl BlackwellRuntime {
         self.slice_entry_pending = true;
         self.chain_active = false;
         self.chain_prev_slot = None;
+        self.wave_open = false;
     }
 
     /// Mark the start of a reusable [`GraphSlice`] inside the current recording arena.
@@ -693,18 +696,28 @@ impl BlackwellRuntime {
     pub fn begin_graph_slice(&mut self) -> usize {
         self.chain_active = false;
         self.chain_prev_slot = None;
+        self.wave_open = false;
         self.slice_entry_pending = true;
         self.batch_pb_words * 4
     }
 
-    /// Start a hardware-chained [`GraphSlice`] where consecutive `push_kernel` calls link
-    /// directly via Blackwell SKED `DEPENDENT_QMD0` (1 pushbuffer launch + 1 trailing WFI).
+    /// Start a hardware-chained [`GraphSlice`] where consecutive `wait_after = true`
+    /// `push_kernel` calls link directly via Blackwell SKED `DEPENDENT_QMD0`, while
+    /// `wait_after = false` opens a true parallel pushbuffer `SEND_PCAS` wave drained
+    /// by a single `WAIT_FOR_IDLE` on the wave's closing `wait_after = true` launch.
     #[inline]
     pub fn begin_chained_graph_slice(&mut self) -> usize {
         self.chain_active = true;
         self.chain_prev_slot = None;
+        self.wave_open = false;
         self.slice_entry_pending = true;
         self.batch_pb_words * 4
+    }
+
+    /// Returns `true` while a parallel `SEND_PCAS` wave is open inside a chained slice.
+    #[inline]
+    pub fn is_wave_open(&self) -> bool {
+        self.wave_open
     }
 
     /// Finalize a [`GraphSlice`] started at `start_pb_offset`.
@@ -730,9 +743,10 @@ impl BlackwellRuntime {
         &mut self,
         start_pb_offset: usize,
     ) -> Result<GraphSlice, ExecError> {
-        let need_wfi = self.chain_active && self.chain_prev_slot.is_some();
+        let need_wfi = self.chain_active && (self.chain_prev_slot.is_some() || self.wave_open);
         self.chain_active = false;
         self.chain_prev_slot = None;
+        self.wave_open = false;
         self.slice_entry_pending = true;
         if need_wfi {
             self.push_gr_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0))?;
@@ -926,9 +940,14 @@ impl BlackwellRuntime {
             return Err(ExecError::InvalidArgument);
         }
         // Pre-check all capacities BEFORE mutating `batch_qmd_count` or `gr_pb`.
-        // When starting a chained slice, reserve 4 words (3 for SEND_PCAS + 1 for trailing WFI).
         let needed_pb_words = if self.chain_active {
-            if self.chain_prev_slot.is_some() { 0 } else { 4 }
+            if !self.wave_open && wait_after {
+                if self.chain_prev_slot.is_some() { 0 } else { 4 }
+            } else if !self.wave_open {
+                usize::from(self.chain_prev_slot.is_some()) + 4
+            } else {
+                3 + usize::from(wait_after)
+            }
         } else {
             3 + usize::from(wait_after)
         };
@@ -983,11 +1002,26 @@ impl BlackwellRuntime {
         }
 
         if self.chain_active {
-            if let Some(prev_slot) = self.chain_prev_slot {
-                let prev_off = prev_slot * QMD_STRIDE;
-                let prev_qmd = &mut self.qmd_ring.as_mut_slice()[prev_off..prev_off + 384];
-                QmdV5::patch_dependent_qmd0_bytes(prev_qmd, va_qmd, true);
+            if !self.wave_open && wait_after {
+                if let Some(prev_slot) = self.chain_prev_slot {
+                    let prev_off = prev_slot * QMD_STRIDE;
+                    let prev_qmd = &mut self.qmd_ring.as_mut_slice()[prev_off..prev_off + 384];
+                    QmdV5::patch_dependent_qmd0_bytes(prev_qmd, va_qmd, true);
+                } else {
+                    self.push_gr_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1))?;
+                    self.push_gr_word((va_qmd >> 8) as u32)?;
+                    self.push_gr_word(method_immd(
+                        SUBCH_COMPUTE,
+                        COMPUTE_SEND_SIGNALING_PCAS2_B,
+                        COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE,
+                    ))?;
+                }
+                self.chain_prev_slot = Some(slot);
             } else {
+                if !self.wave_open && self.chain_prev_slot.is_some() {
+                    self.push_gr_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0))?;
+                    self.chain_prev_slot = None;
+                }
                 self.push_gr_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1))?;
                 self.push_gr_word((va_qmd >> 8) as u32)?;
                 self.push_gr_word(method_immd(
@@ -995,8 +1029,13 @@ impl BlackwellRuntime {
                     COMPUTE_SEND_SIGNALING_PCAS2_B,
                     COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE,
                 ))?;
+                if wait_after {
+                    self.push_gr_word(method_immd(SUBCH_COMPUTE, COMPUTE_WAIT_FOR_IDLE, 0))?;
+                    self.wave_open = false;
+                } else {
+                    self.wave_open = true;
+                }
             }
-            self.chain_prev_slot = Some(slot);
         } else {
             self.push_gr_word(method_inc(SUBCH_COMPUTE, COMPUTE_SEND_PCAS_A, 1))?;
             self.push_gr_word((va_qmd >> 8) as u32)?;
