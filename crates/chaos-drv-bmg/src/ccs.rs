@@ -217,12 +217,16 @@ fn parse_yaml_u32_triple(bytes: &[u8]) -> Option<[u32; 3]> {
     if idx == 3 { Some(out) } else { None }
 }
 
-/// Minimal `#![no_std]` parser for Intel ZEBin `.ze_info` YAML `execution_env` fields.
+/// Minimal `#![no_std]` parser for Intel ZEBin `.ze_info` YAML `execution_env` and
+/// `per_thread_memory_buffers` fields (catches both `spill_size` and legacy `spill_mem_size`,
+/// plus `type: scratch` per-thread scratch buffers emitted by `ocloc` ZEBin v1.73+).
 pub fn parse_ze_info(yaml: &[u8]) -> ZeInfoMeta {
     let mut meta = ZeInfoMeta {
         found: true,
         ..ZeInfoMeta::default()
     };
+    let mut in_ptmb = false;
+    let mut ptmb_is_scratch = false;
     for raw_line in yaml.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let mut s = 0usize;
@@ -236,6 +240,30 @@ pub fn parse_ze_info(yaml: &[u8]) -> ZeInfoMeta {
         let key = &trimmed[..colon];
         let val = &trimmed[colon + 1..];
         match key {
+            b"per_thread_memory_buffers" => {
+                in_ptmb = true;
+                ptmb_is_scratch = false;
+            }
+            b"execution_env"
+            | b"payload_arguments"
+            | b"user_attributes"
+            | b"kernels_misc_info"
+            | b"name" => {
+                in_ptmb = false;
+                ptmb_is_scratch = false;
+            }
+            b"type" if in_ptmb => {
+                let mut i = 0;
+                while i < val.len() && (val[i] == b' ' || val[i] == b'\t') {
+                    i += 1;
+                }
+                ptmb_is_scratch = val[i..].starts_with(b"scratch");
+            }
+            b"size" if in_ptmb && ptmb_is_scratch => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.spill_mem_size = meta.spill_mem_size.max(v);
+                }
+            }
             b"grf_count" => {
                 if let Some(v) = parse_ascii_u32(val) {
                     meta.grf_count = v as u16;
@@ -251,9 +279,9 @@ pub fn parse_ze_info(yaml: &[u8]) -> ZeInfoMeta {
                     meta.slm_size = v;
                 }
             }
-            b"spill_mem_size" => {
+            b"spill_size" | b"spill_mem_size" => {
                 if let Some(v) = parse_ascii_u32(val) {
-                    meta.spill_mem_size = v;
+                    meta.spill_mem_size = meta.spill_mem_size.max(v);
                 }
             }
             b"barrier_count" => {
@@ -1588,15 +1616,23 @@ mod tests {
 
     #[test]
     fn parse_ze_info_extracts_spill_slm_dpas_and_grf() {
-        let sample = b"version: '1.73'\nkernels:\n  - name: xmx_gemm\n    execution_env:\n      grf_count: 256\n      simd_size: 16\n      slm_size: 4096\n      has_dpas: true\n      spill_mem_size: 64\n      barrier_count: 1\n      required_work_group_size: [ 16, 4, 2 ]\n";
+        // Real ocloc ZEBin v1.73 format emits `spill_size:` + `per_thread_memory_buffers` scratch
+        // (while `payload_arguments` also has `size: 8` which must NOT be confused with scratch).
+        let sample = b"version: '1.73'\nkernels:\n  - name: xmx_gemm\n    execution_env:\n      grf_count: 128\n      simd_size: 16\n      slm_size: 4096\n      has_dpas: true\n      spill_size: 3584\n      barrier_count: 1\n      required_work_group_size: [ 16, 4, 2 ]\n    payload_arguments:\n      - arg_type: arg_bypointer\n        size: 8\n    per_thread_memory_buffers:\n      - type: scratch\n        usage: single_space\n        size: 4096\n";
         let m = parse_ze_info(sample);
         assert!(m.found);
-        assert_eq!(m.grf_count, 256);
+        assert_eq!(m.grf_count, 128);
         assert_eq!(m.simd_size, 16);
         assert_eq!(m.slm_size, 4096);
         assert!(m.has_dpas);
-        assert_eq!(m.spill_mem_size, 64);
+        assert_eq!(m.spill_mem_size, 4096);
         assert_eq!(m.barrier_count, 1);
         assert_eq!(m.req_wg_size, [16, 4, 2]);
+
+        // Clean kernel with payload_arguments `size: 8` must report 0 spill.
+        let clean = b"version: '1.73'\nkernels:\n  - name: xmx_gemm\n    execution_env:\n      grf_count: 256\n      simd_size: 16\n      has_dpas: true\n    payload_arguments:\n      - arg_type: arg_bypointer\n        size: 8\n";
+        let mc = parse_ze_info(clean);
+        assert_eq!(mc.spill_mem_size, 0);
+        assert_eq!(mc.grf_count, 256);
     }
 }
