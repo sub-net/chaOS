@@ -350,22 +350,38 @@ pub fn enable_hw_engines(
     // Enable BCS0 ring.
     enable_single_engine_raw(bar0, BLT_RING_BASE, bcs0_hwsp_ggtt as u32);
 
-    // Enable CCS compute mode and route all enabled compute slices to the first active CCS engine.
+    // Enable CCS compute mode. Match Linux drm/xe (`xe_hw_engine.c` + `xe_gt_ccs_mode.c`):
+    // only enable `RCU_MODE_FIXED_SLICE_CCS_MODE` and program `CCS_MODE` when multiple CCS
+    // engines are fused on (`ccs_mask.count_ones() > 1`). On single-CCS BMG-G31 (`ccs_mask=0x1`),
+    // enabling fixed-slice mode with `ccs_mask` as the cslice mask disables cslices 1..3
+    // (75% of the GPU's 32 Xe2-cores). Explicitly clear fixed-slice mode and route all 4 cslices
+    // to `ccs_inst` so CCS0 utilizes 100% of the die.
     if let (Some(ccs_inst), Some(hwsp)) = (topo.first_ccs_instance(), ccs_hwsp_ggtt) {
-        bar0.write32(
-            RCU_MODE,
-            masked_bit_enable(RCU_MODE_CCS_ENABLE | RCU_MODE_FIXED_SLICE_CCS_MODE),
-        );
-        let mut mode: u32 = CCS_MODE_CSLICE_0_3_MASK; // 0x7 per slice = disabled
-        for cslice in 0..4u32 {
-            if (topo.ccs_mask & (1u8 << cslice)) != 0 {
-                let shift = cslice * 3;
-                mode &= !(0x7 << shift);
-                mode |= ((ccs_inst as u32) & 0x7) << shift;
+        if topo.ccs_mask.count_ones() > 1 {
+            bar0.write32(
+                RCU_MODE,
+                masked_bit_enable(RCU_MODE_CCS_ENABLE | RCU_MODE_FIXED_SLICE_CCS_MODE),
+            );
+            let mut mode: u32 = CCS_MODE_CSLICE_0_3_MASK; // 0x7 per slice = disabled
+            for cslice in 0..4u32 {
+                if (topo.ccs_mask & (1u8 << cslice)) != 0 {
+                    let shift = cslice * 3;
+                    mode &= !(0x7 << shift);
+                    mode |= ((ccs_inst as u32) & 0x7) << shift;
+                }
             }
+            mode |= CCS_MODE_CSLICE_0_3_MASK << 16;
+            bar0.write32(CCS_MODE, mode);
+        } else {
+            bar0.write32(
+                RCU_MODE,
+                masked_bit_enable(RCU_MODE_CCS_ENABLE)
+                    | masked_bit_disable(RCU_MODE_FIXED_SLICE_CCS_MODE),
+            );
+            let inst = (ccs_inst as u32) & 0x7;
+            let all_cslices = inst | (inst << 3) | (inst << 6) | (inst << 9);
+            bar0.write32(CCS_MODE, (CCS_MODE_CSLICE_0_3_MASK << 16) | all_cslices);
         }
-        mode |= CCS_MODE_CSLICE_0_3_MASK << 16;
-        bar0.write32(CCS_MODE, mode);
         enable_single_engine_raw(bar0, EngineTopology::ccs_mmio_base(ccs_inst), hwsp as u32);
     }
 
