@@ -70,10 +70,14 @@ const CCS_RT_FENCE_PREFIX: u64 = 0xB70C_CC51_0000_0000;
 pub enum CcsError {
     InvalidZebin,
     KernelTooLarge,
+    /// Kernel `.ze_info` reported non-zero register spill (`spill_mem_size > 0`), which is
+    /// rejected because `CFE_STATE` has no scratch buffer bound (zero-spill build gate).
+    RegisterSpill(u32),
     InvalidSlot,
     KernelNotLoaded,
     InvalidVramRange,
     IndirectTooLarge,
+    BatchFull,
     Dma(DmaError),
     Ppgtt(PpgttError),
     Lrc(LrcError),
@@ -156,13 +160,133 @@ pub const fn encode_xe2_pref_slm_size(bytes: u32) -> u8 {
     }
 }
 
-/// Extracted `.text.<kernel>` Xe2 ISA slice from an `ocloc`-compiled ZEBin ELF64 blob.
+/// Parsed subset of Intel ZEBin `.ze_info` YAML `execution_env` metadata.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZeInfoMeta {
+    pub found: bool,
+    pub grf_count: u16,
+    pub simd_size: u8,
+    pub slm_size: u32,
+    pub spill_mem_size: u32,
+    pub barrier_count: u8,
+    pub has_dpas: bool,
+    pub inline_data_payload_size: u16,
+    pub req_wg_size: [u32; 3],
+}
+
+/// Extracted `.text.<kernel>` Xe2 ISA slice and `.ze_info` metadata from an `ocloc` ZEBin ELF64 blob.
 #[derive(Debug, Clone, Copy)]
 pub struct ZebinKernel<'a> {
     pub isa: &'a [u8],
+    pub ze_info: ZeInfoMeta,
 }
 
-/// Minimal clean-room ELF64 parser extracting the first `.text.*` section from an Intel ZEBin.
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    let mut val = 0u32;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val
+            .checked_mul(10)?
+            .checked_add((bytes[i] - b'0') as u32)?;
+        i += 1;
+    }
+    if i > start { Some(val) } else { None }
+}
+
+fn parse_yaml_u32_triple(bytes: &[u8]) -> Option<[u32; 3]> {
+    let mut out = [0u32; 3];
+    let mut idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() && idx < 3 {
+        if bytes[i].is_ascii_digit() {
+            let mut v = 0u32;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                v = v.saturating_mul(10).saturating_add((bytes[i] - b'0') as u32);
+                i += 1;
+            }
+            out[idx] = v;
+            idx += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if idx == 3 { Some(out) } else { None }
+}
+
+/// Minimal `#![no_std]` parser for Intel ZEBin `.ze_info` YAML `execution_env` fields.
+pub fn parse_ze_info(yaml: &[u8]) -> ZeInfoMeta {
+    let mut meta = ZeInfoMeta {
+        found: true,
+        ..ZeInfoMeta::default()
+    };
+    for raw_line in yaml.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let mut s = 0usize;
+        while s < line.len() && (line[s] == b' ' || line[s] == b'\t' || line[s] == b'-') {
+            s += 1;
+        }
+        let trimmed = &line[s..];
+        let Some(colon) = trimmed.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let key = &trimmed[..colon];
+        let val = &trimmed[colon + 1..];
+        match key {
+            b"grf_count" => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.grf_count = v as u16;
+                }
+            }
+            b"simd_size" => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.simd_size = v as u8;
+                }
+            }
+            b"slm_size" => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.slm_size = v;
+                }
+            }
+            b"spill_mem_size" => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.spill_mem_size = v;
+                }
+            }
+            b"barrier_count" => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.barrier_count = v as u8;
+                }
+            }
+            b"inline_data_payload_size" => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    meta.inline_data_payload_size = v as u16;
+                }
+            }
+            b"has_dpas" => {
+                let mut i = 0;
+                while i < val.len() && (val[i] == b' ' || val[i] == b'\t') {
+                    i += 1;
+                }
+                let t = &val[i..];
+                meta.has_dpas = t.starts_with(b"true") || t.starts_with(b"1");
+            }
+            b"required_work_group_size" => {
+                if let Some(triple) = parse_yaml_u32_triple(val) {
+                    meta.req_wg_size = triple;
+                }
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
+/// Minimal clean-room ELF64 parser extracting the first `.text.*` section and `.ze_info`
+/// metadata from an Intel ZEBin.
 pub fn parse_zebin_kernel(blob: &[u8]) -> Result<ZebinKernel<'_>, CcsError> {
     if blob.len() < 64 {
         return Err(CcsError::InvalidZebin);
@@ -218,6 +342,9 @@ pub fn parse_zebin_kernel(blob: &[u8]) -> Result<ZebinKernel<'_>, CcsError> {
     }
     let shstrtab = &blob[str_off..str_off + str_size];
 
+    let mut isa: Option<&[u8]> = None;
+    let mut ze_info = ZeInfoMeta::default();
+
     for idx in 0..e_shnum {
         let sh = e_shoff + idx * e_shentsize;
         let name_off = rd32(sh) as usize;
@@ -227,20 +354,28 @@ pub fn parse_zebin_kernel(blob: &[u8]) -> Result<ZebinKernel<'_>, CcsError> {
             continue;
         }
         let name_tail = &shstrtab[name_off..];
-        if name_tail.starts_with(b".text.") {
-            let end = sh_offset
-                .checked_add(sh_size)
-                .ok_or(CcsError::InvalidZebin)?;
-            if end > blob.len() {
-                return Err(CcsError::InvalidZebin);
-            }
-            return Ok(ZebinKernel {
-                isa: &blob[sh_offset..end],
-            });
+        let name_len = name_tail
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_tail.len());
+        let name = &name_tail[..name_len];
+
+        let end = sh_offset
+            .checked_add(sh_size)
+            .ok_or(CcsError::InvalidZebin)?;
+        if end > blob.len() {
+            return Err(CcsError::InvalidZebin);
+        }
+
+        if isa.is_none() && name.starts_with(b".text.") {
+            isa = Some(&blob[sh_offset..end]);
+        } else if !ze_info.found && name == b".ze_info" {
+            ze_info = parse_ze_info(&blob[sh_offset..end]);
         }
     }
 
-    Err(CcsError::InvalidZebin)
+    let isa = isa.ok_or(CcsError::InvalidZebin)?;
+    Ok(ZebinKernel { isa, ze_info })
 }
 
 /// Static execution profile of a loaded Xe2 compute kernel (matches `.ze_info` `execution_env`).
@@ -316,21 +451,36 @@ pub struct ComputeDispatchDesc {
     pub fence_magic: u64,
 }
 
-/// Write a complete Xe2 CCS0 compute dispatch batch into `dst` (returns dword count written).
-///
-/// Emits:
-/// 1. `PIPELINE_SELECT` (`GPGPU`)
-/// 2. `STATE_BASE_ADDRESS` (Instruction + General/Indirect/Surface/Dynamic bases, MOCS=0/PAT, L1 UC or WBP)
-/// 3. `STATE_COMPUTE_MODE` (128 or 256 GRF mode)
-/// 4. `CFE_STATE` (`Maximum Number of Threads`)
-/// 5. `COMPUTE_WALKER` (SIMD16/SIMD32, optional Systolic Mode Enable, SLM/barriers, inline data)
-/// 6. `PIPE_CONTROL` (CS stall + UGM/HDC/L3/LLC/cache/TLB flush + 64-bit post-sync fence write)
-/// 7. `MI_BATCH_BUFFER_END`
-pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usize {
-    let mut n = 0usize;
+/// Controls which optional pipeline state & invalidation commands are emitted in a CCS0 batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchFlags {
+    /// Emit `PIPELINE_SELECT`, `STATE_BASE_ADDRESS`, `STATE_COMPUTE_MODE`, and `CFE_STATE`.
+    /// Only needed on the first dispatch or when `l1_uncached`/`large_grf`/`max_threads` change.
+    pub emit_pipeline_state: bool,
+    /// Invalidate EU instruction & state caches in `PIPE_CONTROL` (needed after loading a kernel).
+    pub invalidate_icache: bool,
+    /// Invalidate GPU PPGTT TLB in `PIPE_CONTROL` (needed after mapping new VRAM/sysmem pages).
+    pub invalidate_tlb: bool,
+}
+
+impl BatchFlags {
+    pub const FULL: Self = Self {
+        emit_pipeline_state: true,
+        invalidate_icache: true,
+        invalidate_tlb: true,
+    };
+
+    pub const SLIM: Self = Self {
+        emit_pipeline_state: false,
+        invalidate_icache: false,
+        invalidate_tlb: false,
+    };
+}
+
+fn push_pipeline_state(dst: &mut [u32], n: &mut usize, desc: &ComputeDispatchDesc) {
     let mut push = |w: u32| {
-        dst[n] = w;
-        n += 1;
+        dst[*n] = w;
+        *n += 1;
     };
 
     // 1. PIPELINE_SELECT (GPGPU)
@@ -380,8 +530,20 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(max_threads); // dw3: max threads
     push(0); // dw4
     push(0); // dw5
+}
 
-    // 5. COMPUTE_WALKER (40 dwords: dw0 + 39-dword COMPUTE_WALKER_BODY).
+fn push_compute_walker(
+    dst: &mut [u32],
+    n: &mut usize,
+    desc: &ComputeDispatchDesc,
+    indirect_start_offset: u32,
+) {
+    let mut push = |w: u32| {
+        dst[*n] = w;
+        *n += 1;
+    };
+
+    // COMPUTE_WALKER (40 dwords: dw0 + 39-dword COMPUTE_WALKER_BODY).
     let walker_dw0 = COMPUTE_WALKER_DW0
         | if desc.systolic {
             COMPUTE_WALKER_SYSTOLIC_ENABLE
@@ -410,7 +572,7 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     push(walker_dw0); // cmd[0]
     push(0); // cmd[1] = body.dw0 (reserved)
     push(desc.indirect_data_len & 0x1FFFF); // cmd[2] = body.dw1 (Indirect Data Length)
-    push(0); // cmd[3] = body.dw2 (Indirect Data Start Address = 0)
+    push(indirect_start_offset & !0x3F); // cmd[3] = body.dw2 (Indirect Data Start Address, 64B aligned)
     // cmd[4] = body.dw3: SIMD Size [31:30], Emit Inline=1 [25], Message SIMD [18:17]
     push((simd_enc << 30) | (1 << 25) | (simd_enc << 17));
     push(desc.simd.exec_mask()); // cmd[5] = body.dw4 (Execution Mask)
@@ -438,35 +600,83 @@ pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usiz
     for &w in &desc.inline_data {
         push(w);
     }
+}
 
-    // 6. PIPE_CONTROL (6 dwords): CS stall + UGM/HDC/L3/LLC/cache/TLB flush + 64-bit fence write.
+fn push_pipe_control(
+    dst: &mut [u32],
+    n: &mut usize,
+    fence: Option<(u64, u64)>,
+    invalidate_icache: bool,
+    invalidate_tlb: bool,
+) {
+    let mut push = |w: u32| {
+        dst[*n] = w;
+        *n += 1;
+    };
+
+    let mut dw1 = PIPE_CONTROL_CS_STALL
+        | PIPE_CONTROL_FLUSH_LLC
+        | PIPE_CONTROL_FLUSH_ENABLE
+        | PIPE_CONTROL_DC_FLUSH_ENABLE
+        | PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH;
+    if fence.is_some() {
+        dw1 |= PIPE_CONTROL_QW_WRITE;
+    }
+    if invalidate_icache {
+        dw1 |= PIPE_CONTROL_STATE_CACHE_INVALIDATE
+            | PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE
+            | PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE;
+    }
+    if invalidate_tlb {
+        dw1 |= PIPE_CONTROL_TLB_INVALIDATE;
+    }
+
     push(
         PIPE_CONTROL_DW0
             | PIPE_CONTROL_HDC_PIPELINE_FLUSH
             | PIPE_CONTROL_L3_RO_CACHE_INVALIDATE
             | PIPE_CONTROL_UNTYPED_DATAPORT_FLUSH,
     );
-    push(
-        PIPE_CONTROL_CS_STALL
-            | PIPE_CONTROL_QW_WRITE
-            | PIPE_CONTROL_FLUSH_LLC
-            | PIPE_CONTROL_FLUSH_ENABLE
-            | PIPE_CONTROL_DC_FLUSH_ENABLE
-            | PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH
-            | PIPE_CONTROL_STATE_CACHE_INVALIDATE
-            | PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE
-            | PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE
-            | PIPE_CONTROL_TLB_INVALIDATE,
-    );
-    push(desc.fence_va as u32);
-    push((desc.fence_va >> 32) as u32);
-    push(desc.fence_magic as u32);
-    push((desc.fence_magic >> 32) as u32);
+    push(dw1);
+    if let Some((fence_va, fence_magic)) = fence {
+        push(fence_va as u32);
+        push((fence_va >> 32) as u32);
+        push(fence_magic as u32);
+        push((fence_magic >> 32) as u32);
+    } else {
+        push(0);
+        push(0);
+        push(0);
+        push(0);
+    }
+}
 
-    // 7. MI_BATCH_BUFFER_END
-    push(MI_BATCH_BUFFER_END);
-    push(MI_NOOP);
-    n
+/// Write an Xe2 CCS0 compute dispatch batch into `dst` with explicit state/invalidation control.
+pub fn encode_compute_batch_ex(
+    dst: &mut [u32],
+    desc: &ComputeDispatchDesc,
+    flags: BatchFlags,
+) -> usize {
+    let mut n = 0usize;
+    if flags.emit_pipeline_state {
+        push_pipeline_state(dst, &mut n, desc);
+    }
+    push_compute_walker(dst, &mut n, desc, 0);
+    push_pipe_control(
+        dst,
+        &mut n,
+        Some((desc.fence_va, desc.fence_magic)),
+        flags.invalidate_icache,
+        flags.invalidate_tlb,
+    );
+    dst[n] = MI_BATCH_BUFFER_END;
+    dst[n + 1] = MI_NOOP;
+    n + 2
+}
+
+/// Write a complete Xe2 CCS0 compute dispatch batch into `dst` (full pipeline state + cache/TLB invalidation).
+pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usize {
+    encode_compute_batch_ex(dst, desc, BatchFlags::FULL)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -474,6 +684,16 @@ struct LoadedKernel {
     isa_offset: u32,
     isa_bytes: usize,
     cfg: KernelConfig,
+    ze_info: ZeInfoMeta,
+}
+
+/// One walker entry in a multi-walker [`CcsRuntime::dispatch_chain`] submission.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainStep<'a> {
+    pub slot: usize,
+    pub num_groups: [u32; 3],
+    pub inline_data: [u32; 8],
+    pub indirect_data: &'a [u8],
 }
 
 /// Per-dispatch parameters passed to [`CcsRuntime::dispatch`].
@@ -516,6 +736,9 @@ pub struct CcsRuntime {
     fence_buf: DmaBuf,
     fence_seq: u64,
     kernels: [Option<LoadedKernel>; MAX_KERNEL_SLOTS],
+    cached_pipeline: Option<(bool, bool, u16)>,
+    icache_dirty: bool,
+    tlb_dirty: bool,
     dispatch_count: u64,
     last_gpu_us: u32,
 }
@@ -595,6 +818,9 @@ impl CcsRuntime {
             fence_buf,
             fence_seq: 1,
             kernels: [None; MAX_KERNEL_SLOTS],
+            cached_pipeline: None,
+            icache_dirty: true,
+            tlb_dirty: true,
             dispatch_count: 0,
             last_gpu_us: 0,
         })
@@ -624,7 +850,17 @@ impl CcsRuntime {
         slot < MAX_KERNEL_SLOTS && self.kernels[slot].is_some()
     }
 
-    /// Map an arbitrary BAR2 VRAM region into the runtime's 5-level PPGTT (e.g. XMX GEMM matrices).
+    pub fn pt_pages_used(&self) -> usize {
+        self.ppgtt.pt_pages_used()
+    }
+
+    /// Read live hardware `(RING_HEAD, RING_TAIL, RING_ACTHD)` via Forcewake MMIO (diagnostic only).
+    pub fn read_ring_regs(&self) -> (u32, u32, u32) {
+        read_engine_ring_regs(&self.bar0, self.ccs_lrc.engine.mmio_base())
+    }
+
+    /// Map an arbitrary BAR2 VRAM region into the runtime's 5-level PPGTT (automatically using
+    /// 2 MiB leaf PDEs for 2 MiB-aligned runs and 4 KiB PTEs for unaligned edges).
     pub fn map_vram_region(
         &mut self,
         gpu_va: u64,
@@ -644,24 +880,42 @@ impl CcsRuntime {
             PAT_IDX_VRAM_UC
         };
         self.ppgtt
-            .map_vram_4k(gpu_va, vram_off, byte_len, pat)
-            .map_err(CcsError::Ppgtt)
+            .map_vram_auto(gpu_va, vram_off, byte_len, pat)
+            .map_err(CcsError::Ppgtt)?;
+        self.tlb_dirty = true;
+        Ok(())
     }
 
-    /// Parse an `ocloc`-compiled ZEBin ELF64 blob and stage its `.text.*` Xe2 ISA into
-    /// VRAM slot `slot` (`0..MAX_KERNEL_SLOTS`). Returns the staged ISA length in bytes.
+    /// Parse an `ocloc`-compiled ZEBin ELF64 blob, reject any kernel with register spills
+    /// (`spill_mem_size > 0`), harmonize `KernelConfig` with `.ze_info`, and stage its `.text.*`
+    /// Xe2 ISA into VRAM slot `slot` (`0..MAX_KERNEL_SLOTS`). Returns the staged ISA length in bytes.
     pub fn load_kernel(
         &mut self,
         slot: usize,
         zebin_blob: &[u8],
-        cfg: KernelConfig,
+        mut cfg: KernelConfig,
     ) -> Result<usize, CcsError> {
         if slot >= MAX_KERNEL_SLOTS {
             return Err(CcsError::InvalidSlot);
         }
         let kernel = parse_zebin_kernel(zebin_blob)?;
+        if kernel.ze_info.spill_mem_size > 0 {
+            return Err(CcsError::RegisterSpill(kernel.ze_info.spill_mem_size));
+        }
         if kernel.isa.len() > KERNEL_SLOT_STRIDE {
             return Err(CcsError::KernelTooLarge);
+        }
+        if kernel.ze_info.found {
+            cfg.slm_bytes = cfg.slm_bytes.max(kernel.ze_info.slm_size);
+            if kernel.ze_info.grf_count > 128 {
+                cfg.large_grf = true;
+            }
+            if kernel.ze_info.has_dpas {
+                cfg.systolic = true;
+            }
+            if kernel.ze_info.barrier_count > cfg.num_barriers_enc {
+                cfg.num_barriers_enc = kernel.ze_info.barrier_count;
+            }
         }
 
         let isa_offset = (slot * KERNEL_SLOT_STRIDE) as u32;
@@ -683,7 +937,9 @@ impl CcsRuntime {
             isa_offset,
             isa_bytes: kernel.isa.len(),
             cfg,
+            ze_info: kernel.ze_info,
         });
+        self.icache_dirty = true;
         Ok(kernel.isa.len())
     }
 
@@ -761,11 +1017,23 @@ impl CcsRuntime {
         let fence_magic = CCS_RT_FENCE_PREFIX | self.fence_seq;
         self.fence_seq = self.fence_seq.wrapping_add(1).max(1);
 
-        // Encode COMPUTE_WALKER + PIPE_CONTROL batch buffer.
+        let pipe_key = (
+            loaded.cfg.l1_uncached,
+            loaded.cfg.large_grf,
+            loaded.cfg.max_threads,
+        );
+        let emit_pipeline_state = self.cached_pipeline != Some(pipe_key);
+        let flags = BatchFlags {
+            emit_pipeline_state,
+            invalidate_icache: self.icache_dirty || emit_pipeline_state,
+            invalidate_tlb: self.tlb_dirty,
+        };
+
+        // Encode slim or full COMPUTE_WALKER + PIPE_CONTROL batch buffer.
         let batch_slice = unsafe {
             core::slice::from_raw_parts_mut(self.batch_buf.ptr() as *mut u32, PAGE_SIZE / 4)
         };
-        let dwords = encode_compute_batch(
+        let dwords = encode_compute_batch_ex(
             batch_slice,
             &ComputeDispatchDesc {
                 instruction_base_va: GPU_VA_CCS_RT_ISA_BASE,
@@ -791,6 +1059,7 @@ impl CcsRuntime {
                 fence_va: GPU_VA_CCS_RT_FENCE,
                 fence_magic,
             },
+            flags,
         );
         clflush_range(self.batch_buf.ptr(), dwords * 4);
 
@@ -813,15 +1082,177 @@ impl CcsRuntime {
         .map_err(CcsError::Submit)?;
         let gpu_us = now_us().saturating_sub(t0) as u32;
 
+        self.cached_pipeline = Some(pipe_key);
+        self.icache_dirty = false;
+        self.tlb_dirty = false;
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         self.last_gpu_us = gpu_us;
 
-        let (ring_head, ring_tail, _) =
-            read_engine_ring_regs(&self.bar0, self.ccs_lrc.engine.mmio_base());
+        // Avoid double Forcewake MMIO reads on the hot path: post-sync PIPE_CONTROL fence
+        // already proved CCS0 completed the batch up to `ring_tail_bytes()`.
+        let ring_tail = self.ccs_lrc.ring_tail_bytes();
 
         Ok(DispatchMetrics {
             gpu_us,
-            ring_head,
+            ring_head: ring_tail,
+            ring_tail,
+            dispatch_count: self.dispatch_count,
+        })
+    }
+
+    /// Submit a chained sequence of `COMPUTE_WALKER` dispatches inside a single CCS0 batch buffer
+    /// with inter-walker `PIPE_CONTROL` data barriers and a single completion fence at the end.
+    pub fn dispatch_chain(
+        &mut self,
+        steps: &[ChainStep<'_>],
+        max_polls: u32,
+        now_us: impl Fn() -> u64,
+    ) -> Result<DispatchMetrics, CcsError> {
+        if steps.is_empty() {
+            return Ok(DispatchMetrics {
+                gpu_us: 0,
+                ring_head: self.ccs_lrc.ring_tail_bytes(),
+                ring_tail: self.ccs_lrc.ring_tail_bytes(),
+                dispatch_count: self.dispatch_count,
+            });
+        }
+
+        let batch_cap = PAGE_SIZE / 4;
+        let batch_slice = unsafe {
+            core::slice::from_raw_parts_mut(self.batch_buf.ptr() as *mut u32, batch_cap)
+        };
+        let ind_slice = self.indirect_buf.as_mut_slice();
+
+        let mut n = 0usize;
+        let mut ind_cursor = 0usize;
+        let mut cur_pipe = self.cached_pipeline;
+        let mut icache_dirty = self.icache_dirty;
+        let mut tlb_dirty = self.tlb_dirty;
+
+        let fence_magic = CCS_RT_FENCE_PREFIX | self.fence_seq;
+        self.fence_seq = self.fence_seq.wrapping_add(1).max(1);
+
+        for (idx, step) in steps.iter().enumerate() {
+            if step.slot >= MAX_KERNEL_SLOTS {
+                return Err(CcsError::InvalidSlot);
+            }
+            let loaded = self.kernels[step.slot].ok_or(CcsError::KernelNotLoaded)?;
+
+            let ind_start = ind_cursor;
+            let ind_len = if step.indirect_data.is_empty() {
+                64usize
+            } else {
+                step.indirect_data.len().div_ceil(64) * 64
+            };
+            if ind_start + ind_len > PAGE_SIZE {
+                return Err(CcsError::IndirectTooLarge);
+            }
+            if !step.indirect_data.is_empty() {
+                ind_slice[ind_start..ind_start + step.indirect_data.len()]
+                    .copy_from_slice(step.indirect_data);
+                for b in &mut ind_slice[ind_start + step.indirect_data.len()..ind_start + ind_len] {
+                    *b = 0;
+                }
+            } else {
+                for b in &mut ind_slice[ind_start..ind_start + ind_len] {
+                    *b = 0;
+                }
+            }
+            ind_cursor += ind_len;
+
+            let pipe_key = (
+                loaded.cfg.l1_uncached,
+                loaded.cfg.large_grf,
+                loaded.cfg.max_threads,
+            );
+            let need_pipe = cur_pipe != Some(pipe_key);
+            let needed_dw = (if need_pipe { 33 } else { 0 }) + 40 + 6 + 2;
+            if n + needed_dw > batch_cap {
+                return Err(CcsError::BatchFull);
+            }
+
+            let desc = ComputeDispatchDesc {
+                instruction_base_va: GPU_VA_CCS_RT_ISA_BASE,
+                indirect_base_va: GPU_VA_CCS_RT_INDIRECT,
+                kernel_start_offset: loaded.isa_offset,
+                indirect_data_len: ind_len as u32,
+                simd: loaded.cfg.simd,
+                large_grf: loaded.cfg.large_grf,
+                systolic: loaded.cfg.systolic,
+                l1_uncached: loaded.cfg.l1_uncached,
+                slm_size_enc: encode_xe2_slm_size(loaded.cfg.slm_bytes),
+                pref_slm_size_enc: encode_xe2_pref_slm_size(loaded.cfg.slm_bytes),
+                num_barriers_enc: loaded.cfg.num_barriers_enc,
+                threads_per_tg: loaded.cfg.threads_per_tg,
+                max_threads: loaded.cfg.max_threads,
+                num_groups_x: step.num_groups[0],
+                num_groups_y: step.num_groups[1],
+                num_groups_z: step.num_groups[2],
+                local_x_size: loaded.cfg.local_size[0],
+                local_y_size: loaded.cfg.local_size[1],
+                local_z_size: loaded.cfg.local_size[2],
+                inline_data: step.inline_data,
+                fence_va: GPU_VA_CCS_RT_FENCE,
+                fence_magic,
+            };
+
+            if need_pipe {
+                push_pipeline_state(batch_slice, &mut n, &desc);
+                cur_pipe = Some(pipe_key);
+                icache_dirty = true;
+            }
+            push_compute_walker(batch_slice, &mut n, &desc, ind_start as u32);
+            let is_last = idx + 1 == steps.len();
+            push_pipe_control(
+                batch_slice,
+                &mut n,
+                if is_last {
+                    Some((GPU_VA_CCS_RT_FENCE, fence_magic))
+                } else {
+                    None
+                },
+                icache_dirty,
+                tlb_dirty,
+            );
+            icache_dirty = false;
+            tlb_dirty = false;
+        }
+
+        batch_slice[n] = MI_BATCH_BUFFER_END;
+        batch_slice[n + 1] = MI_NOOP;
+        n += 2;
+
+        if ind_cursor > 0 {
+            clflush_range(self.indirect_buf.ptr(), ind_cursor);
+        }
+        clflush_range(self.batch_buf.ptr(), n * 4);
+        let _ = self.ctb.drain_g2h();
+
+        let t0 = now_us();
+        emit_mi_batch_buffer_start(&mut self.ccs_lrc, GPU_VA_CCS_RT_BATCH)
+            .map_err(CcsError::Lrc)?;
+        schedule_context(&self.bar0, &mut self.ctb, &mut self.ccs_lrc, max_polls)
+            .map_err(CcsError::Submit)?;
+        wait_fence_eq(
+            &self.bar0,
+            self.ccs_lrc.engine.mmio_base(),
+            self.fence_buf.ptr() as *const u64,
+            fence_magic,
+            max_polls,
+        )
+        .map_err(CcsError::Submit)?;
+        let gpu_us = now_us().saturating_sub(t0) as u32;
+
+        self.cached_pipeline = cur_pipe;
+        self.icache_dirty = false;
+        self.tlb_dirty = false;
+        self.dispatch_count = self.dispatch_count.saturating_add(steps.len() as u64);
+        self.last_gpu_us = gpu_us;
+
+        let ring_tail = self.ccs_lrc.ring_tail_bytes();
+        Ok(DispatchMetrics {
+            gpu_us,
+            ring_head: ring_tail,
             ring_tail,
             dispatch_count: self.dispatch_count,
         })
@@ -830,6 +1261,11 @@ impl CcsRuntime {
     /// Return the ISA size (in bytes) of a loaded kernel slot.
     pub fn kernel_isa_bytes(&self, slot: usize) -> Option<usize> {
         self.kernels.get(slot).and_then(|k| k.map(|m| m.isa_bytes))
+    }
+
+    /// Return the parsed `.ze_info` metadata of a loaded kernel slot.
+    pub fn kernel_ze_info(&self, slot: usize) -> Option<ZeInfoMeta> {
+        self.kernels.get(slot).and_then(|k| k.map(|m| m.ze_info))
     }
 }
 
@@ -1072,5 +1508,54 @@ mod tests {
         assert_eq!(buf[33 + 36], 0x1000);
         assert_eq!(buf[33 + 38], 0x2000);
         assert_eq!(buf[79], MI_BATCH_BUFFER_END);
+
+        // Slim steady-state batch omits 33 dwords of PIPELINE_SELECT/SBA/SCM/CFE -> 48 dwords.
+        let slim = encode_compute_batch_ex(
+            &mut buf,
+            &ComputeDispatchDesc {
+                instruction_base_va: GPU_VA_CCS_ISA,
+                indirect_base_va: GPU_VA_CCS_INDIRECT,
+                kernel_start_offset: 0x1_0000,
+                indirect_data_len: 0x80,
+                simd: SimdWidth::Simd32,
+                large_grf: false,
+                systolic: false,
+                l1_uncached: true,
+                slm_size_enc: 0,
+                pref_slm_size_enc: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 1,
+                max_threads: 511,
+                num_groups_x: 1,
+                num_groups_y: 1,
+                num_groups_z: 1,
+                local_x_size: 32,
+                local_y_size: 1,
+                local_z_size: 1,
+                inline_data: [0; 8],
+                fence_va: GPU_VA_CCS_FENCE,
+                fence_magic: CCS_VECADD_FENCE_MAGIC,
+            },
+            BatchFlags::SLIM,
+        );
+        assert_eq!(slim, 48);
+        assert_eq!(buf[0], COMPUTE_WALKER_DW0);
+        assert_eq!(buf[41] & PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE, 0);
+        assert_eq!(buf[41] & PIPE_CONTROL_TLB_INVALIDATE, 0);
+        assert_eq!(buf[46], MI_BATCH_BUFFER_END);
+    }
+
+    #[test]
+    fn parse_ze_info_extracts_spill_slm_dpas_and_grf() {
+        let sample = b"version: '1.73'\nkernels:\n  - name: xmx_gemm\n    execution_env:\n      grf_count: 256\n      simd_size: 16\n      slm_size: 4096\n      has_dpas: true\n      spill_mem_size: 64\n      barrier_count: 1\n      required_work_group_size: [ 16, 4, 2 ]\n";
+        let m = parse_ze_info(sample);
+        assert!(m.found);
+        assert_eq!(m.grf_count, 256);
+        assert_eq!(m.simd_size, 16);
+        assert_eq!(m.slm_size, 4096);
+        assert!(m.has_dpas);
+        assert_eq!(m.spill_mem_size, 64);
+        assert_eq!(m.barrier_count, 1);
+        assert_eq!(m.req_wg_size, [16, 4, 2]);
     }
 }

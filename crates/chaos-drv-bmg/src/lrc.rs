@@ -134,6 +134,7 @@ pub struct Xe2Lrc {
     lrc_ggtt: u64,
     indirect_ring_off: usize,
     ring_tail_bytes: u32,
+    last_sync_tail: u32,
     pub registered: bool,
     pub sched_enabled: bool,
 }
@@ -208,6 +209,7 @@ impl Xe2Lrc {
             lrc_ggtt,
             indirect_ring_off,
             ring_tail_bytes: 0,
+            last_sync_tail: 0,
             registered: false,
             sched_enabled: false,
         };
@@ -280,10 +282,30 @@ impl Xe2Lrc {
         Ok(())
     }
 
-    /// Flush ring buffer and update `RING_TAIL` in both the Indirect Ring State page and HWCTX page.
+    /// Flush newly written ring bytes and update `RING_TAIL` in both the Indirect Ring State
+    /// page and HWCTX page.
     pub fn sync_ring_tail(&mut self) {
-        clflush_range(self.ring_buf.ptr(), self.ring_buf.len());
         let tail = self.ring_tail_bytes;
+        let prev = self.last_sync_tail;
+        if tail != prev {
+            if tail > prev {
+                unsafe {
+                    clflush_range(self.ring_buf.ptr().add(prev as usize), (tail - prev) as usize);
+                }
+            } else {
+                // Wrapped around end of 4 KiB circular ring buffer.
+                unsafe {
+                    clflush_range(
+                        self.ring_buf.ptr().add(prev as usize),
+                        LRC_RING_BYTES - (prev as usize),
+                    );
+                }
+                if tail > 0 {
+                    clflush_range(self.ring_buf.ptr(), tail as usize);
+                }
+            }
+            self.last_sync_tail = tail;
+        }
         unsafe {
             let hwctx = self.lrc_buf.ptr().add(LRC_PPHWSP_BYTES) as *mut u32;
             core::ptr::write_volatile(hwctx.add(CTX_RING_TAIL), tail);

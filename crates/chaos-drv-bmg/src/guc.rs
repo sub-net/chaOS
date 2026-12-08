@@ -6,9 +6,10 @@
 
 use core::fmt::Write;
 
-use chaos_dma::{DmaAllocator, DmaError, PAGE_SIZE};
+use chaos_dma::{DmaAllocator, DmaBuf, DmaError, PAGE_SIZE};
 use chaos_pci::MmioRegion;
 
+use crate::ctb::{CtbError, GucCtb};
 use crate::firmware::UcCssView;
 use crate::forcewake::{ForcewakeDomain, ForcewakeError, ForcewakeGuard};
 use crate::ggtt::{
@@ -33,6 +34,34 @@ pub const GUC_SHIM_CONTROL: usize = 0x0000_C064;
 pub const SOFT_SCRATCH_0: usize = 0x0000_C180;
 /// GT power management config (`GT_PM_CONFIG`, enables GuC doorbells).
 pub const GT_PM_CONFIG: usize = 0x0013_816C;
+
+/// Xe2 / MTL+ GT frequency & power-limit telemetry registers (`regs/xe_gt_regs.h`, `xe_regs.h`).
+/// `MTL_MIRROR_TARGET_WP1`: live actual GT frequency (`[8:0]`) and C-state (`[12:9]`), no forcewake needed.
+pub const MTL_MIRROR_TARGET_WP1: usize = 0x0000_0C60;
+/// `MTL_RP_STATE_CAP`: fused RP0 (`[8:0]`) and RPn (`[24:16]`) frequency ratios (units of 16.67 MHz).
+pub const MTL_RP_STATE_CAP: usize = 0x0013_8000;
+/// `GT0_PERF_LIMIT_REASONS`: active thermal/power/voltage/PROCHOT frequency throttling bitmask.
+pub const GT0_PERF_LIMIT_REASONS: usize = 0x0013_81A8;
+/// `RPNSWREQ`: software GT frequency request ratio in bits `[31:23]`.
+pub const RPNSWREQ: usize = 0x0000_A008;
+/// `RP_CONTROL`: enables/disables manual pcode frequency requests (`RPSWCTL`).
+pub const RP_CONTROL: usize = 0x0000_A024;
+pub const RPSWCTL_ENABLE: u32 = 2 << 9;
+pub const RPSWCTL_DISABLE: u32 = 0;
+
+/// `GUC_CTL_FEATURE` bit 2: enable GuC Single Loop Power Conservation (SLPC).
+pub const GUC_CTL_ENABLE_SLPC: u32 = 1 << 2;
+/// `GUC_ACTION_HOST2GUC_PC_SLPC_REQUEST` (`abi/guc_actions_slpc_abi.h`).
+pub const GUC_ACTION_HOST2GUC_PC_SLPC_REQUEST: u32 = 0x3003;
+pub const SLPC_EVENT_RESET: u32 = 0;
+pub const SLPC_EVENT_PARAMETER_SET: u32 = 6;
+pub const SLPC_GLOBAL_STATE_RUNNING: u32 = 3;
+pub const SLPC_PARAM_GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ: u32 = 6;
+pub const SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ: u32 = 7;
+pub const SLPC_PARAM_STRATEGIES: u32 = 26;
+pub const SLPC_PARAM_IGNORE_EFFICIENT_FREQUENCY: u32 = 28;
+pub const SLPC_OPTIMIZED_STRATEGY_COMPUTE: u32 = 1;
+pub const SLPC_SHARED_DATA_BYTES: usize = 2 * PAGE_SIZE;
 
 /// Fuse registers for engine/compute slice discovery (`xe_gt_regs.h`).
 pub const XEHP_FUSE4: usize = 0x0000_9114;
@@ -698,12 +727,12 @@ pub fn boot_guc(
     let ads_params = ((GUC_ADS_GGTT_OFFSET >> 12) as u32) << 1;
     let devid_params = (device_id as u32) << 16;
     let params: [u32; 14] = [
-        log_params,   // GUC_CTL_LOG_PARAMS (0)
-        wa_params,    // GUC_CTL_WA (1)
-        0,            // GUC_CTL_FEATURE (2)
-        debug_params, // GUC_CTL_DEBUG (3)
-        ads_params,   // GUC_CTL_ADS (4)
-        devid_params, // GUC_CTL_DEVID (5)
+        log_params,          // GUC_CTL_LOG_PARAMS (0)
+        wa_params,           // GUC_CTL_WA (1)
+        GUC_CTL_ENABLE_SLPC, // GUC_CTL_FEATURE (2): enable GuC SLPC power/clock control
+        debug_params,        // GUC_CTL_DEBUG (3)
+        ads_params,          // GUC_CTL_ADS (4)
+        devid_params,        // GUC_CTL_DEVID (5)
         0,
         0,
         0,
@@ -1069,6 +1098,182 @@ pub unsafe fn vram_selftest(
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     Ok(hash)
+}
+
+/// Decode an Xe2 GT frequency ratio (units of 50/3 ≈ 16.67 MHz) into MHz.
+#[inline]
+pub const fn decode_gt_freq_mhz(ratio: u32) -> u32 {
+    (ratio * 50 + 1) / 3
+}
+
+/// Encode a target GT frequency in MHz into an Xe2 ratio (units of 50/3 ≈ 16.67 MHz).
+#[inline]
+pub const fn encode_gt_freq_ratio(mhz: u32) -> u32 {
+    (mhz * 3 + 25) / 50
+}
+
+/// Snapshot of live Xe2 GT clock frequencies and throttle reasons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GtFreqTelemetry {
+    /// Actual running GT frequency in MHz (`MTL_MIRROR_TARGET_WP1`; 0 when in RC6).
+    pub act_mhz: u32,
+    /// Currently requested GT frequency in MHz (`RPNSWREQ`).
+    pub req_mhz: u32,
+    /// Fused maximum turbo frequency in MHz (`MTL_RP_STATE_CAP` RP0).
+    pub rp0_mhz: u32,
+    /// Fused minimum frequency in MHz (`MTL_RP_STATE_CAP` RPn).
+    pub rpn_mhz: u32,
+    /// Active throttle bitmask (`GT0_PERF_LIMIT_REASONS`).
+    pub perf_limit_reasons: u32,
+    /// Core C-state nibble from `MTL_MIRROR_TARGET_WP1[12:9]`.
+    pub cc_state: u8,
+}
+
+/// Read live Xe2 GT clock telemetry (`act`, `req`, `rp0`, `rpn`, and throttle reasons).
+pub fn read_gt_freq_telemetry(bar0: &MmioRegion) -> GtFreqTelemetry {
+    let wp1 = bar0.read32(MTL_MIRROR_TARGET_WP1);
+    let act_mhz = decode_gt_freq_mhz(wp1 & 0x1FF);
+    let cc_state = ((wp1 >> 9) & 0xF) as u8;
+
+    let _fw = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Gt, 100_000).ok();
+    let rp_cap = bar0.read32(MTL_RP_STATE_CAP);
+    let rp0_mhz = decode_gt_freq_mhz(rp_cap & 0x1FF);
+    let rpn_mhz = decode_gt_freq_mhz((rp_cap >> 16) & 0x1FF);
+    let req_raw = (bar0.read32(RPNSWREQ) >> 23) & 0x1FF;
+    let req_mhz = decode_gt_freq_mhz(req_raw);
+    let perf_limit_reasons = bar0.read32(GT0_PERF_LIMIT_REASONS);
+
+    GtFreqTelemetry {
+        act_mhz,
+        req_mhz,
+        rp0_mhz,
+        rpn_mhz,
+        perf_limit_reasons,
+        cc_state,
+    }
+}
+
+/// Request a manual GT frequency via `RP_CONTROL` + `RPNSWREQ` (fallback when SLPC is inactive).
+pub fn request_manual_gt_freq(bar0: &MmioRegion, target_mhz: u32) {
+    let _fw = ForcewakeGuard::acquire(bar0, ForcewakeDomain::Gt, 100_000).ok();
+    let ratio = encode_gt_freq_ratio(target_mhz).min(0x1FF);
+    bar0.write32(RP_CONTROL, RPSWCTL_ENABLE);
+    bar0.write32(RPNSWREQ, ratio << 23);
+    for _ in 0..4_000u32 {
+        core::hint::spin_loop();
+    }
+    bar0.write32(RP_CONTROL, RPSWCTL_DISABLE);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlpcError {
+    Dma(DmaError),
+    Ggtt(GgttError),
+    Ctb(CtbError),
+    ResetTimeout { observed_state: u32 },
+}
+
+/// Active GuC SLPC shared-data allocation (must stay alive while GuC SLPC is running).
+pub struct GucSlpc {
+    _shared_buf: DmaBuf,
+    pub ggtt_addr: u64,
+    pub min_mhz: u32,
+    pub max_mhz: u32,
+}
+
+#[inline]
+const fn slpc_event(id: u32, argc: u32) -> u32 {
+    ((id & 0xFF) << 8) | (argc & 0xFF)
+}
+
+/// Initialize GuC SLPC over CTB, configure compute strategy, ignore low RPe floor, and set
+/// `[min_mhz, max_mhz]` unslice GT frequency bounds (0 = use fused `rp0_mhz`).
+pub fn init_guc_slpc(
+    bar0: &MmioRegion,
+    dma: &mut DmaAllocator,
+    ggtt: &mut GgttAllocator,
+    ctb: &mut GucCtb,
+    req_min_mhz: u32,
+    req_max_mhz: u32,
+    max_polls: u32,
+) -> Result<GucSlpc, SlpcError> {
+    let mut shared_buf = dma
+        .alloc_zeroed(SLPC_SHARED_DATA_BYTES, PAGE_SIZE)
+        .map_err(SlpcError::Dma)?;
+    // Write `slpc_shared_data.header.size = 8192` at offset 0.
+    shared_buf.as_mut_slice()[0..4].copy_from_slice(&(SLPC_SHARED_DATA_BYTES as u32).to_le_bytes());
+    clflush_range(shared_buf.ptr(), shared_buf.len());
+
+    let ggtt_addr = ggtt
+        .map_sysmem(
+            bar0,
+            shared_buf.phys(),
+            shared_buf.len(),
+            PAT_IDX_SYSMEM_UC_COH1,
+        )
+        .map_err(SlpcError::Ggtt)?;
+
+    // Send SLPC_EVENT_RESET over CTB and wait for `header.global_state == RUNNING (3)`.
+    let reset_action = [
+        GUC_ACTION_HOST2GUC_PC_SLPC_REQUEST,
+        slpc_event(SLPC_EVENT_RESET, 2),
+        ggtt_addr as u32,
+        0,
+    ];
+    ctb.send_request(bar0, &reset_action, max_polls)
+        .map_err(SlpcError::Ctb)?;
+
+    let state_ptr = unsafe { (shared_buf.ptr() as *const u32).add(1) };
+    let mut observed_state = 0u32;
+    let mut running = false;
+    for poll in 0..max_polls {
+        if (poll & 0x3F) == 0 {
+            clflush_range(shared_buf.ptr(), 64);
+        }
+        observed_state = unsafe { core::ptr::read_volatile(state_ptr) };
+        if observed_state == SLPC_GLOBAL_STATE_RUNNING {
+            running = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !running {
+        return Err(SlpcError::ResetTimeout { observed_state });
+    }
+
+    let tele = read_gt_freq_telemetry(bar0);
+    let rp0 = if tele.rp0_mhz >= 1000 {
+        tele.rp0_mhz
+    } else {
+        2400
+    };
+    let max_mhz = if req_max_mhz == 0 { rp0 } else { req_max_mhz.min(rp0) };
+    let min_mhz = if req_min_mhz == 0 { max_mhz } else { req_min_mhz.min(max_mhz) };
+
+    let set_param = |ctb: &mut GucCtb, id: u32, val: u32| -> Result<(), SlpcError> {
+        let action = [
+            GUC_ACTION_HOST2GUC_PC_SLPC_REQUEST,
+            slpc_event(SLPC_EVENT_PARAMETER_SET, 2),
+            id,
+            val,
+        ];
+        ctb.send_request(bar0, &action, max_polls)
+            .map(|_| ())
+            .map_err(SlpcError::Ctb)
+    };
+
+    // Disable RPe frequency pinning, enable compute strategy, and raise GT min/max bounds.
+    let _ = set_param(ctb, SLPC_PARAM_IGNORE_EFFICIENT_FREQUENCY, 1);
+    let _ = set_param(ctb, SLPC_PARAM_STRATEGIES, SLPC_OPTIMIZED_STRATEGY_COMPUTE);
+    set_param(ctb, SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ, max_mhz)?;
+    set_param(ctb, SLPC_PARAM_GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ, min_mhz)?;
+
+    Ok(GucSlpc {
+        _shared_buf: shared_buf,
+        ggtt_addr,
+        min_mhz,
+        max_mhz,
+    })
 }
 
 #[cfg(test)]

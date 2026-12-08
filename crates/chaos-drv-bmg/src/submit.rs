@@ -291,14 +291,22 @@ pub fn wait_fence_eq(
     expected: u64,
     max_polls: u32,
 ) -> Result<(), SubmitError> {
-    let mut observed = 0u64;
-    for _ in 0..max_polls {
-        clflush_range(fence_ptr as *const u8, 8);
-        observed = unsafe { core::ptr::read_volatile(fence_ptr) };
+    for poll in 0..max_polls {
+        let observed = unsafe { core::ptr::read_volatile(fence_ptr) };
         if observed == expected {
             return Ok(());
         }
+        // Fence page uses `PAT_IDX_SYSMEM_UC_COH1` (hardware-coherent snoop); issue a
+        // defensive `clflush` only every 64 spins instead of every loop iteration.
+        if (poll & 0x3F) == 0x3F {
+            clflush_range(fence_ptr as *const u8, 8);
+        }
         core::hint::spin_loop();
+    }
+    clflush_range(fence_ptr as *const u8, 8);
+    let observed = unsafe { core::ptr::read_volatile(fence_ptr) };
+    if observed == expected {
+        return Ok(());
     }
     let (ring_head, ring_tail, ring_acthd) = read_engine_ring_regs(bar0, mmio_base);
     Err(SubmitError::FenceTimeout {
