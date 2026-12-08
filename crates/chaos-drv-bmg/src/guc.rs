@@ -727,12 +727,12 @@ pub fn boot_guc(
     let ads_params = ((GUC_ADS_GGTT_OFFSET >> 12) as u32) << 1;
     let devid_params = (device_id as u32) << 16;
     let params: [u32; 14] = [
-        log_params,          // GUC_CTL_LOG_PARAMS (0)
-        wa_params,           // GUC_CTL_WA (1)
-        GUC_CTL_ENABLE_SLPC, // GUC_CTL_FEATURE (2): enable GuC SLPC power/clock control
-        debug_params,        // GUC_CTL_DEBUG (3)
-        ads_params,          // GUC_CTL_ADS (4)
-        devid_params,        // GUC_CTL_DEVID (5)
+        log_params,   // GUC_CTL_LOG_PARAMS (0)
+        wa_params,    // GUC_CTL_WA (1)
+        0,            // GUC_CTL_FEATURE (2): keep SLPC off for single-pass boot; boost clocks via RPNSWREQ
+        debug_params, // GUC_CTL_DEBUG (3)
+        ads_params,   // GUC_CTL_ADS (4)
+        devid_params, // GUC_CTL_DEVID (5)
         0,
         0,
         0,
