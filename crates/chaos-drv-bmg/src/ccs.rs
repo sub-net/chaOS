@@ -59,8 +59,8 @@ pub const VRAM_CCS_ARENA_BASE: u64 = 0x0110_0000;
 /// Number of distinct kernel ISA slots in `CcsRuntime` (each 64 KiB = 512 KiB total).
 pub const MAX_KERNEL_SLOTS: usize = 8;
 pub const KERNEL_SLOT_STRIDE: usize = 64 * 1024;
-/// Size of the reusable uncached BAR2 VRAM compute RPC arena (512 KiB).
-pub const CCS_ARENA_BYTES: usize = 512 * 1024;
+/// Size of the reusable coherent sysmem compute RPC arena (256 KiB: covers 0x00000..0x40000).
+pub const CCS_ARENA_BYTES: usize = 256 * 1024;
 
 /// Completion fence magic written by CCS0 `PIPE_CONTROL` after `COMPUTE_WALKER` finishes.
 pub const CCS_VECADD_FENCE_MAGIC: u64 = 0xB70C_CC50_C0DE_0001;
@@ -734,6 +734,7 @@ pub struct CcsRuntime {
     batch_buf: DmaBuf,
     indirect_buf: DmaBuf,
     fence_buf: DmaBuf,
+    arena_buf: DmaBuf,
     fence_seq: u64,
     kernels: [Option<LoadedKernel>; MAX_KERNEL_SLOTS],
     cached_pipeline: Option<(bool, bool, u16)>,
@@ -761,17 +762,16 @@ impl CcsRuntime {
         max_polls: u32,
     ) -> Result<Self, CcsError> {
         let isa_total = (MAX_KERNEL_SLOTS * KERNEL_SLOT_STRIDE) as u64;
-        let arena_end = VRAM_CCS_ARENA_BASE + CCS_ARENA_BYTES as u64;
-        if bar2_addr == 0
-            || VRAM_CCS_ISA_BASE + isa_total > bar2_size
-            || arena_end > bar2_size
-        {
+        if bar2_addr == 0 || VRAM_CCS_ISA_BASE + isa_total > bar2_size {
             return Err(CcsError::InvalidVramRange);
         }
 
         let batch_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
         let indirect_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
         let fence_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
+        let arena_buf = dma
+            .alloc_zeroed(CCS_ARENA_BYTES, PAGE_SIZE)
+            .map_err(CcsError::Dma)?;
 
         for (va, buf) in [
             (GPU_VA_CCS_RT_BATCH, &batch_buf),
@@ -794,13 +794,15 @@ impl CcsRuntime {
             )
             .map_err(CcsError::Ppgtt)?;
 
-        // Map the 512 KiB reusable RPC scratch arena in BAR2 VRAM (UC so CPU writes are immediately visible).
+        // Map the 256 KiB reusable RPC scratch arena in coherent host sysmem (`PAT_IDX_SYSMEM_UC_COH1`)
+        // so CPU input writes and output reads run at host RAM speed instead of 4-byte PCIe BAR2 stalls.
+        clflush_range(arena_buf.ptr(), arena_buf.len());
         ppgtt
-            .map_vram_4k(
+            .map_sysmem_4k(
                 GPU_VA_CCS_RT_ARENA_BASE,
-                VRAM_CCS_ARENA_BASE,
+                arena_buf.phys(),
                 CCS_ARENA_BYTES,
-                PAT_IDX_VRAM_UC,
+                PAT_IDX_SYSMEM_UC_COH1,
             )
             .map_err(CcsError::Ppgtt)?;
 
@@ -816,6 +818,7 @@ impl CcsRuntime {
             batch_buf,
             indirect_buf,
             fence_buf,
+            arena_buf,
             fence_seq: 1,
             kernels: [None; MAX_KERNEL_SLOTS],
             cached_pipeline: None,
@@ -941,6 +944,44 @@ impl CcsRuntime {
         });
         self.icache_dirty = true;
         Ok(kernel.isa.len())
+    }
+
+    /// Write a slice of `u32` words into the coherent host sysmem RPC arena at `arena_off`
+    /// (`GPU_VA_CCS_RT_ARENA_BASE + arena_off`) and flush touched cache lines.
+    pub fn write_arena_u32(&mut self, arena_off: u64, src: &[u32]) -> Result<(), CcsError> {
+        let byte_len = core::mem::size_of_val(src);
+        let off = arena_off as usize;
+        if (off & 3) != 0 || off.checked_add(byte_len).is_none_or(|e| e > CCS_ARENA_BYTES) {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let dst = self.arena_buf.ptr().add(off) as *mut u32;
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            clflush_range(self.arena_buf.ptr().add(off), byte_len);
+        }
+        Ok(())
+    }
+
+    /// Read a slice of `u32` words from the coherent host sysmem RPC arena at `arena_off`
+    /// (`GPU_VA_CCS_RT_ARENA_BASE + arena_off`) after GPU fence completion.
+    pub fn read_arena_u32(&self, arena_off: u64, dst: &mut [u32]) -> Result<(), CcsError> {
+        let byte_len = core::mem::size_of_val(dst);
+        let off = arena_off as usize;
+        if (off & 3) != 0 || off.checked_add(byte_len).is_none_or(|e| e > CCS_ARENA_BYTES) {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            clflush_range(self.arena_buf.ptr().add(off), byte_len);
+            let src = self.arena_buf.ptr().add(off) as *const u32;
+            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
     }
 
     /// Write a slice of `u32` words into BAR2 GDDR6 VRAM at `vram_off` and fence.
