@@ -50,15 +50,19 @@ pub const GPU_VA_CCS_FENCE: u64 = 0x0000_0003_0060_0000;
 pub const GPU_VA_CCS_RT_BATCH: u64 = 0x0000_0004_0000_0000;
 pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0001_0000;
 pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0002_0000;
-pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0010_0000;
+pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0020_0000;
 pub const GPU_VA_CCS_RT_ARENA_BASE: u64 = 0x0000_0004_0100_0000;
 
 /// BAR2 VRAM layout for the reusable `CcsRuntime` (starts at 16 MiB into GDDR6).
 pub const VRAM_CCS_ISA_BASE: u64 = 0x0100_0000;
-pub const VRAM_CCS_ARENA_BASE: u64 = 0x0110_0000;
-/// Number of distinct kernel ISA slots in `CcsRuntime` (each 64 KiB = 512 KiB total).
-pub const MAX_KERNEL_SLOTS: usize = 8;
+pub const VRAM_CCS_ARENA_BASE: u64 = 0x0120_0000;
+/// Number of distinct kernel ISA slots in `CcsRuntime` (32 x 64 KiB = 2 MiB total).
+pub const MAX_KERNEL_SLOTS: usize = 32;
 pub const KERNEL_SLOT_STRIDE: usize = 64 * 1024;
+/// Size of the CCS0 batch buffer (32 KiB = 8,192 dwords, ~150 chained walkers per submission).
+pub const CCS_BATCH_BYTES: usize = 32 * 1024;
+/// Size of the CCS0 indirect payload buffer (16 KiB = 256 x 64 B records per chain).
+pub const CCS_INDIRECT_BYTES: usize = 16 * 1024;
 /// Size of the reusable coherent sysmem compute RPC arena (256 KiB: covers 0x00000..0x40000).
 pub const CCS_ARENA_BYTES: usize = 256 * 1024;
 
@@ -794,8 +798,12 @@ impl CcsRuntime {
             return Err(CcsError::InvalidVramRange);
         }
 
-        let batch_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
-        let indirect_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
+        let batch_buf = dma
+            .alloc_zeroed(CCS_BATCH_BYTES, PAGE_SIZE)
+            .map_err(CcsError::Dma)?;
+        let indirect_buf = dma
+            .alloc_zeroed(CCS_INDIRECT_BYTES, PAGE_SIZE)
+            .map_err(CcsError::Dma)?;
         let fence_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
         let arena_buf = dma
             .alloc_zeroed(CCS_ARENA_BYTES, PAGE_SIZE)
@@ -808,13 +816,13 @@ impl CcsRuntime {
         ] {
             clflush_range(buf.ptr(), buf.len());
             ppgtt
-                .map_sysmem_4k(va, buf.phys(), PAGE_SIZE, PAT_IDX_SYSMEM_UC_COH1)
+                .map_sysmem_4k(va, buf.phys(), buf.len(), PAT_IDX_SYSMEM_UC_COH1)
                 .map_err(CcsError::Ppgtt)?;
         }
 
-        // Map all 8 shader ISA slots in BAR2 VRAM (L3 cached WB for fast instruction fetch).
+        // Map all 32 shader ISA slots (2 MiB) in BAR2 VRAM (L3 cached WB for fast instruction fetch).
         ppgtt
-            .map_vram_4k(
+            .map_vram_auto(
                 GPU_VA_CCS_RT_ISA_BASE,
                 VRAM_CCS_ISA_BASE,
                 MAX_KERNEL_SLOTS * KERNEL_SLOT_STRIDE,
@@ -1052,6 +1060,63 @@ impl CcsRuntime {
         Ok(())
     }
 
+    /// Copy an arbitrary byte slice into BAR2 GDDR6 VRAM at `vram_off` using 64-bit stores and fence.
+    pub fn write_vram_bytes(&self, vram_off: u64, src: &[u8]) -> Result<(), CcsError> {
+        let byte_len = src.len() as u64;
+        if vram_off
+            .checked_add(byte_len)
+            .is_none_or(|e| e > self.bar2_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let dst = (self.bar2_addr + vram_off) as usize as *mut u8;
+        let qwords = src.len() / 8;
+        unsafe {
+            let dst_q = dst as *mut u64;
+            for i in 0..qwords {
+                let v = core::ptr::read_unaligned(src.as_ptr().add(i * 8) as *const u64);
+                core::ptr::write_volatile(dst_q.add(i), v);
+            }
+            for i in (qwords * 8)..src.len() {
+                core::ptr::write_volatile(dst.add(i), src[i]);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let _ = core::ptr::read_volatile(dst);
+        }
+        Ok(())
+    }
+
+    /// Copy an arbitrary byte slice from BAR2 GDDR6 VRAM at `vram_off` into `dst`.
+    pub fn read_vram_bytes(&self, vram_off: u64, dst: &mut [u8]) -> Result<(), CcsError> {
+        let byte_len = dst.len() as u64;
+        if vram_off
+            .checked_add(byte_len)
+            .is_none_or(|e| e > self.bar2_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let src = (self.bar2_addr + vram_off) as usize as *const u8;
+        let qwords = dst.len() / 8;
+        unsafe {
+            let src_q = src as *const u64;
+            for i in 0..qwords {
+                let v = core::ptr::read_volatile(src_q.add(i));
+                core::ptr::write_unaligned(dst.as_mut_ptr().add(i * 8) as *mut u64, v);
+            }
+            for i in (qwords * 8)..dst.len() {
+                dst[i] = core::ptr::read_volatile(src.add(i));
+            }
+        }
+        Ok(())
+    }
+
     /// Dispatch a loaded kernel synchronously on CCS0, measuring GPU execution duration
     /// in microseconds via `now_us`.
     pub fn dispatch(
@@ -1064,7 +1129,7 @@ impl CcsRuntime {
             return Err(CcsError::InvalidSlot);
         }
         let loaded = self.kernels[slot].ok_or(CcsError::KernelNotLoaded)?;
-        if params.indirect_data.len() > PAGE_SIZE {
+        if params.indirect_data.len() > CCS_INDIRECT_BYTES {
             return Err(CcsError::IndirectTooLarge);
         }
 
@@ -1074,7 +1139,7 @@ impl CcsRuntime {
         } else {
             let ind = self.indirect_buf.as_mut_slice();
             let aligned = params.indirect_data.len().div_ceil(64) * 64;
-            let clear_len = aligned.min(PAGE_SIZE);
+            let clear_len = aligned.min(CCS_INDIRECT_BYTES);
             ind[..params.indirect_data.len()].copy_from_slice(params.indirect_data);
             for b in &mut ind[params.indirect_data.len()..clear_len] {
                 *b = 0;
@@ -1100,7 +1165,7 @@ impl CcsRuntime {
 
         // Encode slim or full COMPUTE_WALKER + PIPE_CONTROL batch buffer.
         let batch_slice = unsafe {
-            core::slice::from_raw_parts_mut(self.batch_buf.ptr() as *mut u32, PAGE_SIZE / 4)
+            core::slice::from_raw_parts_mut(self.batch_buf.ptr() as *mut u32, CCS_BATCH_BYTES / 4)
         };
         let dwords = encode_compute_batch_ex(
             batch_slice,
@@ -1186,7 +1251,7 @@ impl CcsRuntime {
             });
         }
 
-        let batch_cap = PAGE_SIZE / 4;
+        let batch_cap = CCS_BATCH_BYTES / 4;
         let batch_slice = unsafe {
             core::slice::from_raw_parts_mut(self.batch_buf.ptr() as *mut u32, batch_cap)
         };
@@ -1213,7 +1278,7 @@ impl CcsRuntime {
             } else {
                 step.indirect_data.len().div_ceil(64) * 64
             };
-            if ind_start + ind_len > PAGE_SIZE {
+            if ind_start + ind_len > CCS_INDIRECT_BYTES {
                 return Err(CcsError::IndirectTooLarge);
             }
             if !step.indirect_data.is_empty() {
