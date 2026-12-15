@@ -2,6 +2,7 @@
 //! allocation/scheduling shared between smoke tests and [`crate::runtime::BlackwellRuntime`].
 
 use core::fmt::Write;
+use core::sync::atomic::{Ordering, fence};
 
 use chaos_dma::{DmaAllocator, DmaBuf, PAGE_SIZE};
 use chaos_pci::MmioRegion;
@@ -10,6 +11,7 @@ use crate::channel::work_submit_token_gb202;
 use crate::gpu::classes;
 use crate::gsp::{GspBootError, GspSession};
 use crate::rpc::GspAbiVersion;
+use crate::vram::Bar0Vram;
 
 /// RM class & control command constants.
 pub mod rm {
@@ -494,6 +496,80 @@ pub(crate) fn alloc_tsg_with_fmb(
     Ok([mthd0, mthd1])
 }
 
+/// Returns `true` when a system-memory USERD physical DMA address is 4 KiB-aligned
+/// and within the 40-bit (`1 TiB`) GPU host aperture (`uvm_channel_gpput_loc=sys`).
+#[inline]
+pub const fn userd_sysmem_reachable(phys: u64) -> bool {
+    (phys & 0xFFF) == 0 && phys < (1u64 << 40)
+}
+
+/// Host-visible backing for a channel's 512-byte USERD control page.
+///
+/// Prefers coherent cached sysmem (`ADDR_SYSMEM=1, CACHED=0`, `< 2^40`) so every
+/// compute and Copy Engine kickoff writes `USERD.GP_PUT` via a cached RAM store
+/// instead of a BAR0 PRAMIN window select plus `NV_UFLUSH_FB_FLUSH` spin-wait.
+pub(crate) enum UserdBacking {
+    Sysmem(DmaBuf),
+    Vram(u64),
+}
+
+impl UserdBacking {
+    #[inline]
+    pub fn phys(&self) -> u64 {
+        match self {
+            Self::Sysmem(buf) => buf.phys(),
+            Self::Vram(pa) => *pa,
+        }
+    }
+
+    #[inline]
+    pub fn is_sysmem(&self) -> bool {
+        matches!(self, Self::Sysmem(_))
+    }
+
+    /// Update `USERD.GP_PUT` (`+0x8C`) and ensure GPU visibility before ringing the doorbell.
+    #[inline]
+    pub fn write_gp_put(&self, bar0: &MmioRegion, gp_put: u32) -> Result<(), ExecError> {
+        match self {
+            Self::Sysmem(buf) => {
+                fence(Ordering::Release);
+                unsafe {
+                    let ptr = buf.ptr().add(rm::USERD_GP_PUT_OFFSET as usize).cast::<u32>();
+                    core::ptr::write_volatile(ptr, gp_put);
+                }
+                fence(Ordering::SeqCst);
+                Ok(())
+            }
+            Self::Vram(vram_pa) => {
+                let vram = Bar0Vram::new(bar0);
+                fence(Ordering::Release);
+                vram.wr32(*vram_pa + rm::USERD_GP_PUT_OFFSET, gp_put);
+                vram.fb_flush()
+            }
+        }
+    }
+
+    /// Read `(gp_get, gp_put)` (`+0x88`, `+0x8C`) for timeout triage.
+    pub fn read_gp_get_put(&self, bar0: &MmioRegion) -> (u32, u32) {
+        match self {
+            Self::Sysmem(buf) => unsafe {
+                let base = buf.ptr().cast_const();
+                let gp_get = core::ptr::read_volatile(base.add(0x88).cast::<u32>());
+                let gp_put = core::ptr::read_volatile(
+                    base.add(rm::USERD_GP_PUT_OFFSET as usize).cast::<u32>(),
+                );
+                (gp_get, gp_put)
+            },
+            Self::Vram(vram_pa) => {
+                let vram = Bar0Vram::new(bar0);
+                let gp_get = vram.rd32(*vram_pa + 0x88);
+                let gp_put = vram.rd32(*vram_pa + rm::USERD_GP_PUT_OFFSET);
+                (gp_get, gp_put)
+            }
+        }
+    }
+}
+
 /// Parameters for allocating a `BLACKWELL_CHANNEL_GPFIFO_B` (`0xCA6F`) channel.
 pub(crate) struct ChannelAllocParams {
     pub client: u32,
@@ -508,7 +584,8 @@ pub(crate) struct ChannelAllocParams {
     pub gpfifo_va: u64,
     pub gpfifo_entries: u32,
     pub inst_vram: u64,
-    pub userd_vram: u64,
+    pub userd_phys: u64,
+    pub userd_sysmem: bool,
     pub mthd0_phys: u64,
     pub fmb_size: usize,
     pub max_polls: u32,
@@ -538,7 +615,19 @@ pub(crate) fn alloc_gpfifo_channel(
     }
     ch_p[0x80 + off_shift..0x84 + off_shift].copy_from_slice(&params.engine_type.to_le_bytes());
     put_memdesc(ch_p, 0x90 + off_shift, params.inst_vram, 0x1000, 2, 1); // instanceMem (VRAM, UC)
-    put_memdesc(ch_p, 0xA8 + off_shift, params.userd_vram, 0x200, 2, 1); // userdMem (VRAM, UC)
+    let (userd_ap, userd_cache) = if params.userd_sysmem {
+        (1, 0) // ADDR_SYSMEM, MEMORY_CACHED
+    } else {
+        (2, 1) // ADDR_FBMEM, MEMORY_UNCACHED
+    };
+    put_memdesc(
+        ch_p,
+        0xA8 + off_shift,
+        params.userd_phys,
+        0x200,
+        userd_ap,
+        userd_cache,
+    ); // userdMem
     put_memdesc(ch_p, 0xC0 + off_shift, params.inst_vram, 0x200, 2, 1); // ramfcMem (VRAM, UC)
     put_memdesc(
         ch_p,
@@ -645,4 +734,20 @@ pub(crate) fn schedule_channel_and_get_token(
         _ => work_submit_token_gb202(runlist_id, assigned_cid),
     };
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn userd_sysmem_reachability_enforces_4k_alignment_and_40bit_limit() {
+        assert!(userd_sysmem_reachable(0));
+        assert!(userd_sysmem_reachable(0x1000));
+        assert!(userd_sysmem_reachable((1u64 << 40) - 0x1000));
+        assert!(!userd_sysmem_reachable(0x1001));
+        assert!(!userd_sysmem_reachable(0x200));
+        assert!(!userd_sysmem_reachable(1u64 << 40));
+        assert!(!userd_sysmem_reachable(!0xFFFu64));
+    }
 }

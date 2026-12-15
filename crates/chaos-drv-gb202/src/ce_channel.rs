@@ -10,8 +10,7 @@ use crate::channel::{
     PushBuffer, SUBCH_COPY_ENGINE, encode_gp_entry, ring_doorbell,
 };
 use crate::gpu::classes;
-use crate::rm_client::{ExecError, rm};
-use crate::vram::Bar0Vram;
+use crate::rm_client::{ExecError, UserdBacking};
 
 /// Sysmem DMA bounce buffer size for Copy Engine host <-> VRAM transfers (8 MiB).
 pub const CE_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
@@ -24,7 +23,7 @@ pub const CE_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct CeChannel {
     pub(crate) runlist: u16,
     pub(crate) token: u32,
-    userd_vram: u64,
+    userd: UserdBacking,
     gp_put: u32,
     gpfifo_entries: u32,
     seq: u64,
@@ -44,7 +43,7 @@ pub(crate) struct CeChannel {
 pub(crate) struct CeChannelConfig {
     pub runlist: u16,
     pub token: u32,
-    pub userd_vram: u64,
+    pub userd: UserdBacking,
     pub gpfifo_entries: u32,
     pub bar1_doorbell_mapped: bool,
     pub gpfifo: DmaBuf,
@@ -62,7 +61,7 @@ impl CeChannel {
         Self {
             runlist: cfg.runlist,
             token: cfg.token,
-            userd_vram: cfg.userd_vram,
+            userd: cfg.userd,
             gp_put: 0,
             gpfifo_entries: cfg.gpfifo_entries,
             seq: 0,
@@ -379,10 +378,7 @@ impl CeChannel {
         gp_slice[slot * 8 + 4..slot * 8 + 8].copy_from_slice(&gp[1].to_le_bytes());
         self.gp_put = (self.gp_put + 1) & (self.gpfifo_entries - 1);
 
-        let vram = Bar0Vram::new(bar0);
-        fence(Ordering::Release);
-        vram.wr32(self.userd_vram + rm::USERD_GP_PUT_OFFSET, self.gp_put);
-        vram.fb_flush()?;
+        self.userd.write_gp_put(bar0, self.gp_put)?;
         ring_doorbell(bar0, bar1, self.bar1_doorbell_mapped, self.token);
         Ok(seq)
     }
@@ -432,10 +428,7 @@ impl CeChannel {
         gp_slice[slot * 8 + 4..slot * 8 + 8].copy_from_slice(&gp[1].to_le_bytes());
         self.gp_put = (self.gp_put + 1) & (self.gpfifo_entries - 1);
 
-        let vram = Bar0Vram::new(bar0);
-        fence(Ordering::Release);
-        vram.wr32(self.userd_vram + rm::USERD_GP_PUT_OFFSET, self.gp_put);
-        vram.fb_flush()?;
+        self.userd.write_gp_put(bar0, self.gp_put)?;
         ring_doorbell(bar0, bar1, self.bar1_doorbell_mapped, self.token);
 
         self.wait_ce_seq(seq)

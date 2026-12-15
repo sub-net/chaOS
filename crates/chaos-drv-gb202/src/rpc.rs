@@ -407,8 +407,9 @@ impl GspSystemInfo {
         w.push_imm32(0x0030, 0)?;
         // HOST_PAGE_SIZE (0x0078)
         w.push_imm32(0x0078, self.host_page_size as u32)?;
-        // Default timeouts (0x00A0..0x00A2): VGPU, GRAPHICS, COMPUTE (4_000_000 us)
-        w.push_seq32(0x00A0, &[4_000_000, 4_000_000, 4_000_000])?;
+        // Default timeouts (0x00A0..0x00A2): VGPU (4 s), GRAPHICS (4 s), COMPUTE (30 s = 0x1c9c380,
+        // matching stock R620 `timeout_us_compute_mode` so long LLM prefills never trip a 4 s RC kill).
+        w.push_seq32(0x00A0, &[4_000_000, 4_000_000, 30_000_000])?;
         // HYPERVISOR_TYPE (0x0040): 3 = KVM, 4 = UNKNOWN (never 0 = XEN); VIRTUAL_CONFIG_BITS (0x0041)
         w.push_seq32(0x0040, &[self.hypervisor_type, 0])?;
         // VF info (0x0080..0x0081, 0x1050..0x1052)
@@ -780,5 +781,25 @@ mod tests {
         s2.update(&sample[11..12]);
         s2.update(&sample[12..]);
         assert_eq!(s1.finish(), s2.finish());
+    }
+
+    #[test]
+    fn nvkv_encodes_30s_compute_timeout() {
+        let info =
+            GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2B85, true);
+        let mut buf = [0u8; 1024];
+        let n = info.encode_nvkv(&[], &mut buf).unwrap();
+        // NVKV SEQ32 record for key 0x00A0: header (key=0x00A0, flags=0x1000) + len=3 + [4s, 4s, 30s].
+        let expected: [u8; 20] = [
+            0xA0, 0x00, 0x00, 0x10, // key 0x00A0 | SEQ32
+            0x03, 0x00, 0x00, 0x00, // count = 3
+            0x00, 0x09, 0x3D, 0x00, // 4_000_000 (VGPU)
+            0x00, 0x09, 0x3D, 0x00, // 4_000_000 (GRAPHICS)
+            0x80, 0xC3, 0xC9, 0x01, // 30_000_000 (COMPUTE)
+        ];
+        assert!(
+            buf[..n].windows(expected.len()).any(|w| w == expected),
+            "expected NVKV 0x00A0 compute timeout 30_000_000 us in encoded sysinfo",
+        );
     }
 }

@@ -28,10 +28,10 @@ use crate::gsp::GspSession;
 use crate::mmu_v3::{self, PAGE_2M};
 use crate::qmd::QmdV5;
 use crate::rm_client::{
-    ChannelAllocParams, ClientHandles, ExecError, TsgAllocParams, alloc_client_device_subdev_vas,
-    alloc_gpfifo_channel, alloc_tsg_with_fmb, discover_copy_engine_runlist,
-    discover_engine_runlist, query_ce_stub_mask, query_fmb_size, rm,
-    schedule_channel_and_get_token,
+    ChannelAllocParams, ClientHandles, ExecError, TsgAllocParams, UserdBacking,
+    alloc_client_device_subdev_vas, alloc_gpfifo_channel, alloc_tsg_with_fmb,
+    discover_copy_engine_runlist, discover_engine_runlist, query_ce_stub_mask, query_fmb_size, rm,
+    schedule_channel_and_get_token, userd_sysmem_reachable,
 };
 use crate::telemetry::{boost_p0_clocks, query_telemetry, set_tgp_power_limit};
 use crate::vaspace::{
@@ -120,7 +120,7 @@ pub struct BlackwellRuntime {
     // Compute channel (0xCEC0)
     gr_runlist: u16,
     gr_token: u32,
-    gr_userd_vram: u64,
+    gr_userd: UserdBacking,
     gr_gp_put: u32,
     gr_seq: u64,
     gr_gpfifo: DmaBuf,
@@ -282,7 +282,10 @@ impl BlackwellRuntime {
             alloc_tsg_with_fmb(bar0, guard.session(), dma, &gr_tsg_params, Some(log_sink))?;
 
         let gr_inst_vram = valloc.alloc_zeroed_4k(&vram)?;
-        let gr_userd_vram = valloc.alloc_zeroed_4k(&vram)?;
+        let gr_userd = match dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE) {
+            Ok(buf) if userd_sysmem_reachable(buf.phys()) => UserdBacking::Sysmem(buf),
+            _ => UserdBacking::Vram(valloc.alloc_zeroed_4k(&vram)?),
+        };
         let gr_ch_params = ChannelAllocParams {
             client: HANDLES.client,
             parent: H_TSG_GR,
@@ -294,7 +297,8 @@ impl BlackwellRuntime {
             gpfifo_va: VA_GR_GPFIFO,
             gpfifo_entries: GPFIFO_ENTRIES,
             inst_vram: gr_inst_vram,
-            userd_vram: gr_userd_vram,
+            userd_phys: gr_userd.phys(),
+            userd_sysmem: gr_userd.is_sysmem(),
             mthd0_phys: gr_mthd[0].phys(),
             fmb_size,
             max_polls: MAX_POLLS,
@@ -359,7 +363,10 @@ impl BlackwellRuntime {
         let ce_mthd = alloc_tsg_with_fmb(bar0, guard.session(), dma, &ce_tsg_params, None)?;
 
         let ce_inst_vram = valloc.alloc_zeroed_4k(&vram)?;
-        let ce_userd_vram = valloc.alloc_zeroed_4k(&vram)?;
+        let ce_userd = match dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE) {
+            Ok(buf) if userd_sysmem_reachable(buf.phys()) => UserdBacking::Sysmem(buf),
+            _ => UserdBacking::Vram(valloc.alloc_zeroed_4k(&vram)?),
+        };
         let ce_ch_params = ChannelAllocParams {
             client: HANDLES.client,
             parent: H_TSG_CE,
@@ -371,7 +378,8 @@ impl BlackwellRuntime {
             gpfifo_va: VA_CE_GPFIFO,
             gpfifo_entries: GPFIFO_ENTRIES,
             inst_vram: ce_inst_vram,
-            userd_vram: ce_userd_vram,
+            userd_phys: ce_userd.phys(),
+            userd_sysmem: ce_userd.is_sysmem(),
             mthd0_phys: ce_mthd[0].phys(),
             fmb_size,
             max_polls: MAX_POLLS,
@@ -407,10 +415,17 @@ impl BlackwellRuntime {
             MAX_POLLS,
         )?;
 
+        let _ = writeln!(
+            log_sink,
+            "[rt]   USERD backing: gr={} ce={}",
+            if gr_userd.is_sysmem() { "sysmem" } else { "vram" },
+            if ce_userd.is_sysmem() { "sysmem" } else { "vram" },
+        );
+
         let ce = CeChannel::new(CeChannelConfig {
             runlist: ce_runlist,
             token: ce_token,
-            userd_vram: ce_userd_vram,
+            userd: ce_userd,
             gpfifo_entries: GPFIFO_ENTRIES,
             bar1_doorbell_mapped,
             gpfifo: ce_gpfifo,
@@ -432,7 +447,7 @@ impl BlackwellRuntime {
             _globals: globals,
             gr_runlist,
             gr_token,
-            gr_userd_vram,
+            gr_userd,
             gr_gp_put: 0,
             gr_seq: 0,
             gr_gpfifo,
@@ -919,10 +934,7 @@ impl BlackwellRuntime {
         gp_slice[sem_slot * 8 + 4..sem_slot * 8 + 8].copy_from_slice(&sem_gp[1].to_le_bytes());
         self.gr_gp_put = (self.gr_gp_put + 1) & (GPFIFO_ENTRIES - 1);
 
-        let vram = Bar0Vram::new(bar0);
-        fence(Ordering::Release);
-        vram.wr32(self.gr_userd_vram + rm::USERD_GP_PUT_OFFSET, self.gr_gp_put);
-        vram.fb_flush()?;
+        self.gr_userd.write_gp_put(bar0, self.gr_gp_put)?;
 
         let t0 = read_gpu_time_ns(bar0);
         ring_doorbell(bar0, bar1, self.bar1_doorbell_mapped, self.gr_token);
@@ -1250,9 +1262,7 @@ impl BlackwellRuntime {
 
     /// Diagnostic snapshot of GR0 compute channel `(gp_get, gp_put, pb_bytes, qmds)` for timeout triage.
     pub fn debug_gr_state(&self, bar0: &MmioRegion) -> (u32, u32, usize, usize) {
-        let vram = Bar0Vram::new(bar0);
-        let gp_get = vram.rd32(self.gr_userd_vram + 0x88);
-        let gp_put = vram.rd32(self.gr_userd_vram + 0x8C);
+        let (gp_get, gp_put) = self.gr_userd.read_gp_get_put(bar0);
         (gp_get, gp_put, self.batch_pb_words * 4, self.batch_qmd_count)
     }
 
