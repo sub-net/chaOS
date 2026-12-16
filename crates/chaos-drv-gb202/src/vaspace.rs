@@ -4,7 +4,7 @@
 use chaos_pci::MmioRegion;
 
 use crate::mmu_v3::{
-    self, PAGE_2M, PDE_APERTURE_VIDEO_MEMORY, PTE_KIND_GENERIC_MEMORY, PTE_KIND_PITCH,
+    self, PAGE_2M, PAGE_512M, PDE_APERTURE_VIDEO_MEMORY, PTE_KIND_GENERIC_MEMORY, PTE_KIND_PITCH,
     PTE_KIND_SMSKED_MESSAGE, make_dual_pde, make_rm_pte, make_single_pde, va_indices_4k,
 };
 use crate::rm_client::ExecError;
@@ -289,7 +289,61 @@ pub fn map_range_2m(
     Ok(())
 }
 
-/// Map the 64 KiB Blackwell/Hopper VF doorbell page (`0x0003_0000`, `PTE_KIND_SMSKED_MESSAGE`)
+/// Map `[gpu_va .. gpu_va + size)` -> `[phys .. phys + size)` in 512 MiB MMU V3 huge pages
+/// (written directly as leaf PTEs into `PD1[i1]`). `gpu_va`, `phys`, and `size` must all be
+/// 512 MiB-aligned (`PAGE_512M`).
+#[allow(clippy::too_many_arguments)]
+pub fn map_range_512m(
+    vram: &Bar0Vram<'_>,
+    alloc: &mut VramBumpAlloc,
+    pd4: u64,
+    gpu_va: u64,
+    phys: u64,
+    size: u64,
+    is_vram: bool,
+    priv_only: bool,
+    read_only: bool,
+) -> Result<(), ExecError> {
+    if (gpu_va & (PAGE_512M - 1)) != 0
+        || (phys & (PAGE_512M - 1)) != 0
+        || (size & (PAGE_512M - 1)) != 0
+    {
+        return Err(ExecError::InvalidArgument);
+    }
+    gpu_va.checked_add(size).ok_or(ExecError::InvalidArgument)?;
+    phys.checked_add(size).ok_or(ExecError::InvalidArgument)?;
+
+    let kind = if is_vram {
+        PTE_KIND_GENERIC_MEMORY as u8
+    } else {
+        PTE_KIND_PITCH as u8
+    };
+    let mut cached_256g = u64::MAX;
+    let mut cached_pd1 = 0u64;
+    let mut off = 0u64;
+    while off < size {
+        let va = gpu_va + off;
+        let bucket_256g = va >> 38;
+        if bucket_256g != cached_256g {
+            let (i4, i3, i2, _, _, _) = va_indices_4k(va);
+            let pd3 = ensure_single_pde_child(vram, alloc, pd4, i4)?;
+            let pd2 = ensure_single_pde_child(vram, alloc, pd3, i3)?;
+            cached_pd1 = ensure_single_pde_child(vram, alloc, pd2, i2)?;
+            cached_256g = bucket_256g;
+        }
+        let i1 = (va >> 29) & 0x1FF;
+        let entry_addr = cached_pd1 + i1 * 8;
+        // Reject collision with an existing non-leaf PD0 child pointer (`IS_PTE == 0`, `AP != 0`).
+        let existing = vram.rd64(entry_addr);
+        if (existing & 1) == 0 && (existing & 0x6) != 0 {
+            return Err(ExecError::InvalidPageTable);
+        }
+        let pte = make_rm_pte(phys + off, !is_vram, kind, priv_only, read_only);
+        vram.wr64(entry_addr, pte);
+        off += PAGE_512M;
+    }
+    Ok(())
+}
 /// at `BAR1 + 0x0` under GSP-RM's `bar1_pde` (`PD4` root), walking existing page directories
 /// via [`ensure_pt4k_for_va`] so pre-existing GSP-RM BAR1 mappings are preserved.
 pub fn map_bar1_doorbell_at_zero(

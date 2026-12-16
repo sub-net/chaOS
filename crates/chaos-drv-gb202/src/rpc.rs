@@ -379,8 +379,8 @@ impl GspSystemInfo {
         // HOST_ARCH = X86_64 (1), HOST_OS_TYPE = UNIX (1)
         w.push_imm32(0x0070, 1)?;
         w.push_imm32(0x0071, 1)?;
-        // PCI config mirror (0x0010..0x0011 = 0 on Blackwell)
-        w.push_seq32(0x0010, &[0, 0])?;
+        // PCI config mirror (`0x0010..0x0011`: `0x92000`, `0x1000` on GH100/GB20x per `kbifGetPciConfigSpacePriMirror_GH100`)
+        w.push_seq32(0x0010, &[0x0009_2000, 0x1000])?;
         // L1SS / PCIe power / link cap / atomics
         w.push_imm32(0x0031, 0)?;
         w.push_seq32(0x0050, &[0, 0, self.link_cap])?;

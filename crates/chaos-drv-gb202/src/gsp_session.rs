@@ -1,6 +1,8 @@
 //! Live GSP-RM session (`GspSession`) providing synchronous RPCs, RM object
 //! allocation/control/free, CPU sequencer dispatch, and clean driver unload.
 
+use core::fmt::Write;
+
 use chaos_pci::MmioRegion;
 
 use crate::gsp_abi::{GspBootError, NV_PGSP_FALCON_MAILBOX0, NV_PRISCV_RISCV_CPUCTL};
@@ -14,6 +16,48 @@ use crate::sequencer::{self, Bar0SeqBus};
 /// (`SEQUENCER_HEADER_BYTES` + up to 1024 command dwords) without truncation.
 const MIN_SEQ_RX_BUF: usize = 4160;
 
+/// Decoded asynchronous GSP-RM error or fault notification received on the status queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspAsyncEvent {
+    /// `EVENT_RC_TRIGGERED` (`0x1004`): Robust Channel recovery triggered on `(chid, rc_type)`.
+    RcTriggered { chid: u32, rc_type: u32 },
+    /// `EVENT_MMU_FAULT_QUEUED` (`0x1005`): GPU MMU fault packet queued in replayable/non-replayable buffer.
+    MmuFaultQueued { fault_lo: u32, fault_hi: u32 },
+    /// `EVENT_OS_ERROR_LOG` (`0x1006`): Xid error logged by GSP-RM.
+    OsErrorLog { xid: u32, chid: u32 },
+    /// `EVENT_GSP_LOCKDOWN_NOTICE` (`0x101C`): GSP entered or exited lockdown.
+    LockdownNotice { locked: u32 },
+}
+
+/// Decode a GSP-RM async event payload (`0x1004`, `0x1005`, `0x1006`, `0x101C`).
+pub fn decode_async_event(function: u32, payload: &[u8]) -> Option<GspAsyncEvent> {
+    let rd32 = |off: usize| -> u32 {
+        payload
+            .get(off..off + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
+    };
+    match function {
+        rpc_fn::EVENT_RC_TRIGGERED => Some(GspAsyncEvent::RcTriggered {
+            chid: rd32(0),
+            rc_type: rd32(4),
+        }),
+        rpc_fn::EVENT_MMU_FAULT_QUEUED => Some(GspAsyncEvent::MmuFaultQueued {
+            fault_lo: rd32(0),
+            fault_hi: rd32(4),
+        }),
+        rpc_fn::EVENT_OS_ERROR_LOG => Some(GspAsyncEvent::OsErrorLog {
+            xid: rd32(0),
+            chid: rd32(4),
+        }),
+        rpc_fn::EVENT_GSP_LOCKDOWN_NOTICE => Some(GspAsyncEvent::LockdownNotice {
+            locked: rd32(0),
+        }),
+        _ => None,
+    }
+}
+
 /// Complete live GSP-RM session returned after boot, sequencer, and static info succeed.
 pub struct GspSession {
     pub msgq: GspMsgq,
@@ -25,6 +69,8 @@ pub struct GspSession {
     pub static_info: Option<GspStaticInfo>,
     pub fsp_ucode_major: u8,
     pub fsp_ucode_minor: u8,
+    pub last_async_event: Option<GspAsyncEvent>,
+    pub async_event_count: u32,
 }
 
 impl GspSession {
@@ -52,6 +98,11 @@ impl GspSession {
                     )?;
                     continue;
                 }
+                if let Some(ev) = decode_async_event(hdr.function, &rx_buf[..hdr.payload_len as usize]) {
+                    self.last_async_event = Some(ev);
+                    self.async_event_count = self.async_event_count.saturating_add(1);
+                    continue;
+                }
                 if hdr.function == function && hdr.sequence == seq {
                     if hdr.result != 0 {
                         return Err(GspBootError::RpcFailed {
@@ -59,7 +110,43 @@ impl GspSession {
                             status: hdr.result,
                         });
                     }
-                    return Ok(hdr);
+                    let mut total = hdr.payload_len as usize;
+                    // Only wait for `CONTINUATION_RECORD` (`0x47`) frames when a `GSP_RM_CONTROL`
+                    // reply declares `0x28 + paramsSize > total`, so normal replies never consume
+                    // a subsequent sequencer or event message from the status queue.
+                    let expected = if function == rpc_fn::GSP_RM_CONTROL && total >= 0x14 {
+                        let params_sz =
+                            u32::from_le_bytes(rx_buf[0x10..0x14].try_into().unwrap()) as usize;
+                        0x28usize.saturating_add(params_sz).min(rx_buf.len())
+                    } else {
+                        total
+                    };
+                    let mut cont_polls = 0u32;
+                    while total < expected && cont_polls < max_polls {
+                        if let Some(RxMessage::Rpc(chdr)) =
+                            self.msgq.try_recv_msg(bar0, &mut rx_buf[total..])
+                        {
+                            if chdr.function == rpc_fn::CONTINUATION_RECORD {
+                                total = total
+                                    .saturating_add(chdr.payload_len as usize)
+                                    .min(rx_buf.len());
+                                continue;
+                            }
+                            if let Some(ev) = decode_async_event(
+                                chdr.function,
+                                &rx_buf[total..total + chdr.payload_len as usize],
+                            ) {
+                                self.last_async_event = Some(ev);
+                                self.async_event_count = self.async_event_count.saturating_add(1);
+                                continue;
+                            }
+                        }
+                        cont_polls += 1;
+                        core::hint::spin_loop();
+                    }
+                    let mut out = hdr;
+                    out.payload_len = total as u32;
+                    return Ok(out);
                 }
             }
             if (poll_idx & 0xFFF) == 0xFFF && crate::gpu::bar0_bus_lost(bar0) {
@@ -252,6 +339,26 @@ impl GspSession {
         Ok(())
     }
 
+    /// Non-blocking drain of pending GSP-RM status queue async events (Xid/RC/MMU fault/lockdown),
+    /// logging decoded summaries to `log_sink` and returning how many events were decoded.
+    pub fn drain_async_events(&mut self, bar0: &MmioRegion, log_sink: &mut impl Write) -> u32 {
+        let mut buf = [0u8; 256];
+        let mut count = 0u32;
+        for _ in 0..32 {
+            let Some(RxMessage::Rpc(hdr)) = self.msgq.try_recv_msg(bar0, &mut buf) else {
+                break;
+            };
+            let plen = hdr.payload_len as usize;
+            if let Some(ev) = decode_async_event(hdr.function, &buf[..plen]) {
+                self.last_async_event = Some(ev);
+                self.async_event_count = self.async_event_count.saturating_add(1);
+                count += 1;
+                let _ = writeln!(log_sink, "[gsp]  async event: {:?}", ev);
+            }
+        }
+        count
+    }
+
     /// Wait for `GMCAPI_CMD_GSP_SUSPEND` (R620) or `UNLOADING_GUEST_DRIVER` (R580) to halt GSP,
     /// then reset the GSP Falcon.
     pub fn unload_driver(&mut self, bar0: &MmioRegion, max_polls: u32) -> Result<(), GspBootError> {
@@ -275,5 +382,34 @@ impl GspSession {
         let mut bus = Bar0SeqBus { bar0 };
         let _ = sequencer::reset_gsp_falcon_gb202(&mut bus);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_xid_rc_and_mmu_fault_async_events() {
+        let mut p = [0u8; 8];
+        p[0..4].copy_from_slice(&16u32.to_le_bytes());
+        p[4..8].copy_from_slice(&31u32.to_le_bytes());
+        assert_eq!(
+            decode_async_event(rpc_fn::EVENT_RC_TRIGGERED, &p),
+            Some(GspAsyncEvent::RcTriggered { chid: 16, rc_type: 31 })
+        );
+        assert_eq!(
+            decode_async_event(rpc_fn::EVENT_OS_ERROR_LOG, &p),
+            Some(GspAsyncEvent::OsErrorLog { xid: 16, chid: 31 })
+        );
+        assert_eq!(
+            decode_async_event(rpc_fn::EVENT_MMU_FAULT_QUEUED, &p),
+            Some(GspAsyncEvent::MmuFaultQueued { fault_lo: 16, fault_hi: 31 })
+        );
+        assert_eq!(
+            decode_async_event(rpc_fn::EVENT_GSP_LOCKDOWN_NOTICE, &p),
+            Some(GspAsyncEvent::LockdownNotice { locked: 16 })
+        );
+        assert!(decode_async_event(rpc_fn::GSP_RM_CONTROL, &p).is_none());
     }
 }

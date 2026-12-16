@@ -25,7 +25,7 @@ use crate::gr_ctx::{
     GrCaptureEnv, GrGlobals, PromoteGrCtxParams, capture_gr_golden_context, map_and_promote_gr_ctx,
 };
 use crate::gsp::GspSession;
-use crate::mmu_v3::{self, PAGE_2M};
+use crate::mmu_v3::{self, PAGE_2M, PAGE_512M};
 use crate::qmd::QmdV5;
 use crate::rm_client::{
     ChannelAllocParams, ClientHandles, ExecError, TsgAllocParams, UserdBacking,
@@ -36,7 +36,7 @@ use crate::rm_client::{
 use crate::telemetry::{RusdRegion, boost_p0_clocks, query_telemetry, set_tgp_power_limit};
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
-    map_bar1_doorbell_at_zero, map_range_2m, map_range_4k,
+    map_bar1_doorbell_at_zero, map_range_2m, map_range_4k, map_range_512m,
 };
 use crate::vram::{Bar0Vram, VramBumpAlloc, align_up};
 
@@ -113,6 +113,7 @@ pub struct BlackwellRuntime {
     pd4: u64,
     valloc: VramBumpAlloc,
     power_limit_mw: u32,
+    mapped_512m_pages: u32,
     rusd: Option<RusdRegion>,
     next_vram_va: u64,
     bar1_doorbell_mapped: bool,
@@ -443,6 +444,7 @@ impl BlackwellRuntime {
             pd4,
             valloc,
             power_limit_mw: 0,
+            mapped_512m_pages: 0,
             rusd: None,
             next_vram_va: VRAM_ARENA_VA_BASE,
             bar1_doorbell_mapped,
@@ -571,24 +573,84 @@ impl BlackwellRuntime {
             align_up(size_bytes, 0x1000)
         };
         let phys = self.valloc.alloc_aligned(aligned_size, eff_align)?;
-        let gpu_va = align_up(self.next_vram_va, eff_align);
+        let base_va = align_up(self.next_vram_va, eff_align);
+        let gpu_va = if use_2m && aligned_size >= PAGE_512M {
+            // Phase-align VA with `phys % 512 MiB` (0 B physical VRAM wasted) so the entire
+            // interior maps as 512 MiB MMU V3 leaf PTEs (`256x` less TLB pressure).
+            let phys_rem = phys & (PAGE_512M - 1);
+            let cur_rem = base_va & (PAGE_512M - 1);
+            let delta = (phys_rem + PAGE_512M - cur_rem) & (PAGE_512M - 1);
+            base_va.checked_add(delta).ok_or(ExecError::DmaOutOfMemory)?
+        } else {
+            base_va
+        };
         let next_va = gpu_va
             .checked_add(aligned_size)
             .ok_or(ExecError::DmaOutOfMemory)?;
 
         let vram = Bar0Vram::new(bar0);
         if use_2m {
-            map_range_2m(
-                &vram,
-                &mut self.valloc,
-                self.pd4,
-                gpu_va,
-                phys,
-                aligned_size,
-                true,
-                false,
-                false,
-            )?;
+            if aligned_size >= PAGE_512M {
+                let head_end = align_up(gpu_va, PAGE_512M).min(next_va);
+                let head_len = head_end - gpu_va;
+                if head_len > 0 {
+                    map_range_2m(
+                        &vram,
+                        &mut self.valloc,
+                        self.pd4,
+                        gpu_va,
+                        phys,
+                        head_len,
+                        true,
+                        false,
+                        false,
+                    )?;
+                }
+                let rem = aligned_size - head_len;
+                let mid_len = rem & !(PAGE_512M - 1);
+                if mid_len > 0 {
+                    map_range_512m(
+                        &vram,
+                        &mut self.valloc,
+                        self.pd4,
+                        gpu_va + head_len,
+                        phys + head_len,
+                        mid_len,
+                        true,
+                        false,
+                        false,
+                    )?;
+                    self.mapped_512m_pages =
+                        self.mapped_512m_pages.saturating_add((mid_len >> 29) as u32);
+                }
+                let tail_off = head_len + mid_len;
+                let tail_len = aligned_size - tail_off;
+                if tail_len > 0 {
+                    map_range_2m(
+                        &vram,
+                        &mut self.valloc,
+                        self.pd4,
+                        gpu_va + tail_off,
+                        phys + tail_off,
+                        tail_len,
+                        true,
+                        false,
+                        false,
+                    )?;
+                }
+            } else {
+                map_range_2m(
+                    &vram,
+                    &mut self.valloc,
+                    self.pd4,
+                    gpu_va,
+                    phys,
+                    aligned_size,
+                    true,
+                    false,
+                    false,
+                )?;
+            }
         } else {
             map_range_4k(
                 &vram,
@@ -1278,8 +1340,32 @@ impl BlackwellRuntime {
         (gp_get, gp_put, self.batch_pb_words * 4, self.batch_qmd_count)
     }
 
-    /// Cleanly free the RM client and channels before GSP-RM unload.
+    /// Total count of 512 MiB MMU V3 huge pages mapped in the shared VASpace.
+    #[inline]
+    pub const fn mapped_512m_pages(&self) -> u32 {
+        self.mapped_512m_pages
+    }
+
+    /// Cleanly stop GR0/CE channels (`STOP_CHANNEL`) and free the RM client before GSP-RM unload.
     pub fn shutdown(self, bar0: &MmioRegion, session: &mut GspSession) {
+        let mut stop_params = [1u8; 1]; // bImmediate = 1 (NVA06F_CTRL_STOP_CHANNEL_PARAMS)
+        let _ = session.rm_control_inout(
+            bar0,
+            HANDLES.client,
+            H_CHAN_GR,
+            rm::NVA06F_CTRL_CMD_STOP_CHANNEL,
+            &mut stop_params,
+            5_000_000,
+        );
+        let mut stop_ce = [1u8; 1];
+        let _ = session.rm_control_inout(
+            bar0,
+            HANDLES.client,
+            H_CHAN_CE,
+            rm::NVA06F_CTRL_CMD_STOP_CHANNEL,
+            &mut stop_ce,
+            5_000_000,
+        );
         if let Some(ref rusd) = self.rusd {
             rusd.uninit(bar0, session, HANDLES.client, HANDLES.subdev, 5_000_000);
         }

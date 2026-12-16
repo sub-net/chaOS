@@ -115,16 +115,25 @@ pub(crate) fn capture_gr_golden_context<W: Write>(
 
     // Query `max_subctx` (`0x2080_0A2A` +0x164) and `bPerSubctxHeaderSupported` (`0x2080_0A48` +0x00)
     // to compute the full MAIN context buffer size (`kgraphicsGetMainCtxBufferSize`: base + max_subctx * 4 KiB).
-    let mut gr_info_buf = [0u8; 0xE80];
-    let max_subctx = if env.session.rm_control_inout(
+    // Supports both current R620 (`0xE80`) and 620.85.02+ (`0xFC0`, `v620_85_02.rs:111`).
+    let mut gr_info_buf = [0u8; 0xFC0];
+    let kgr_ok = env.session.rm_control_inout(
         env.bar0,
         info.internal_client,
         info.internal_subdevice,
         rm::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO,
-        &mut gr_info_buf,
+        &mut gr_info_buf[..0xE80],
         env.max_polls,
     ) == Ok(0)
-    {
+        || env.session.rm_control_inout(
+            env.bar0,
+            info.internal_client,
+            info.internal_subdevice,
+            rm::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO,
+            &mut gr_info_buf[..0xFC0],
+            env.max_polls,
+        ) == Ok(0);
+    let max_subctx = if kgr_ok {
         u32::from_le_bytes(gr_info_buf[0x164..0x168].try_into().unwrap())
     } else {
         64

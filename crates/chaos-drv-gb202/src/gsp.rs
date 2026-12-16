@@ -67,6 +67,64 @@ pub struct StagedFirmware<'a> {
     pub abi: GspAbiVersion,
 }
 
+/// CrashCat packet magic signature (`"CCAT"` in little-endian).
+pub const CRASHCAT_MAGIC: u32 = 0x5441_4343;
+
+/// `NV_CRASHCAT_CAUSE_TYPE` classifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CrashCatCause {
+    Exception = 1,
+    Timeout = 2,
+    Watchdog = 3,
+    Panic = 4,
+    Unknown = 0xFF,
+}
+
+impl CrashCatCause {
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Exception,
+            2 => Self::Timeout,
+            3 => Self::Watchdog,
+            4 => Self::Panic,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Decoded 32-byte little-endian GSP/LIBOS CrashCat header packet (`NV_CRASHCAT_PACKET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrashCatReport {
+    pub version: u8,
+    pub cause: CrashCatCause,
+    pub partition_id: u8,
+    pub task_id: u8,
+    pub faulting_pc: u64,
+    pub trap_cause: u64,
+    pub trap_val: u64,
+}
+
+/// Decode a 32-byte little-endian CrashCat header packet if `"CCAT"` magic matches.
+pub fn decode_crashcat_packet(raw: &[u8]) -> Option<CrashCatReport> {
+    if raw.len() < 32 {
+        return None;
+    }
+    let magic = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+    if magic != CRASHCAT_MAGIC {
+        return None;
+    }
+    Some(CrashCatReport {
+        version: raw[4],
+        cause: CrashCatCause::from_raw(raw[5]),
+        partition_id: raw[6],
+        task_id: raw[7],
+        faulting_pc: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+        trap_cause: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+        trap_val: u64::from_le_bytes(raw[24..32].try_into().ok()?),
+    })
+}
+
 fn dump_crashcat_if_present(crashcat_buf: &DmaBuf, log_sink: &mut impl Write) {
     fence(Ordering::Acquire);
     let word_count = (crashcat_buf.len() / 4).min(64);
@@ -81,6 +139,23 @@ fn dump_crashcat_if_present(crashcat_buf: &DmaBuf, log_sink: &mut impl Write) {
         }
     }
     if any_nonzero {
+        let mut hdr_bytes = [0u8; 32];
+        for (i, &w) in words.iter().take(8).enumerate() {
+            hdr_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if let Some(rep) = decode_crashcat_packet(&hdr_bytes) {
+            let _ = writeln!(
+                log_sink,
+                "[gsp]  CrashCat v{} {:?} part={} task={} pc={:#x} cause={:#x} tval={:#x}",
+                rep.version,
+                rep.cause,
+                rep.partition_id,
+                rep.task_id,
+                rep.faulting_pc,
+                rep.trap_cause,
+                rep.trap_val,
+            );
+        }
         let _ = write!(log_sink, "[gsp]  CrashCat queue non-zero:");
         for &w in words.iter().take(word_count.min(24)) {
             let _ = write!(log_sink, " {:#010x}", w);
@@ -464,6 +539,8 @@ pub fn boot_gsp_rm(
                                 static_info,
                                 fsp_ucode_major: diag.ucode_major,
                                 fsp_ucode_minor: diag.ucode_minor,
+                                last_async_event: None,
+                                async_event_count: 0,
                             });
                         }
                     }
@@ -549,6 +626,8 @@ pub fn boot_gsp_rm(
                         static_info: None,
                         fsp_ucode_major: diag.ucode_major,
                         fsp_ucode_minor: diag.ucode_minor,
+                        last_async_event: None,
+                        async_event_count: 0,
                     };
 
                     if let Ok(shdr) = session.call_rpc(
@@ -603,4 +682,30 @@ pub fn boot_gsp_rm(
         log_sink,
     );
     Err(GspBootError::InitDoneTimeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_crashcat_header_and_rejects_bad_magic() {
+        let mut pkt = [0u8; 32];
+        pkt[0..4].copy_from_slice(&CRASHCAT_MAGIC.to_le_bytes());
+        pkt[4] = 1;
+        pkt[5] = CrashCatCause::Watchdog as u8;
+        pkt[6] = 2;
+        pkt[7] = 5;
+        pkt[8..16].copy_from_slice(&0x0040_1234u64.to_le_bytes());
+        pkt[16..24].copy_from_slice(&0x8000_0000_0000_0007u64.to_le_bytes());
+        pkt[24..32].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+
+        let rep = decode_crashcat_packet(&pkt).unwrap();
+        assert_eq!(rep.cause, CrashCatCause::Watchdog);
+        assert_eq!(rep.partition_id, 2);
+        assert_eq!(rep.task_id, 5);
+        assert_eq!(rep.faulting_pc, 0x0040_1234);
+        assert_eq!(rep.trap_val, 0xdead_beef);
+        assert!(decode_crashcat_packet(&[0u8; 32]).is_none());
+    }
 }
