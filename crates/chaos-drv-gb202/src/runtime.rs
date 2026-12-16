@@ -33,7 +33,7 @@ use crate::rm_client::{
     discover_copy_engine_runlist, discover_engine_runlist, query_ce_stub_mask, query_fmb_size, rm,
     schedule_channel_and_get_token, userd_sysmem_reachable,
 };
-use crate::telemetry::{boost_p0_clocks, query_telemetry, set_tgp_power_limit};
+use crate::telemetry::{RusdRegion, boost_p0_clocks, query_telemetry, set_tgp_power_limit};
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
     map_bar1_doorbell_at_zero, map_range_2m, map_range_4k,
@@ -113,6 +113,7 @@ pub struct BlackwellRuntime {
     pd4: u64,
     valloc: VramBumpAlloc,
     power_limit_mw: u32,
+    rusd: Option<RusdRegion>,
     next_vram_va: u64,
     bar1_doorbell_mapped: bool,
     _globals: GrGlobals,
@@ -442,6 +443,7 @@ impl BlackwellRuntime {
             pd4,
             valloc,
             power_limit_mw: 0,
+            rusd: None,
             next_vram_va: VRAM_ARENA_VA_BASE,
             bar1_doorbell_mapped,
             _globals: globals,
@@ -472,6 +474,15 @@ impl BlackwellRuntime {
         // 7. Request P0 maximum compute clocks, enforce verified TGP cap, and log initial telemetry.
         boost_p0_clocks(bar0, guard.session(), HANDLES.client, HANDLES.subdev, MAX_POLLS, log_sink);
         rt.power_limit_mw = set_tgp_power_limit(
+            bar0,
+            guard.session(),
+            HANDLES.client,
+            HANDLES.subdev,
+            MAX_POLLS,
+            log_sink,
+        );
+        rt.rusd = RusdRegion::init(
+            dma,
             bar0,
             guard.session(),
             HANDLES.client,
@@ -686,6 +697,7 @@ impl BlackwellRuntime {
             HANDLES.subdev,
             self.power_limit_mw,
             self.vram_used_mib(),
+            self.rusd.as_ref(),
         )
     }
 
@@ -1268,6 +1280,9 @@ impl BlackwellRuntime {
 
     /// Cleanly free the RM client and channels before GSP-RM unload.
     pub fn shutdown(self, bar0: &MmioRegion, session: &mut GspSession) {
+        if let Some(ref rusd) = self.rusd {
+            rusd.uninit(bar0, session, HANDLES.client, HANDLES.subdev, 5_000_000);
+        }
         let _ = session.rm_free(bar0, HANDLES.client, HANDLES.client, 5_000_000);
     }
 }

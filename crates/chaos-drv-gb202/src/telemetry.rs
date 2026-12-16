@@ -2,10 +2,13 @@
 //! thermal/P-state telemetry queries.
 
 use core::fmt::Write;
+use core::sync::atomic::{Ordering, fence};
 
+use chaos_dma::{DmaAllocator, DmaBuf, PAGE_SIZE};
 use chaos_pci::MmioRegion;
 
 use crate::gsp::GspSession;
+use crate::rpc::GspAbiVersion;
 
 /// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (8 B physical/GSP-RM control:
 /// `NvBool flags @ 0` + 3 pad bytes, `NvU32 duration @ 4`). `0x2080_200A` is a
@@ -25,6 +28,248 @@ const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET_ALT: u32 = 0x2080_261E;
 const PMGR_PWR_POLICY_IDX_CANDIDATES: [u8; 3] = [0x08, 0x01, 0x00];
 const PMGR_PWR_POLICY_IDX_TGP_FALLBACK: u8 = 0x01;
 const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
+
+/// `NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA` (`16 B`: `bInit: u8 @ 0`, `physAddr: u64 @ 8`).
+const NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA: u32 = 0x2080_0AFE;
+/// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL` (`16 B`: `polledDataMask: u64 @ 0`, `pollIntervalMs: u32 @ 8`).
+const NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0AFF;
+/// `NV00DE_RUSD_POLL_PERF (0x02) | POLL_POWER (0x08) | POLL_THERMAL (0x10)`.
+const RUSD_POLL_MASK: u64 = 0x02 | 0x08 | 0x10;
+/// Stock R620 default RUSD polling interval (`250 ms`, `0xfa`).
+const RUSD_POLL_INTERVAL_MS: u32 = 250;
+const RUSD_TIMESTAMP_INVALID: u64 = 0;
+const RUSD_TIMESTAMP_WRITE_IN_PROGRESS: u64 = u64::MAX;
+const RUSD_SEQ_START: u64 = 0xFF00_0000_0000_0000;
+
+/// Verified `NV00DE_SHARED_DATA` block byte offsets for R620 (`620.73.04`) and R580 (`580.x`).
+#[derive(Clone, Copy)]
+struct RusdOffsets {
+    perf_current_pstate: usize,
+    power_limit_gpu: usize,
+    temp_gpu: usize,
+    avg_power: usize,
+    inst_power: usize,
+    power_policy_status: usize,
+}
+
+const RUSD_OFFSETS_R620: RusdOffsets = RusdOffsets {
+    perf_current_pstate: 2280,
+    power_limit_gpu: 2296,
+    temp_gpu: 2312,
+    avg_power: 2472,
+    inst_power: 2496,
+    power_policy_status: 2520,
+};
+
+const RUSD_OFFSETS_R580: RusdOffsets = RusdOffsets {
+    perf_current_pstate: 2264,
+    power_limit_gpu: 2280,
+    temp_gpu: 2296,
+    avg_power: 2424,
+    inst_power: 2448,
+    power_policy_status: 2472,
+};
+
+#[inline]
+const fn rusd_seq_valid(seq: u64) -> bool {
+    if seq >= RUSD_SEQ_START {
+        (seq & 1) == 0
+    } else {
+        seq != RUSD_TIMESTAMP_INVALID
+    }
+}
+
+#[inline]
+const fn nvtemp_to_mc(raw: i32) -> Option<u32> {
+    if raw <= 0 {
+        return None;
+    }
+    Some(if raw > 256 {
+        ((raw as u64) * 1000 / 256) as u32
+    } else {
+        (raw as u32) * 1000
+    })
+}
+
+/// Seqlock-consistent read of two `u32` payload words at `off + 8` and `off + 12`
+/// from a coherent RUSD page (`cl00de.h` `RusdReadData`).
+fn rusd_read_u32_pair(base: *const u8, len: usize, off: usize) -> Option<(u32, u32)> {
+    if ((base as usize) | off) & 7 != 0 || off.checked_add(16).is_none_or(|end| end > len) {
+        return None;
+    }
+    const MAX_ATTEMPTS: u32 = 8;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq0 = unsafe { core::ptr::read_volatile(base.add(off).cast::<u64>()) };
+        if seq0 == RUSD_TIMESTAMP_INVALID {
+            return None;
+        }
+        if seq0 == RUSD_TIMESTAMP_WRITE_IN_PROGRESS || !rusd_seq_valid(seq0) {
+            core::hint::spin_loop();
+            continue;
+        }
+        fence(Ordering::Acquire);
+        let w0 = unsafe { core::ptr::read_volatile(base.add(off + 8).cast::<u32>()) };
+        let w1 = unsafe { core::ptr::read_volatile(base.add(off + 12).cast::<u32>()) };
+        fence(Ordering::Acquire);
+        let seq1 = unsafe { core::ptr::read_volatile(base.add(off).cast::<u64>()) };
+        if seq1 == seq0 {
+            return Some((w0, w1));
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Snapshot decoded directly from a coherent RUSD page with zero GSP RPCs.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct RusdSnapshot {
+    raw_temp: Option<i32>,
+    pstate: Option<u32>,
+    power_mw: Option<u32>,
+    power_limit_mw: Option<u32>,
+}
+
+fn read_rusd_snapshot(base: *const u8, len: usize, r620: bool) -> RusdSnapshot {
+    let off = if r620 {
+        RUSD_OFFSETS_R620
+    } else {
+        RUSD_OFFSETS_R580
+    };
+    let mut snap = RusdSnapshot::default();
+
+    if let Some((raw_u32, _)) = rusd_read_u32_pair(base, len, off.temp_gpu) {
+        let raw = raw_u32 as i32;
+        if raw > 0 {
+            snap.raw_temp = Some(raw);
+        }
+    }
+    if let Some((ps, _)) = rusd_read_u32_pair(base, len, off.perf_current_pstate)
+        && ps != 0
+    {
+        snap.pstate = Some(ps);
+    }
+    // Prefer instantaneous GPU power, then averaged GPU power, then TGP policy status.
+    for power_off in [off.inst_power, off.avg_power, off.power_policy_status] {
+        if let Some((mw, _)) = rusd_read_u32_pair(base, len, power_off)
+            && mw > 0
+        {
+            snap.power_mw = Some(mw);
+            break;
+        }
+    }
+    if let Some((req_mw, enf_mw)) = rusd_read_u32_pair(base, len, off.power_limit_gpu) {
+        let lim = if enf_mw > 0 { enf_mw } else { req_mw };
+        if lim > 0 {
+            snap.power_limit_mw = Some(lim);
+        }
+    }
+    snap
+}
+
+/// Mapped RM User Shared Data (`NV00DE_SHARED_DATA`) sysmem page written periodically
+/// by GSP-RM for zero-RPC thermal, P-state, and live power telemetry.
+pub(crate) struct RusdRegion {
+    buf: DmaBuf,
+    r620: bool,
+}
+
+impl RusdRegion {
+    /// Allocate a zeroed 4 KiB coherent sysmem page and register it with GSP-RM via
+    /// `0x2080_0AFE` + `0x2080_0AFF`. Returns `None` if allocation or GSP-RM init fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn init(
+        dma: &mut DmaAllocator,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        client: u32,
+        subdev: u32,
+        max_polls: u32,
+        log_sink: &mut impl Write,
+    ) -> Option<Self> {
+        let buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).ok()?;
+        let phys = buf.phys();
+        let r620 = matches!(session.msgq.abi, GspAbiVersion::R620);
+
+        let mut init_p = [0u8; 16];
+        init_p[0] = 1; // bInit = TRUE
+        init_p[8..16].copy_from_slice(&phys.to_le_bytes());
+        let init_st = session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA,
+            &mut init_p,
+            max_polls,
+        );
+        if init_st != Ok(0) {
+            let _ = writeln!(
+                log_sink,
+                "[perf] RUSD init skipped: phys={:#x} init_st={:?}",
+                phys, init_st,
+            );
+            return None;
+        }
+
+        let mut poll_p = [0u8; 16];
+        poll_p[0..8].copy_from_slice(&RUSD_POLL_MASK.to_le_bytes());
+        poll_p[8..12].copy_from_slice(&RUSD_POLL_INTERVAL_MS.to_le_bytes());
+        let poll_st = session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL,
+            &mut poll_p,
+            max_polls,
+        );
+        let _ = writeln!(
+            log_sink,
+            "[perf] RUSD telemetry mapped: phys={:#x} abi={} mask={:#x} interval={}ms poll_st={:?}",
+            phys,
+            if r620 { "R620" } else { "R580" },
+            RUSD_POLL_MASK,
+            RUSD_POLL_INTERVAL_MS,
+            poll_st,
+        );
+        if poll_st != Ok(0) {
+            let mut uninit_p = [0u8; 16];
+            let _ = session.rm_control_inout(
+                bar0,
+                client,
+                subdev,
+                NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA,
+                &mut uninit_p,
+                max_polls,
+            );
+            return None;
+        }
+
+        Some(Self { buf, r620 })
+    }
+
+    /// Unregister the RUSD sysmem page (`bInit = FALSE`) before GSP-RM unload.
+    pub(crate) fn uninit(
+        &self,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        client: u32,
+        subdev: u32,
+        max_polls: u32,
+    ) {
+        let mut uninit_p = [0u8; 16];
+        let _ = session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA,
+            &mut uninit_p,
+            max_polls,
+        );
+    }
+
+    fn snapshot(&self) -> RusdSnapshot {
+        read_rusd_snapshot(self.buf.ptr().cast_const(), self.buf.len(), self.r620)
+    }
+}
 
 /// Default Total GPU Power (TGP) cap in milliwatts (450 W) enforced after GSP-RM
 /// boot to keep dual-GPU servers inside PSU/12VHPWR transient budgets under
@@ -311,7 +556,11 @@ fn init_thermal_sensor_query(buf: &mut [u8; 1432]) {
     );
 }
 
-/// Query live GPU die temperature, TGP cap, P-state, and VRAM usage via GSP-RM.
+/// Query live GPU die temperature, power draw, TGP cap, P-state, and VRAM usage.
+///
+/// Prefers zero-RPC reads from the mapped [`RusdRegion`] coherent sysmem page and
+/// falls back to GSP-RM control RPCs only for channels not yet published in RUSD.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_telemetry(
     bar0: &MmioRegion,
     session: &mut GspSession,
@@ -319,6 +568,7 @@ pub(crate) fn query_telemetry(
     subdev: u32,
     power_limit_mw: u32,
     vram_used_mib: u32,
+    rusd: Option<&RusdRegion>,
 ) -> GpuTelemetry {
     const POLLS: u32 = 5_000_000;
     let mut tel = GpuTelemetry {
@@ -331,74 +581,103 @@ pub(crate) fn query_telemetry(
         return tel;
     }
 
-    let mut th = [0u8; 1432];
-    init_thermal_sensor_query(&mut th);
-    let st = match session.rm_control_inout(
-        bar0,
-        client,
-        subdev,
-        NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2,
-        &mut th,
-        POLLS,
-    ) {
-        Ok(0) => 0,
-        Err(crate::gsp::GspBootError::BusLost) => {
-            tel.bus_lost = true;
-            return tel;
-        }
-        _ => {
-            init_thermal_sensor_query(&mut th);
-            match session.rm_control_inout(
-                bar0,
-                client,
-                subdev,
-                NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS,
-                &mut th,
-                POLLS,
-            ) {
-                Ok(v) => v,
-                Err(crate::gsp::GspBootError::BusLost) => {
-                    tel.bus_lost = true;
-                    return tel;
-                }
-                Err(_) => 0xFFFF_FFFF,
-            }
-        }
-    };
-    tel.temp_status = st;
-    if st == 0 {
-        let instr_res = u32::from_le_bytes([th[24], th[25], th[26], th[27]]);
-        let executed = u32::from_le_bytes([th[28], th[29], th[30], th[31]]);
-        let raw = i32::from_le_bytes([th[40], th[41], th[42], th[43]]);
-        tel.raw_temp = raw;
-        if instr_res == 0 && executed != 0 && raw > 0 {
-            // NVTemp may be signed 24.8 fixed-point (1/256 C) or whole C.
-            tel.temp_mc = if raw > 256 {
-                ((raw as u64) * 1000 / 256) as u32
-            } else {
-                (raw as u32) * 1000
-            };
+    if let Some(region) = rusd {
+        let snap = region.snapshot();
+        if let Some(raw) = snap.raw_temp
+            && let Some(mc) = nvtemp_to_mc(raw)
+        {
+            tel.raw_temp = raw;
+            tel.temp_mc = mc;
+            tel.temp_status = 0;
             tel.temp_valid = true;
+        }
+        if let Some(ps) = snap.pstate {
+            tel.pstate = ps;
+            tel.pstate_valid = true;
+        }
+        if let Some(mw) = snap.power_mw {
+            tel.power_mw = mw;
+        }
+        if tel.power_limit_mw == 0
+            && let Some(lim) = snap.power_limit_mw
+        {
+            tel.power_limit_mw = lim;
+        }
+        if tel.temp_valid && tel.pstate_valid {
+            return tel;
         }
     }
 
-    let mut ps = [0u8; 4];
-    match session.rm_control_inout(
-        bar0,
-        client,
-        subdev,
-        NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
-        &mut ps,
-        POLLS,
-    ) {
-        Ok(0) => {
-            tel.pstate = u32::from_le_bytes(ps);
-            tel.pstate_valid = true;
+    if !tel.temp_valid {
+        let mut th = [0u8; 1432];
+        init_thermal_sensor_query(&mut th);
+        let st = match session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2,
+            &mut th,
+            POLLS,
+        ) {
+            Ok(0) => 0,
+            Err(crate::gsp::GspBootError::BusLost) => {
+                tel.bus_lost = true;
+                return tel;
+            }
+            _ => {
+                init_thermal_sensor_query(&mut th);
+                match session.rm_control_inout(
+                    bar0,
+                    client,
+                    subdev,
+                    NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2_PHYS,
+                    &mut th,
+                    POLLS,
+                ) {
+                    Ok(v) => v,
+                    Err(crate::gsp::GspBootError::BusLost) => {
+                        tel.bus_lost = true;
+                        return tel;
+                    }
+                    Err(_) => 0xFFFF_FFFF,
+                }
+            }
+        };
+        tel.temp_status = st;
+        if st == 0 {
+            let instr_res = u32::from_le_bytes([th[24], th[25], th[26], th[27]]);
+            let executed = u32::from_le_bytes([th[28], th[29], th[30], th[31]]);
+            let raw = i32::from_le_bytes([th[40], th[41], th[42], th[43]]);
+            tel.raw_temp = raw;
+            if instr_res == 0
+                && executed != 0
+                && let Some(mc) = nvtemp_to_mc(raw)
+            {
+                tel.temp_mc = mc;
+                tel.temp_valid = true;
+            }
         }
-        Err(crate::gsp::GspBootError::BusLost) => {
-            tel.bus_lost = true;
+    }
+
+    if !tel.pstate_valid {
+        let mut ps = [0u8; 4];
+        match session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE,
+            &mut ps,
+            POLLS,
+        ) {
+            Ok(0) => {
+                tel.pstate = u32::from_le_bytes(ps);
+                tel.pstate_valid = true;
+            }
+            Err(crate::gsp::GspBootError::BusLost) => {
+                tel.bus_lost = true;
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     tel
@@ -423,5 +702,39 @@ mod tests {
         let mut too_high = [0u8; 8];
         too_high[4..8].copy_from_slice(&2_000_000u32.to_le_bytes());
         assert_eq!(parse_pmgr_arb_limit_mw(&too_high), None);
+    }
+
+    #[test]
+    fn rusd_seqlock_decodes_r620_telemetry_and_rejects_in_progress_writes() {
+        #[repr(C, align(8))]
+        struct AlignedPage([u8; PAGE_SIZE]);
+
+        let mut page = AlignedPage([0u8; PAGE_SIZE]);
+        let write_block = |buf: &mut [u8], off: usize, seq: u64, w0: u32, w1: u32| {
+            buf[off..off + 8].copy_from_slice(&seq.to_le_bytes());
+            buf[off + 8..off + 12].copy_from_slice(&w0.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&w1.to_le_bytes());
+        };
+        let valid_seq = RUSD_SEQ_START + 2;
+        write_block(&mut page.0, RUSD_OFFSETS_R620.perf_current_pstate, valid_seq, 1, 0);
+        write_block(&mut page.0, RUSD_OFFSETS_R620.power_limit_gpu, valid_seq, 450_000, 450_000);
+        write_block(&mut page.0, RUSD_OFFSETS_R620.temp_gpu, valid_seq, (48 * 256) as u32, 0);
+        // Mark inst_power as write-in-progress (odd seq); reader must fall through to avg_power.
+        write_block(&mut page.0, RUSD_OFFSETS_R620.inst_power, RUSD_SEQ_START + 3, 999_000, 0);
+        write_block(&mut page.0, RUSD_OFFSETS_R620.avg_power, valid_seq, 185_500, 0);
+
+        let snap = read_rusd_snapshot(page.0.as_ptr(), page.0.len(), true);
+        assert_eq!(snap.pstate, Some(1));
+        assert_eq!(snap.raw_temp, Some(48 * 256));
+        assert_eq!(nvtemp_to_mc(snap.raw_temp.unwrap()), Some(48_000));
+        assert_eq!(snap.power_mw, Some(185_500));
+        assert_eq!(snap.power_limit_mw, Some(450_000));
+
+        // Unwritten page (timestamps == 0) yields empty snapshot so RPC fallback triggers.
+        let zero_page = AlignedPage([0u8; PAGE_SIZE]);
+        assert_eq!(
+            read_rusd_snapshot(zero_page.0.as_ptr(), zero_page.0.len(), true),
+            RusdSnapshot::default(),
+        );
     }
 }
