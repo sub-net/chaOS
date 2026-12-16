@@ -33,8 +33,8 @@ const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
 const NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA: u32 = 0x2080_0AFE;
 /// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL` (`16 B`: `polledDataMask: u64 @ 0`, `pollIntervalMs: u32 @ 8`).
 const NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0AFF;
-/// `NV00DE_RUSD_POLL_PERF (0x02) | POLL_POWER (0x08) | POLL_THERMAL (0x10)`.
-const RUSD_POLL_MASK: u64 = 0x02 | 0x08 | 0x10;
+/// `NV00DE_RUSD_POLL_CLOCK (0x01) | PERF (0x02) | POWER (0x08) | THERMAL (0x10) | FAN (0x40)`.
+const RUSD_POLL_MASK: u64 = 0x01 | 0x02 | 0x08 | 0x10 | 0x40;
 /// Stock R620 default RUSD polling interval (`250 ms`, `0xfa`).
 const RUSD_POLL_INTERVAL_MS: u32 = 250;
 const RUSD_TIMESTAMP_INVALID: u64 = 0;
@@ -44,30 +44,42 @@ const RUSD_SEQ_START: u64 = 0xFF00_0000_0000_0000;
 /// Verified `NV00DE_SHARED_DATA` block byte offsets for R620 (`620.73.04`) and R580 (`580.x`).
 #[derive(Clone, Copy)]
 struct RusdOffsets {
+    clk_public_domains: usize,
+    clk_throttle: usize,
     perf_current_pstate: usize,
     power_limit_gpu: usize,
     temp_gpu: usize,
+    temp_mem: usize,
     avg_power: usize,
     inst_power: usize,
     power_policy_status: usize,
+    fan_cooler: usize,
 }
 
 const RUSD_OFFSETS_R620: RusdOffsets = RusdOffsets {
+    clk_public_domains: 72,
+    clk_throttle: 112,
     perf_current_pstate: 2280,
     power_limit_gpu: 2296,
     temp_gpu: 2312,
+    temp_mem: 2328,
     avg_power: 2472,
     inst_power: 2496,
     power_policy_status: 2520,
+    fan_cooler: 2584,
 };
 
 const RUSD_OFFSETS_R580: RusdOffsets = RusdOffsets {
+    clk_public_domains: 72,
+    clk_throttle: 96,
     perf_current_pstate: 2264,
     power_limit_gpu: 2280,
     temp_gpu: 2296,
+    temp_mem: 2312,
     avg_power: 2424,
     inst_power: 2448,
     power_policy_status: 2472,
+    fan_cooler: 2536,
 };
 
 #[inline]
@@ -120,13 +132,52 @@ fn rusd_read_u32_pair(base: *const u8, len: usize, off: usize) -> Option<(u32, u
     None
 }
 
+/// Seqlock-consistent read of four `u32` payload words at `off + 8..off + 24`.
+fn rusd_read_u32_quad(base: *const u8, len: usize, off: usize) -> Option<[u32; 4]> {
+    if ((base as usize) | off) & 7 != 0 || off.checked_add(24).is_none_or(|end| end > len) {
+        return None;
+    }
+    const MAX_ATTEMPTS: u32 = 8;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq0 = unsafe { core::ptr::read_volatile(base.add(off).cast::<u64>()) };
+        if seq0 == RUSD_TIMESTAMP_INVALID {
+            return None;
+        }
+        if seq0 == RUSD_TIMESTAMP_WRITE_IN_PROGRESS || !rusd_seq_valid(seq0) {
+            core::hint::spin_loop();
+            continue;
+        }
+        fence(Ordering::Acquire);
+        let w = unsafe {
+            [
+                core::ptr::read_volatile(base.add(off + 8).cast::<u32>()),
+                core::ptr::read_volatile(base.add(off + 12).cast::<u32>()),
+                core::ptr::read_volatile(base.add(off + 16).cast::<u32>()),
+                core::ptr::read_volatile(base.add(off + 20).cast::<u32>()),
+            ]
+        };
+        fence(Ordering::Acquire);
+        let seq1 = unsafe { core::ptr::read_volatile(base.add(off).cast::<u64>()) };
+        if seq1 == seq0 {
+            return Some(w);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 /// Snapshot decoded directly from a coherent RUSD page with zero GSP RPCs.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct RusdSnapshot {
     raw_temp: Option<i32>,
+    mem_temp_mc: Option<u32>,
     pstate: Option<u32>,
     power_mw: Option<u32>,
     power_limit_mw: Option<u32>,
+    gpc_mhz: Option<u32>,
+    mclk_mhz: Option<u32>,
+    fan_rpm: Option<u32>,
+    throttle_mask: Option<u32>,
 }
 
 fn read_rusd_snapshot(base: *const u8, len: usize, r620: bool) -> RusdSnapshot {
@@ -142,6 +193,11 @@ fn read_rusd_snapshot(base: *const u8, len: usize, r620: bool) -> RusdSnapshot {
         if raw > 0 {
             snap.raw_temp = Some(raw);
         }
+    }
+    if let Some((raw_u32, _)) = rusd_read_u32_pair(base, len, off.temp_mem)
+        && let Some(mc) = nvtemp_to_mc(raw_u32 as i32)
+    {
+        snap.mem_temp_mc = Some(mc);
     }
     if let Some((ps, _)) = rusd_read_u32_pair(base, len, off.perf_current_pstate)
         && ps != 0
@@ -162,6 +218,37 @@ fn read_rusd_snapshot(base: *const u8, len: usize, r620: bool) -> RusdSnapshot {
         if lim > 0 {
             snap.power_limit_mw = Some(lim);
         }
+    }
+    if r620 {
+        // R620 RUSD_CLK_PUBLIC_DOMAIN_INFOS: info[0]=GRAPHICS {targetMHz, actualKHz}, info[1]=MEMORY {targetMHz, actualKHz}.
+        if let Some([g_tgt, g_act_khz, m_tgt, m_act_khz]) =
+            rusd_read_u32_quad(base, len, off.clk_public_domains)
+        {
+            let gpc = if g_act_khz > 0 { g_act_khz / 1000 } else { g_tgt };
+            let mclk = if m_act_khz > 0 { m_act_khz / 1000 } else { m_tgt };
+            if gpc > 0 {
+                snap.gpc_mhz = Some(gpc);
+            }
+            if mclk > 0 {
+                snap.mclk_mhz = Some(mclk);
+            }
+        }
+    } else if let Some((g_tgt, m_tgt)) = rusd_read_u32_pair(base, len, off.clk_public_domains) {
+        if g_tgt > 0 {
+            snap.gpc_mhz = Some(g_tgt);
+        }
+        if m_tgt > 0 {
+            snap.mclk_mhz = Some(m_tgt);
+        }
+    }
+    if let Some((rpm0, rpm1)) = rusd_read_u32_pair(base, len, off.fan_cooler) {
+        let rpm = rpm0.max(rpm1);
+        if rpm > 0 {
+            snap.fan_rpm = Some(rpm);
+        }
+    }
+    if let Some((mask, _)) = rusd_read_u32_pair(base, len, off.clk_throttle) {
+        snap.throttle_mask = Some(mask);
     }
     snap
 }
@@ -281,10 +368,20 @@ pub const DEFAULT_POWER_LIMIT_MW: u32 = 450_000;
 pub struct GpuTelemetry {
     /// Primary GPU die temperature in millidegrees Celsius (e.g. `54000` = `54.0 °C`, `0` if unavailable).
     pub temp_mc: u32,
+    /// GDDR7 memory junction temperature in millidegrees Celsius (`0` if unavailable).
+    pub mem_temp_mc: u32,
     /// Instantaneous Total GPU Power draw in milliwatts (`0` if unavailable).
     pub power_mw: u32,
     /// Enforced Total GPU Power (TGP) cap in milliwatts (`0` if unavailable/unverified).
     pub power_limit_mw: u32,
+    /// Live graphics / GPC clock frequency in MHz (`0` if unavailable).
+    pub gpc_mhz: u32,
+    /// Live memory / GDDR7 clock frequency in MHz (`0` if unavailable).
+    pub mclk_mhz: u32,
+    /// Live primary fan speed in RPM (`0` if unavailable / passive).
+    pub fan_rpm: u32,
+    /// `RUSD_CLK_THROTTLE_REASON_*` bitmask (`0` = none / unavailable).
+    pub throttle_mask: u32,
     /// Current performance P-state bitmask (`1` = P0, `u32::MAX` if unavailable).
     pub pstate: u32,
     /// Allocated GDDR7 VRAM in MiB.
@@ -305,8 +402,13 @@ impl Default for GpuTelemetry {
     fn default() -> Self {
         Self {
             temp_mc: 0,
+            mem_temp_mc: 0,
             power_mw: 0,
             power_limit_mw: 0,
+            gpc_mhz: 0,
+            mclk_mhz: 0,
+            fan_rpm: 0,
+            throttle_mask: 0,
             pstate: u32::MAX,
             vram_used_mib: 0,
             raw_temp: 0,
@@ -598,6 +700,21 @@ pub(crate) fn query_telemetry(
         if let Some(mw) = snap.power_mw {
             tel.power_mw = mw;
         }
+        if let Some(mem_mc) = snap.mem_temp_mc {
+            tel.mem_temp_mc = mem_mc;
+        }
+        if let Some(gpc) = snap.gpc_mhz {
+            tel.gpc_mhz = gpc;
+        }
+        if let Some(mclk) = snap.mclk_mhz {
+            tel.mclk_mhz = mclk;
+        }
+        if let Some(rpm) = snap.fan_rpm {
+            tel.fan_rpm = rpm;
+        }
+        if let Some(mask) = snap.throttle_mask {
+            tel.throttle_mask = mask;
+        }
         if tel.power_limit_mw == 0
             && let Some(lim) = snap.power_limit_mw
         {
@@ -719,6 +836,16 @@ mod tests {
         write_block(&mut page.0, RUSD_OFFSETS_R620.perf_current_pstate, valid_seq, 1, 0);
         write_block(&mut page.0, RUSD_OFFSETS_R620.power_limit_gpu, valid_seq, 450_000, 450_000);
         write_block(&mut page.0, RUSD_OFFSETS_R620.temp_gpu, valid_seq, (48 * 256) as u32, 0);
+        write_block(&mut page.0, RUSD_OFFSETS_R620.temp_mem, valid_seq, (64 * 256) as u32, 0);
+        // R620 clkPublicDomainInfos: info[0]=GRAPHICS {target=2600, actual=2745000 kHz}, info[1]=MEMORY {target=14000, actual=14001000 kHz}.
+        let co = RUSD_OFFSETS_R620.clk_public_domains;
+        page.0[co..co + 8].copy_from_slice(&valid_seq.to_le_bytes());
+        page.0[co + 8..co + 12].copy_from_slice(&2600u32.to_le_bytes());
+        page.0[co + 12..co + 16].copy_from_slice(&2_745_000u32.to_le_bytes());
+        page.0[co + 16..co + 20].copy_from_slice(&14_000u32.to_le_bytes());
+        page.0[co + 20..co + 24].copy_from_slice(&14_001_000u32.to_le_bytes());
+        write_block(&mut page.0, RUSD_OFFSETS_R620.clk_throttle, valid_seq, 0x04, 0);
+        write_block(&mut page.0, RUSD_OFFSETS_R620.fan_cooler, valid_seq, 1850, 1920);
         // Mark inst_power as write-in-progress (odd seq); reader must fall through to avg_power.
         write_block(&mut page.0, RUSD_OFFSETS_R620.inst_power, RUSD_SEQ_START + 3, 999_000, 0);
         write_block(&mut page.0, RUSD_OFFSETS_R620.avg_power, valid_seq, 185_500, 0);
@@ -727,6 +854,11 @@ mod tests {
         assert_eq!(snap.pstate, Some(1));
         assert_eq!(snap.raw_temp, Some(48 * 256));
         assert_eq!(nvtemp_to_mc(snap.raw_temp.unwrap()), Some(48_000));
+        assert_eq!(snap.mem_temp_mc, Some(64_000));
+        assert_eq!(snap.gpc_mhz, Some(2745));
+        assert_eq!(snap.mclk_mhz, Some(14001));
+        assert_eq!(snap.fan_rpm, Some(1920));
+        assert_eq!(snap.throttle_mask, Some(0x04));
         assert_eq!(snap.power_mw, Some(185_500));
         assert_eq!(snap.power_limit_mw, Some(450_000));
 

@@ -185,14 +185,24 @@ pub struct ShmHeader {
     pub gpu_pstate: AtomicU32,
     pub gpu_vram_used_mib: AtomicU32,
     pub gpu_telemetry_seq: AtomicU32,
+    pub gpu_mem_temp_mc: AtomicU32,
+    pub gpu_gpc_mhz: AtomicU32,
+    pub gpu_mclk_mhz: AtomicU32,
+    pub gpu_fan_rpm: AtomicU32,
+    pub gpu_throttle_mask: AtomicU32,
 }
 
 /// Snapshot of live Ring-0 GPU telemetry written by the unikernel into `ShmHeader`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShmGpuTelemetry {
     pub temp_mc: u32,
+    pub mem_temp_mc: u32,
     pub power_mw: u32,
     pub power_limit_mw: u32,
+    pub gpc_mhz: u32,
+    pub mclk_mhz: u32,
+    pub fan_rpm: u32,
+    pub throttle_mask: u32,
     pub pstate: u32,
     pub vram_used_mib: u32,
     pub seq: u32,
@@ -354,6 +364,11 @@ impl ShmLayout {
         self.header.gpu_pstate.store(0, Ordering::Relaxed);
         self.header.gpu_vram_used_mib.store(0, Ordering::Relaxed);
         self.header.gpu_telemetry_seq.store(0, Ordering::Relaxed);
+        self.header.gpu_mem_temp_mc.store(0, Ordering::Relaxed);
+        self.header.gpu_gpc_mhz.store(0, Ordering::Relaxed);
+        self.header.gpu_mclk_mhz.store(0, Ordering::Relaxed);
+        self.header.gpu_fan_rpm.store(0, Ordering::Relaxed);
+        self.header.gpu_throttle_mask.store(0, Ordering::Relaxed);
         self.header
             .guest_boot_count
             .fetch_add(1, Ordering::Relaxed);
@@ -438,38 +453,45 @@ impl ShmLayout {
     }
 
     /// Publish a consistent telemetry snapshot using an even/odd seqlock.
-    pub fn record_gpu_telemetry(
-        &self,
-        temp_mc: u32,
-        power_mw: u32,
-        power_limit_mw: u32,
-        pstate: u32,
-        vram_used_mib: u32,
-    ) {
+    pub fn record_gpu_telemetry(&self, snap: ShmGpuTelemetry) {
         let prev = self.header.gpu_telemetry_seq.load(Ordering::Relaxed);
         let odd = (prev & !1).wrapping_add(1);
         self.header.gpu_telemetry_seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
 
-        self.header.gpu_temp_mc.store(temp_mc, Ordering::Relaxed);
-        self.header.gpu_power_mw.store(power_mw, Ordering::Relaxed);
+        self.header.gpu_temp_mc.store(snap.temp_mc, Ordering::Relaxed);
+        self.header
+            .gpu_mem_temp_mc
+            .store(snap.mem_temp_mc, Ordering::Relaxed);
+        self.header.gpu_power_mw.store(snap.power_mw, Ordering::Relaxed);
         self.header
             .gpu_power_limit_mw
-            .store(power_limit_mw, Ordering::Relaxed);
-        self.header.gpu_pstate.store(pstate, Ordering::Relaxed);
+            .store(snap.power_limit_mw, Ordering::Relaxed);
+        self.header.gpu_gpc_mhz.store(snap.gpc_mhz, Ordering::Relaxed);
+        self.header.gpu_mclk_mhz.store(snap.mclk_mhz, Ordering::Relaxed);
+        self.header.gpu_fan_rpm.store(snap.fan_rpm, Ordering::Relaxed);
+        self.header
+            .gpu_throttle_mask
+            .store(snap.throttle_mask, Ordering::Relaxed);
+        self.header.gpu_pstate.store(snap.pstate, Ordering::Relaxed);
         self.header
             .gpu_vram_used_mib
-            .store(vram_used_mib, Ordering::Relaxed);
+            .store(snap.vram_used_mib, Ordering::Relaxed);
 
         self.header
             .gpu_telemetry_seq
             .store(odd.wrapping_add(1), Ordering::Release);
     }
 
-    /// Invalidate live sensor channels (`temp_mc`, `power_mw`, `pstate`) after a
-    /// telemetry acquisition failure while preserving static limit/VRAM metadata.
+    /// Invalidate live sensor channels after a telemetry acquisition failure
+    /// while preserving static limit/VRAM metadata.
     pub fn invalidate_gpu_telemetry(&self, power_limit_mw: u32, vram_used_mib: u32) {
-        self.record_gpu_telemetry(0, 0, power_limit_mw, u32::MAX, vram_used_mib);
+        self.record_gpu_telemetry(ShmGpuTelemetry {
+            power_limit_mw,
+            pstate: u32::MAX,
+            vram_used_mib,
+            ..Default::default()
+        });
     }
 
     /// Read a tear-free telemetry snapshot (bounded seqlock retry).
@@ -482,8 +504,13 @@ impl ShmLayout {
             }
             let snap = ShmGpuTelemetry {
                 temp_mc: self.header.gpu_temp_mc.load(Ordering::Relaxed),
+                mem_temp_mc: self.header.gpu_mem_temp_mc.load(Ordering::Relaxed),
                 power_mw: self.header.gpu_power_mw.load(Ordering::Relaxed),
                 power_limit_mw: self.header.gpu_power_limit_mw.load(Ordering::Relaxed),
+                gpc_mhz: self.header.gpu_gpc_mhz.load(Ordering::Relaxed),
+                mclk_mhz: self.header.gpu_mclk_mhz.load(Ordering::Relaxed),
+                fan_rpm: self.header.gpu_fan_rpm.load(Ordering::Relaxed),
+                throttle_mask: self.header.gpu_throttle_mask.load(Ordering::Relaxed),
                 pstate: self.header.gpu_pstate.load(Ordering::Relaxed),
                 vram_used_mib: self.header.gpu_vram_used_mib.load(Ordering::Relaxed),
                 seq: seq1 >> 1,
@@ -539,9 +566,26 @@ mod tests {
         assert!(shm.h2g.try_pop().is_none());
 
         // Verify seqlock telemetry round-trip and clean reboot reset.
-        shm.record_gpu_telemetry(62_000, 310_000, 450_000, 0, 24_576);
+        shm.record_gpu_telemetry(ShmGpuTelemetry {
+            temp_mc: 62_000,
+            mem_temp_mc: 70_000,
+            power_mw: 310_000,
+            power_limit_mw: 450_000,
+            gpc_mhz: 2745,
+            mclk_mhz: 14001,
+            fan_rpm: 1920,
+            throttle_mask: 0x04,
+            pstate: 1,
+            vram_used_mib: 24_576,
+            seq: 0,
+        });
         let t = shm.read_gpu_telemetry();
         assert_eq!(t.temp_mc, 62_000);
+        assert_eq!(t.mem_temp_mc, 70_000);
+        assert_eq!(t.gpc_mhz, 2745);
+        assert_eq!(t.mclk_mhz, 14001);
+        assert_eq!(t.fan_rpm, 1920);
+        assert_eq!(t.throttle_mask, 0x04);
         assert_eq!(t.power_limit_mw, 450_000);
         assert_eq!(t.vram_used_mib, 24_576);
         assert_eq!(t.seq, 1);
