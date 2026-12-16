@@ -33,7 +33,10 @@ use crate::rm_client::{
     discover_copy_engine_runlist, discover_engine_runlist, query_ce_stub_mask, query_fmb_size, rm,
     schedule_channel_and_get_token, userd_sysmem_reachable,
 };
-use crate::telemetry::{RusdRegion, boost_p0_clocks, query_telemetry, set_tgp_power_limit};
+use crate::telemetry::{
+    ClkOffsetResult, RusdRegion, apply_clock_offsets, boost_p0_clocks, query_telemetry,
+    set_tgp_power_limit,
+};
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
     map_bar1_doorbell_at_zero, map_range_2m, map_range_4k, map_range_512m,
@@ -760,6 +763,28 @@ impl BlackwellRuntime {
             self.power_limit_mw,
             self.vram_used_mib(),
             self.rusd.as_ref(),
+        )
+    }
+
+    /// Query VBIOS VF offset bounds (`0x2080_9029`) and optionally apply VBIOS-clamped
+    /// `(gpc_offset_mhz, mem_eff_offset_mhz)` offsets via `0x2080_9030` -> `0x2080_D031`.
+    pub fn apply_clock_offsets(
+        &self,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        gpc_offset_mhz: i32,
+        mem_eff_offset_mhz: i32,
+        probe_only: bool,
+    ) -> ClkOffsetResult {
+        apply_clock_offsets(
+            bar0,
+            session,
+            HANDLES.client,
+            HANDLES.subdev,
+            gpc_offset_mhz,
+            mem_eff_offset_mhz,
+            probe_only,
+            2_000_000,
         )
     }
 

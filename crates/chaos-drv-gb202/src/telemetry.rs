@@ -33,6 +33,21 @@ const PMGR_PWR_POLICY_LIMIT_ID_REQUESTED: u8 = 0xFE;
 const NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA: u32 = 0x2080_0AFE;
 /// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL` (`16 B`: `polledDataMask: u64 @ 0`, `pollIntervalMs: u32 @ 8`).
 const NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0AFF;
+
+/// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO` (`904 B`) — programmable clock domain VBIOS bounds.
+const NV2080_CTRL_CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9029;
+/// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_CONTROL` (`1544 B`) — current programmable clock offsets.
+const NV2080_CTRL_CMD_CLK_DOMAINS_GET_CONTROL: u32 = 0x2080_9030;
+/// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_SET_CONTROL` (`1544 B`) — apply VBIOS-clamped VF offsets.
+const NV2080_CTRL_CMD_CLK_DOMAINS_SET_CONTROL: u32 = 0x2080_D031;
+const CLK_DOMAINS_GET_INFO_BYTES: usize = 904;
+const CLK_DOMAINS_CONTROL_BYTES: usize = 1544;
+const CLK_DOMAINS_HEADER_BYTES: usize = 8;
+const CLK_DOMAINS_MAX: usize = 32;
+const CLK_DOMAINS_INFO_STRIDE: usize = 28;
+const CLK_DOMAINS_CTRL_STRIDE: usize = 48;
+const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
+const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
 /// `NV00DE_RUSD_POLL_CLOCK (0x01) | PERF (0x02) | POWER (0x08) | THERMAL (0x10) | FAN (0x40)`.
 const RUSD_POLL_MASK: u64 = 0x01 | 0x02 | 0x08 | 0x10 | 0x40;
 /// Stock R620 default RUSD polling interval (`250 ms`, `0xfa`).
@@ -477,6 +492,239 @@ pub(crate) fn boost_p0_clocks(
     );
 }
 
+/// VBIOS programmable VF offset bounds for one clock domain (`0x2080_9029`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClkDomainBounds {
+    pub index: u8,
+    pub min_khz: i32,
+    pub max_khz: i32,
+}
+
+impl ClkDomainBounds {
+    /// Clamp `target_khz` strictly inside VBIOS `[min_khz, max_khz]`.
+    #[inline]
+    pub fn clamp_khz(self, target_khz: i64) -> i32 {
+        let lo = i64::from(self.min_khz);
+        let hi = i64::from(self.max_khz);
+        if lo > hi {
+            return 0;
+        }
+        target_khz.clamp(lo, hi) as i32
+    }
+}
+
+/// Discovered programmable `GPCCLK` and `MCLK` slots from `0x2080_9029`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClkProgDomains {
+    pub prog_mask: u32,
+    pub gpc: Option<ClkDomainBounds>,
+    pub mclk: Option<ClkDomainBounds>,
+}
+
+/// Result of querying or applying VBIOS-bounded VF clock offsets via GSP-RM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClkOffsetResult {
+    pub status: u32,
+    /// Bit 0 = GPCCLK applied, bit 1 = MCLK applied.
+    pub patched_mask: u32,
+    pub gpc_applied_khz: i32,
+    pub mclk_applied_khz: i32,
+    pub gpc_min_khz: i32,
+    pub gpc_max_khz: i32,
+    pub mclk_min_khz: i32,
+    pub mclk_max_khz: i32,
+}
+
+/// Parse `0x2080_9029` (`GET_INFO`, 904 B) programmable GPCCLK/MCLK VBIOS offset ranges.
+pub fn parse_clk_prog_domains(info: &[u8]) -> Option<ClkProgDomains> {
+    if info.len() < CLK_DOMAINS_GET_INFO_BYTES {
+        return None;
+    }
+    let obj_mask = u32::from_le_bytes(info[0..4].try_into().ok()?);
+    let prog_mask = u32::from_le_bytes(info[4..8].try_into().ok()?) & obj_mask;
+    let mut out = ClkProgDomains {
+        prog_mask,
+        gpc: None,
+        mclk: None,
+    };
+    for i in 0..CLK_DOMAINS_MAX {
+        if (prog_mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let base = CLK_DOMAINS_HEADER_BYTES + i * CLK_DOMAINS_INFO_STRIDE;
+        let domain = u32::from_le_bytes(info[base + 0x04..base + 0x08].try_into().ok()?);
+        let max_khz = u32::from_le_bytes(info[base + 0x10..base + 0x14].try_into().ok()?) as i32;
+        let min_khz = u32::from_le_bytes(info[base + 0x14..base + 0x18].try_into().ok()?) as i32;
+        if min_khz <= max_khz {
+            let bounds = ClkDomainBounds {
+                index: i as u8,
+                min_khz,
+                max_khz,
+            };
+            if domain == CLK_DOMAIN_GPCCLK && out.gpc.is_none() {
+                out.gpc = Some(bounds);
+            } else if domain == CLK_DOMAIN_MCLK && out.mclk.is_none() {
+                out.mclk = Some(bounds);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Patch a `0x2080_9030` (`GET_CONTROL`, 1544 B) buffer in place for `0x2080_D031`.
+///
+/// - `gpc_offset_mhz`: core offset in MHz (`1 MHz = 1000 kHz`).
+/// - `mem_eff_offset_mhz`: effective memory offset in MHz matching NVML
+///   `nvmlDeviceSetMemClkVfOffset` (`1 MHz effective = 500 kHz` real MCLK).
+///
+/// Both domains are always clamped to VBIOS `[min_khz, max_khz]`. Passing `0` resets a domain's
+/// delta cleanly back to `0 kHz` stock.
+pub fn patch_clk_domain_offsets(
+    domains: &ClkProgDomains,
+    control: &mut [u8],
+    gpc_offset_mhz: i32,
+    mem_eff_offset_mhz: i32,
+) -> (i32, i32, u32) {
+    if control.len() < CLK_DOMAINS_CONTROL_BYTES {
+        return (0, 0, 0);
+    }
+    let obj_mask = u32::from_le_bytes(control[0..4].try_into().unwrap());
+    let prog_mask = u32::from_le_bytes(control[4..8].try_into().unwrap()) & obj_mask;
+    let mut gpc_khz = 0i32;
+    let mut mclk_khz = 0i32;
+    let mut mask = 0u32;
+
+    if let Some(gpc) = domains.gpc {
+        let idx = usize::from(gpc.index);
+        if idx < CLK_DOMAINS_MAX && (prog_mask & (1u32 << idx)) != 0 {
+            let clamped = if gpc_offset_mhz == 0 {
+                0
+            } else {
+                gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000))
+            };
+            let off = CLK_DOMAINS_HEADER_BYTES + idx * CLK_DOMAINS_CTRL_STRIDE + 0x08;
+            control[off..off + 4].copy_from_slice(&(clamped as u32).to_le_bytes());
+            gpc_khz = clamped;
+            mask |= 1;
+        }
+    }
+    if let Some(mclk) = domains.mclk {
+        let idx = usize::from(mclk.index);
+        if idx < CLK_DOMAINS_MAX && (prog_mask & (1u32 << idx)) != 0 {
+            let clamped = if mem_eff_offset_mhz == 0 {
+                0
+            } else {
+                mclk.clamp_khz(i64::from(mem_eff_offset_mhz).saturating_mul(500))
+            };
+            let off = CLK_DOMAINS_HEADER_BYTES + idx * CLK_DOMAINS_CTRL_STRIDE + 0x08;
+            control[off..off + 4].copy_from_slice(&(clamped as u32).to_le_bytes());
+            mclk_khz = clamped;
+            mask |= 2;
+        }
+    }
+    (gpc_khz, mclk_khz, mask)
+}
+
+/// Query VBIOS clock-domain VF offset bounds (`0x2080_9029`) and, unless `probe_only` is true,
+/// apply VBIOS-clamped `(gpc_offset_mhz, mem_eff_offset_mhz)` offsets via `0x2080_9030` -> `0x2080_D031`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_clock_offsets(
+    bar0: &MmioRegion,
+    session: &mut GspSession,
+    client: u32,
+    subdev: u32,
+    gpc_offset_mhz: i32,
+    mem_eff_offset_mhz: i32,
+    probe_only: bool,
+    max_polls: u32,
+) -> ClkOffsetResult {
+    let mut info = [0u8; CLK_DOMAINS_GET_INFO_BYTES];
+    let info_st = match session.rm_control_inout(
+        bar0,
+        client,
+        subdev,
+        NV2080_CTRL_CMD_CLK_DOMAINS_GET_INFO,
+        &mut info,
+        max_polls,
+    ) {
+        Ok(st) => st,
+        Err(_) => {
+            return ClkOffsetResult {
+                status: 0xFFFF_0001,
+                ..ClkOffsetResult::default()
+            };
+        }
+    };
+    if info_st != 0 {
+        return ClkOffsetResult {
+            status: info_st,
+            ..ClkOffsetResult::default()
+        };
+    }
+    let Some(domains) = parse_clk_prog_domains(&info) else {
+        return ClkOffsetResult {
+            status: 0xFFFF_0002,
+            ..ClkOffsetResult::default()
+        };
+    };
+    let mut res = ClkOffsetResult {
+        status: 0,
+        patched_mask: 0,
+        gpc_applied_khz: 0,
+        mclk_applied_khz: 0,
+        gpc_min_khz: domains.gpc.map_or(0, |d| d.min_khz),
+        gpc_max_khz: domains.gpc.map_or(0, |d| d.max_khz),
+        mclk_min_khz: domains.mclk.map_or(0, |d| d.min_khz),
+        mclk_max_khz: domains.mclk.map_or(0, |d| d.max_khz),
+    };
+    if probe_only {
+        return res;
+    }
+
+    let mut ctrl = [0u8; CLK_DOMAINS_CONTROL_BYTES];
+    ctrl[4..8].copy_from_slice(&domains.prog_mask.to_le_bytes());
+    let get_st = match session.rm_control_inout(
+        bar0,
+        client,
+        subdev,
+        NV2080_CTRL_CMD_CLK_DOMAINS_GET_CONTROL,
+        &mut ctrl,
+        max_polls,
+    ) {
+        Ok(st) => st,
+        Err(_) => {
+            res.status = 0xFFFF_0003;
+            return res;
+        }
+    };
+    if get_st != 0 {
+        res.status = get_st;
+        return res;
+    }
+
+    let (gpc_khz, mclk_khz, mask) =
+        patch_clk_domain_offsets(&domains, &mut ctrl, gpc_offset_mhz, mem_eff_offset_mhz);
+    res.gpc_applied_khz = gpc_khz;
+    res.mclk_applied_khz = mclk_khz;
+    res.patched_mask = mask;
+    if mask == 0 {
+        return res;
+    }
+
+    match session.rm_control_inout(
+        bar0,
+        client,
+        subdev,
+        NV2080_CTRL_CMD_CLK_DOMAINS_SET_CONTROL,
+        &mut ctrl,
+        max_polls,
+    ) {
+        Ok(st) => res.status = st,
+        Err(_) => res.status = 0xFFFF_0004,
+    }
+    res
+}
+
 /// Parse the milliwatt power limit returned at `+0x04` by `0x2080_A61F`
 /// (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`, 8 B).
 #[inline]
@@ -868,5 +1116,40 @@ mod tests {
             read_rusd_snapshot(zero_page.0.as_ptr(), zero_page.0.len(), true),
             RusdSnapshot::default(),
         );
+    }
+
+    #[test]
+    fn clk_domains_parse_and_clamp_vbios_bounds_and_reset_zero() {
+        let mut info = [0u8; CLK_DOMAINS_GET_INFO_BYTES];
+        info[0..4].copy_from_slice(&0xFFu32.to_le_bytes());
+        info[4..8].copy_from_slice(&0x03u32.to_le_bytes());
+        // Domain 0: GPCCLK [-500 MHz, +450 MHz]
+        info[0x0C..0x10].copy_from_slice(&CLK_DOMAIN_GPCCLK.to_le_bytes());
+        info[0x18..0x1C].copy_from_slice(&450_000u32.to_le_bytes());
+        info[0x1C..0x20].copy_from_slice(&(-500_000i32 as u32).to_le_bytes());
+        // Domain 1: MCLK [-1000 MHz real, +2000 MHz real]
+        info[0x28..0x2C].copy_from_slice(&CLK_DOMAIN_MCLK.to_le_bytes());
+        info[0x34..0x38].copy_from_slice(&2_000_000u32.to_le_bytes());
+        info[0x38..0x3C].copy_from_slice(&(-1_000_000i32 as u32).to_le_bytes());
+
+        let domains = parse_clk_prog_domains(&info).expect("valid domains");
+        assert_eq!(domains.gpc.unwrap().max_khz, 450_000);
+        assert_eq!(domains.mclk.unwrap().max_khz, 2_000_000);
+
+        let mut ctrl = [0u8; CLK_DOMAINS_CONTROL_BYTES];
+        ctrl[0..4].copy_from_slice(&0xFFu32.to_le_bytes());
+        ctrl[4..8].copy_from_slice(&0x03u32.to_le_bytes());
+
+        // Requesting +999 MHz GPC and +6000 MHz eff MCLK must clamp to VBIOS caps.
+        let (gpc, mclk, mask) = patch_clk_domain_offsets(&domains, &mut ctrl, 999, 6000);
+        assert_eq!((gpc, mclk, mask), (450_000, 2_000_000, 3));
+        assert_eq!(i32::from_le_bytes(ctrl[0x10..0x14].try_into().unwrap()), 450_000);
+        assert_eq!(i32::from_le_bytes(ctrl[0x40..0x44].try_into().unwrap()), 2_000_000);
+
+        // Requesting +1000 MHz effective MCLK maps to +500_000 kHz real; 0 resets GPCCLK to stock.
+        let (gpc2, mclk2, mask2) = patch_clk_domain_offsets(&domains, &mut ctrl, 0, 1000);
+        assert_eq!((gpc2, mclk2, mask2), (0, 500_000, 3));
+        assert_eq!(i32::from_le_bytes(ctrl[0x10..0x14].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(ctrl[0x40..0x44].try_into().unwrap()), 500_000);
     }
 }
