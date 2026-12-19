@@ -4,6 +4,20 @@ Modular bare-metal Ring-0 Rust unikernel OS with compile-time feature selection.
 
 Each application is a separate Rust module repository. You pick the `chaOS` Cargo features your appliance needs (for example `pvh`, `alloc`, `time`, `rng`, `idt`, `nvdimm`, `smp`, `ipv6`, `ivshmem`, `gpu-gb202`, `gpu-bmg`, `virtio-pmem`), implement `chaos::Module`, and compile either a UEFI `BOOTX64.EFI` binary or a direct-boot PVH ELF (`-kernel chaos.elf`).
 
+## Public chaOS Projects
+
+### Appliances & GPU Modules
+
+- [chaOS-sn-mc-blackwell](https://github.com/sub-net/chaOS-sn-mc-blackwell) — Ring-0 LLM and vision engine for NVIDIA Blackwell (`GB202`, RTX 5090 / RTX PRO 6000), no CUDA.
+- [chaOS-sn-mc-battlemage](https://github.com/sub-net/chaOS-sn-mc-battlemage) — Ring-0 GPU module for Intel Arc Pro B70 / Battlemage (`BMG-G31` / Xe2-HPG) on Proxmox VE.
+- [chaOS-kv](https://github.com/sub-net/chaOS-kv) — Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent KV store.
+- [chaOS-anubis](https://github.com/sub-net/chaOS-anubis) — Ring-0 PVH unikernel anti-bot proof-of-work gate with HAProxy SPOE v2.0 and raw L2 replay.
+
+### Benchmarks & Deployment
+
+- [chaos-llm-bench](https://github.com/sub-net/chaos-llm-bench) — Zero-dependency OpenAI-compatible LLM benchmark, `tok/s/W` power telemetry, and parity kit.
+- [chaOS-ansible-snippets](https://github.com/sub-net/chaOS-ansible-snippets) — MIT Ansible snippets for IPv6 UEFI HTTP/PXE boot, Proxmox VFIO, NVDIMM, and `ivshmem-plain`.
+
 ## Feature Flags
 
 | Feature | Default | Subsystem |
