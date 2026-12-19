@@ -146,14 +146,12 @@ impl QmdV5 {
         };
         let smem_aligned = total_smem.saturating_add(0xFF) & !0xFF;
         q.set_bits(1152, 1162, (smem_aligned >> 7).min(0x7FF));
-        let smem_tier_kb = if smem_aligned <= 32 * 1024 {
-            32
-        } else if smem_aligned <= 64 * 1024 {
-            64
-        } else {
-            100
-        };
-        let hw_cfg = Self::smem_kb_to_hw(smem_tier_kb);
+        // Use a uniform 64 KiB preferred SMEM carveout across all <=64 KiB kernels so
+        // Blackwell CWD/SKED never drains SMs to repartition L1/SMEM between consecutive
+        // PDL-chained kernels, while giving multi-CTA kernels (e.g. 9 KiB x 6 CTAs/SM)
+        // full 64 KiB SMEM residency and preserving 64 KiB L1 cache per SM.
+        let target_tier_kb = if smem_aligned <= 64 * 1024 { 64 } else { 100 };
+        let hw_cfg = Self::smem_kb_to_hw(target_tier_kb);
         let hw_max = Self::smem_kb_to_hw(100);
         q.set_bits(1163, 1168, hw_cfg);
         q.set_bits(1169, 1174, hw_max);
