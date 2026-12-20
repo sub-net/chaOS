@@ -109,3 +109,5 @@ cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --featur
 ./scripts/qemu-blobd-proof.sh
 ./scripts/qemu-pvh-proof.sh
 ```
+
+> **Contributing:** Development happens on [git.exil.es](https://git.exil.es) (GitHub is a mirror). If you want to contribute to this project, email **florian.berthold@sub-net.at** to request a `git.exil.es` account.
