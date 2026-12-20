@@ -379,8 +379,8 @@ impl GspSystemInfo {
         // HOST_ARCH = X86_64 (1), HOST_OS_TYPE = UNIX (1)
         w.push_imm32(0x0070, 1)?;
         w.push_imm32(0x0071, 1)?;
-        // PCI config mirror (`0x0010..0x0011`: `0x92000`, `0x1000` on GH100/GB20x per `kbifGetPciConfigSpacePriMirror_GH100`)
-        w.push_seq32(0x0010, &[0x0009_2000, 0x1000])?;
+        // PCI config mirror (`0x0010..0x0011`: `0x88000`, `0x1000` on TU10x/GA10x/AD10x per `kbifGetPciConfigSpacePriMirror_TU102`)
+        w.push_seq32(0x0010, &[0x0008_8000, 0x1000])?;
         // L1SS / PCIe power / link cap / atomics
         w.push_imm32(0x0031, 0)?;
         w.push_seq32(0x0050, &[0, 0, self.link_cap])?;
@@ -441,7 +441,7 @@ impl GspSystemInfo {
         w.push_seq64(0x1000, &[pcie_flags, platform_flags, feature_flags, 0])?;
         // Driver identity & unstable interface opt-in
         w.push_string8(0x1100, b"NVRM")?;
-        w.push_string8(0x1101, b"620.73.04")?;
+        w.push_string8(0x1101, b"620.85.02")?;
         w.push_imm32(0x1102, 0)?;
         w.push_imm32(0x1110, 0x3)?; // UNSTABLE_INTERFACE_SUPPORT: RPC | EVENTS
         // Registry key/value pairs (0x3070 = REGKEY_NAME, 0x3071 = REGKEY_VALUE_U32)

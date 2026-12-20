@@ -82,6 +82,12 @@ pub enum SequencerError {
     InvalidAddress(u32),
     PollTimeout { addr: u32, mask: u32, expected: u32, got: u32 },
     CoreResetTimeout,
+    CoreResetDiag {
+        stage: u32,
+        first_hwcfg2: u32,
+        last_hwcfg2: u32,
+        engine: u32,
+    },
     CoreHaltTimeout,
     Sec2ReloadFailed(u32),
     BusLost,
@@ -213,80 +219,56 @@ pub struct SequencerOutcome {
 
 /// Reset the GA102 GSP Falcon (`NV_PGSP_FALCON_ENGINE` + IMEM/DMEM scrub wait).
 pub fn reset_gsp_falcon_ga102(bus: &mut impl SeqBus) -> Result<(), SequencerError> {
-    let mut ready = false;
+    // `kflcnReset_TU102` (`kernel_falcon_ga102.c`): poll HWCFG2 bit 31 (best effort),
+    // toggle ENGINE.RESET (bit 0; GA102 has no [10:8] reset-status field), then wait
+    // for the HWCFG2 IMEM/DMEM scrub bit 12 to clear.
+    let mut first_hw = 0u32;
     for _ in 0..150 {
-        let v = bus.read32(NV_PGSP_FALCON_HWCFG2 as u32);
-        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
+        first_hw = bus.read32(NV_PGSP_FALCON_HWCFG2 as u32);
+        if first_hw == 0xFFFF_FFFF && bus.is_bus_lost() {
             return Err(SequencerError::BusLost);
         }
-        if (v & (1 << 31)) != 0 {
-            ready = true;
+        if (first_hw & (1 << 31)) != 0 {
             break;
         }
         bus.delay_us(10);
     }
-    if !ready {
-        return Err(SequencerError::CoreResetTimeout);
-    }
 
-    // Assert reset (bit 0 = 1) and wait for reset status [10:8] == 0.
     let eng = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
     if eng == 0xFFFF_FFFF && bus.is_bus_lost() {
         return Err(SequencerError::BusLost);
     }
     bus.write32(NV_PGSP_FALCON_ENGINE as u32, eng | 1);
-    let mut asserted = false;
-    for _ in 0..1000 {
-        let v = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
-        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
-            return Err(SequencerError::BusLost);
-        }
-        if ((v >> 8) & 0x7) == 0 {
-            asserted = true;
-            break;
-        }
-        bus.delay_us(1);
-    }
-    if !asserted {
-        return Err(SequencerError::CoreResetTimeout);
-    }
-
-    // Deassert reset (bit 0 = 0) and wait for reset status [10:8] == 2.
+    bus.delay_us(10);
     bus.write32(NV_PGSP_FALCON_ENGINE as u32, eng & !1);
-    let mut deasserted = false;
-    for _ in 0..1000 {
-        let v = bus.read32(NV_PGSP_FALCON_ENGINE as u32);
-        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
-            return Err(SequencerError::BusLost);
-        }
-        if ((v >> 8) & 0x7) == 2 {
-            deasserted = true;
-            break;
-        }
-        bus.delay_us(1);
-    }
-    if !deasserted {
-        return Err(SequencerError::CoreResetTimeout);
-    }
 
-    // Wait for IMEM/DMEM scrubbing bits [2:1] to clear.
-    for _ in 0..5000 {
-        let v = bus.read32(NV_PGSP_FALCON_DMACTL as u32);
-        if v == 0xFFFF_FFFF && bus.is_bus_lost() {
+    let mut last_hw = first_hw;
+    for _ in 0..2000 {
+        last_hw = bus.read32(NV_PGSP_FALCON_HWCFG2 as u32);
+        if last_hw == 0xFFFF_FFFF && bus.is_bus_lost() {
             return Err(SequencerError::BusLost);
         }
-        if (v & 0x6) == 0 {
+        if (last_hw & (1 << 12)) == 0 {
             return Ok(());
         }
         bus.delay_us(10);
     }
-    Err(SequencerError::CoreResetTimeout)
+    Err(SequencerError::CoreResetDiag {
+        stage: 2,
+        first_hwcfg2: first_hw,
+        last_hwcfg2: last_hw,
+        engine: eng,
+    })
 }
 
-/// Reset GA102 GSP Falcon and select RISC-V BRFETCH mode (`NV_PRISCV_RISCV_BCR_CTRL = 0x111`).
+/// Reset GA102 GSP Falcon and select RISC-V BRFETCH mode (`NV_PRISCV_RISCV_BCR_CTRL |= 0x111`).
 pub fn reset_into_riscv_ga102(bus: &mut impl SeqBus) -> Result<(), SequencerError> {
     reset_gsp_falcon_ga102(bus)?;
-    bus.write32(NV_PRISCV_RISCV_BCR_CTRL as u32, RISCV_BCR_CTRL_RISCV_BRFETCH);
+    let bcr = bus.read32(NV_PRISCV_RISCV_BCR_CTRL as u32);
+    bus.write32(
+        NV_PRISCV_RISCV_BCR_CTRL as u32,
+        (bcr & !RISCV_BCR_CTRL_RISCV_BRFETCH) | RISCV_BCR_CTRL_RISCV_BRFETCH,
+    );
     Ok(())
 }
 

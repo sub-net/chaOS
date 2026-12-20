@@ -67,13 +67,40 @@ pub struct GspLogRing {
 }
 
 impl GspLogRing {
-    pub fn alloc(name: &'static str, dma: &mut DmaAllocator) -> Result<Self, DmaError> {
-        let buf = dma.alloc_zeroed(LOG_BUF_SIZE, PAGE_SIZE)?;
+    /// Allocate a LIBOS log ring initialized for the active GSP ABI:
+    /// - `R620` (LibOS-3 baremetal, `_setupLogBufferBaremetal`): zeroed buffer with `qword[1] = phys`.
+    /// - `R580` (LibOS-2/3 PTE array, `write_log_ptes`): `qword[1 + i] = phys + i * 4096`.
+    pub fn alloc_for_abi(
+        name: &'static str,
+        size: usize,
+        abi: GspAbiVersion,
+        dma: &mut DmaAllocator,
+    ) -> Result<Self, DmaError> {
+        let buf = dma.alloc_zeroed(size, PAGE_SIZE)?;
+        let phys = buf.phys();
+        let ptr = buf.ptr() as *mut u64;
+        match abi {
+            GspAbiVersion::R620 => unsafe {
+                core::ptr::write_volatile(ptr.add(1), phys);
+            },
+            GspAbiVersion::R580 => {
+                for i in 0..(size / PAGE_SIZE) {
+                    unsafe {
+                        core::ptr::write_volatile(ptr.add(1 + i), phys + (i * PAGE_SIZE) as u64);
+                    }
+                }
+            }
+        }
+        fence(Ordering::Release);
         Ok(Self {
             name,
             buf,
             read_pos: 0,
         })
+    }
+
+    pub fn alloc(name: &'static str, dma: &mut DmaAllocator) -> Result<Self, DmaError> {
+        Self::alloc_for_abi(name, LOG_BUF_SIZE, GspAbiVersion::R620, dma)
     }
 
     /// Drain newly written log bytes from the coherent DMA ring into `out`.

@@ -262,9 +262,9 @@ pub fn boot_gsp_rm(
     );
 
     // 4. Allocate LIBOS log rings, MSGQ, RM init arguments, and LIBOS init argument table.
-    let mut log_init = GspLogRing::alloc("LOGINIT", dma)?;
-    let mut log_intr = GspLogRing::alloc("LOGINTR", dma)?;
-    let mut log_rm = GspLogRing::alloc("LOGRM", dma)?;
+    let mut log_init = GspLogRing::alloc_for_abi("LOGINIT", LOG_BUF_SIZE, fw.abi, dma)?;
+    let mut log_intr = GspLogRing::alloc_for_abi("LOGINTR", LOG_BUF_SIZE, fw.abi, dma)?;
+    let mut log_rm = GspLogRing::alloc_for_abi("LOGRM", LOG_BUF_SIZE, fw.abi, dma)?;
     let (mut msgq, msgq_init_args) = GspMsgq::alloc(dma, fw.abi)?;
 
     let default_reg: [(&str, u32); 0] = [];
@@ -310,38 +310,41 @@ pub fn boot_gsp_rm(
             PAGE_SIZE / size_of::<LibosMemoryRegionInitArgument>(),
         )
     };
-    entries[0] = LibosMemoryRegionInitArgument {
-        id8: libos_id8(b"LOGINIT"),
-        pa: log_init.buf.phys(),
-        size: log_init.buf.len() as u64,
+    let log_region = |id8_tag: &[u8], pa: u64, size: u64| LibosMemoryRegionInitArgument {
+        id8: libos_id8(id8_tag),
+        pa,
+        size,
         kind: LIBOS_MEM_KIND_CONTIGUOUS,
         loc: LIBOS_MEM_LOC_SYSMEM,
         _pad: [0; 6],
     };
-    entries[1] = LibosMemoryRegionInitArgument {
-        id8: libos_id8(b"LOGINTR"),
-        pa: log_intr.buf.phys(),
-        size: log_intr.buf.len() as u64,
-        kind: LIBOS_MEM_KIND_CONTIGUOUS,
-        loc: LIBOS_MEM_LOC_SYSMEM,
-        _pad: [0; 6],
-    };
-    entries[2] = LibosMemoryRegionInitArgument {
-        id8: libos_id8(b"LOGRM"),
-        pa: log_rm.buf.phys(),
-        size: log_rm.buf.len() as u64,
-        kind: LIBOS_MEM_KIND_CONTIGUOUS,
-        loc: LIBOS_MEM_LOC_SYSMEM,
-        _pad: [0; 6],
-    };
-    entries[3] = LibosMemoryRegionInitArgument {
-        id8: libos_id8(b"RMARGS"),
-        pa: gsp_args_buf.phys(),
-        size: gsp_args_buf.len() as u64,
-        kind: LIBOS_MEM_KIND_CONTIGUOUS,
-        loc: LIBOS_MEM_LOC_SYSMEM,
-        _pad: [0; 6],
-    };
+    // R620 / LibOS-3 (`LOGS_GMC`): 8 log regions, RMARGS at index 8, OOMRPT (16 KiB) at index 9.
+    // R580: 3 log regions, RMARGS at index 3.
+    let mut extra_logs: Option<[GspLogRing; 5]> = None;
+    if fw.abi == GspAbiVersion::R620 {
+        let log_mnoc = GspLogRing::alloc_for_abi("LOGMNOC", LOG_BUF_SIZE, fw.abi, dma)?;
+        let log_dbg = GspLogRing::alloc_for_abi("LOGDBG", LOG_BUF_SIZE, fw.abi, dma)?;
+        let log_root = GspLogRing::alloc_for_abi("LOGROOT", PAGE_SIZE, fw.abi, dma)?;
+        let log_rmon = GspLogRing::alloc_for_abi("LOGRMON", PAGE_SIZE, fw.abi, dma)?;
+        let log_krnl = GspLogRing::alloc_for_abi("LOGKRNL", LOG_BUF_SIZE, fw.abi, dma)?;
+        let oom_buf = dma.alloc_zeroed(16 * 1024, PAGE_SIZE)?;
+        entries[0] = log_region(b"LOGINIT", log_init.buf.phys(), log_init.buf.len() as u64);
+        entries[1] = log_region(b"LOGINTR", log_intr.buf.phys(), log_intr.buf.len() as u64);
+        entries[2] = log_region(b"LOGRM", log_rm.buf.phys(), log_rm.buf.len() as u64);
+        entries[3] = log_region(b"LOGMNOC", log_mnoc.buf.phys(), log_mnoc.buf.len() as u64);
+        entries[4] = log_region(b"LOGDBG", log_dbg.buf.phys(), log_dbg.buf.len() as u64);
+        entries[5] = log_region(b"LOGROOT", log_root.buf.phys(), log_root.buf.len() as u64);
+        entries[6] = log_region(b"LOGRMON", log_rmon.buf.phys(), log_rmon.buf.len() as u64);
+        entries[7] = log_region(b"LOGKRNL", log_krnl.buf.phys(), log_krnl.buf.len() as u64);
+        entries[8] = log_region(b"RMARGS", gsp_args_buf.phys(), gsp_args_buf.len() as u64);
+        entries[9] = log_region(b"OOMRPT", oom_buf.phys(), oom_buf.len() as u64);
+        extra_logs = Some([log_mnoc, log_dbg, log_root, log_rmon, log_krnl]);
+    } else {
+        entries[0] = log_region(b"LOGINIT", log_init.buf.phys(), log_init.buf.len() as u64);
+        entries[1] = log_region(b"LOGINTR", log_intr.buf.phys(), log_intr.buf.len() as u64);
+        entries[2] = log_region(b"LOGRM", log_rm.buf.phys(), log_rm.buf.len() as u64);
+        entries[3] = log_region(b"RMARGS", gsp_args_buf.phys(), gsp_args_buf.len() as u64);
+    }
 
     // 5. Stage Radix-3 GSP ELF, RISC-V bootloader, signature, and 256-byte `GspFwWprMeta`.
     let elf_buf = dma.alloc_copy(fw.gsp_elf_image, PAGE_SIZE)?;
@@ -368,6 +371,25 @@ pub fn boot_gsp_rm(
     fence(Ordering::Release);
 
     // 6. Run FWSEC-FRTS on GSP Falcon (tolerate already-active WPR2 by attempting SEC2 recovery).
+    {
+        let fuse_reg = fwsec.ucode.fuse_register().unwrap_or(0);
+        let fuse = if fuse_reg != 0 {
+            bar0.read32(fuse_reg)
+        } else {
+            0
+        };
+        let _ = writeln!(
+            log_sink,
+            "[ga102] fwsec engine_id={:#x} ucode_id={} sig_count={} sig_vers={:#x} fuse_reg={:x} fuse={:#x} sig_idx={:?}",
+            fwsec.ucode.engine_id,
+            fwsec.ucode.ucode_id,
+            fwsec.ucode.sig_count,
+            fwsec.ucode.fuse_ver,
+            fuse_reg,
+            fuse,
+            fwsec.ucode.select_signature(fuse),
+        );
+    }
     match vbios_sec2::run_fwsec_frts(bar0, dma, rom_slice, &fwsec, &layout) {
         Ok(()) => {
             let _ = writeln!(log_sink, "[ga102] FWSEC-FRTS carved WPR2 at {:#x}", layout.frts_addr);
@@ -429,7 +451,9 @@ pub fn boot_gsp_rm(
         Err(e) => return Err(GspBootError::Sec2(e)),
     }
 
-    bar0.write32(NV_PGSP_FALCON_OS, fw.bootloader.app_version);
+    // Write `NV_PGSP_FALCON_OS = 0` matching proven GA102 620.85.02 boot (`nvdriver`).
+    let _ = fw.bootloader.app_version;
+    bar0.write32(NV_PGSP_FALCON_OS, 0);
     let cpuctl_post = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
     let br_post = bar0.read32(NV_PRISCV_RISCV_BR_RETCODE);
     let _ = writeln!(
@@ -454,6 +478,23 @@ pub fn boot_gsp_rm(
             core::hint::spin_loop();
         }
         if !linked {
+            let gsp_rv = 0x0011_1000usize;
+            let _ = writeln!(
+                log_sink,
+                "[gsp]  riscv diag CPUCTL={:#x} HALT={} RPC={:#x} PRIV_ERR={:#x} HUB_ERR={:#x} TRACEPC={:#x} BCR={:#x}",
+                bar0.read32(gsp_rv + 0x388),
+                (bar0.read32(gsp_rv + 0x388) >> 4) & 1,
+                bar0.read32(gsp_rv + 0x3EC),
+                bar0.read32(gsp_rv + 0x500),
+                bar0.read32(gsp_rv + 0x510),
+                bar0.read32(gsp_rv + 0x40C),
+                bar0.read32(gsp_rv + 0x668),
+            );
+            if let Some(ref mut extras) = extra_logs {
+                for l in extras.iter_mut() {
+                    l.drain_to(log_sink);
+                }
+            }
             dump_boot_diagnostics(
                 "StatusQueueInit timeout",
                 bar0,

@@ -72,6 +72,7 @@ pub enum Sec2BootError {
     FalconDmaTimeout,
     FalconHaltTimeout,
     FwsecFailed { mbox0: u32, frts_err: u32 },
+    FwsecWpr2 { lo: u32, hi: u32, mbox0: u32, frts_err: u32 },
     BooterFailed { mbox0: u32, mbox1: u32 },
     Wpr2NotCleared,
 }
@@ -160,15 +161,60 @@ impl HsUcode {
         Ok(())
     }
 
-    /// Select RSA/PKC signature slot matching GPU fuse version (`fuse_ver` bits).
+    /// Select RSA/PKC signature slot matching GPU fuse version.
+    ///
+    /// FWSEC (`engine_id & 0x400`): `fuse_ver` (`SignatureVersions`) is a bitmask and
+    /// `1 << fls(fuse_reg_val)` selects the matching slot (`kernel_gsp_frts_tu102.c`).
+    /// Booters: `fuse == 0 -> sig_count - 1`, otherwise `fuse_ver - fls(fuse)` (`s_patchBooterUcodeSignature`).
     pub fn select_signature(&self, fuse_reg_val: u32) -> Result<u32, Sec2BootError> {
         if self.sig_count <= 1 {
             return Ok(0);
         }
-        let fuse_ver = 32 - fuse_reg_val.leading_zeros();
-        (self.sig_count - 1)
-            .checked_sub(fuse_ver)
-            .ok_or(Sec2BootError::NotFound)
+        let fls = |x: u32| -> u32 { 32 - x.leading_zeros() };
+        if (self.engine_id & 0x400) != 0 {
+            let mut regv = 1u32.checked_shl(fls(fuse_reg_val)).unwrap_or(0);
+            let mut sigv = self.fuse_ver;
+            if (regv & sigv) == 0 {
+                return Err(Sec2BootError::NotFound);
+            }
+            let mut idx = 0u32;
+            while (regv & sigv & 1) == 0 {
+                idx += sigv & 1;
+                regv >>= 1;
+                sigv >>= 1;
+            }
+            if idx < self.sig_count {
+                return Ok(idx);
+            }
+            return Err(Sec2BootError::NotFound);
+        }
+        let idx = if fuse_reg_val != 0 {
+            self.fuse_ver
+                .checked_sub(fls(fuse_reg_val))
+                .ok_or(Sec2BootError::NotFound)?
+        } else {
+            self.sig_count - 1
+        };
+        if idx < self.sig_count {
+            Ok(idx)
+        } else {
+            Err(Sec2BootError::NotFound)
+        }
+    }
+
+    /// `NV_FUSE_OPT_FPF_{GSP,SEC2}_UCODE<ucode_id>_VERSION` BAR0 offset.
+    pub fn fuse_register(&self) -> Result<usize, Sec2BootError> {
+        let id = self.ucode_id.checked_sub(1).ok_or(Sec2BootError::NotFound)? as usize;
+        if id >= 16 {
+            return Err(Sec2BootError::NotFound);
+        }
+        if (self.engine_id & 0x400) != 0 {
+            Ok(NV_FUSE_OPT_FPF_GSP_UCODE1_VERSION + id * 4)
+        } else if (self.engine_id & 0x1) != 0 {
+            Ok(NV_FUSE_OPT_FPF_SEC2_UCODE1_VERSION + id * 4)
+        } else {
+            Err(Sec2BootError::NotFound)
+        }
     }
 }
 
@@ -343,7 +389,7 @@ impl Ga102FbLayout {
         wr64(meta, 0x40, 0)?; // bootloaderManifestOffset
         wr64(meta, 0x48, sig_dma)?; // sysmemAddrOfSignature
         wr64(meta, 0x50, sig_size)?; // sizeOfSignature
-        wr64(meta, 0x58, self.boot_addr)?; // gspFwRsvdStart
+        wr64(meta, 0x58, self.nonwpr_addr)?; // gspFwRsvdStart
         wr64(meta, 0x60, self.nonwpr_addr)?; // nonWprHeapOffset
         wr64(meta, 0x68, self.nonwpr_size)?; // nonWprHeapSize
         wr64(meta, 0x70, self.wpr2_addr)?; // gspFwWprStart
@@ -357,7 +403,9 @@ impl Ga102FbLayout {
         wr64(meta, 0xB0, self.fb_size)?; // fbSize
         wr64(meta, 0xB8, self.vga_addr)?; // vgaWorkspaceOffset
         wr64(meta, 0xC0, self.vga_size)?; // vgaWorkspaceSize
-        wr64(meta, 0xC8, 1)?; // bootCount
+        // `bootCount` MUST be 0 on cold boot (`gsp_fw_wpr_meta.h`: "Used to determine whether to
+        // load the firmware image"; `kernel_gsp_tu102.c` initializes `pWprMeta->bootCount = 0`).
+        wr64(meta, 0xC8, 0)?; // bootCount
         Ok(())
     }
 }
@@ -439,7 +487,22 @@ pub fn find_fwsec_v3(rom: &[u8]) -> Result<VbiosFwsec, Sec2BootError> {
             continue;
         }
         let tbl_ptr = rd16(rom, e + 4)? as usize;
-        let flcn_tbl_off = rd32(rom, tbl_ptr + 0x28)? as usize;
+        // Official `BIT_FALCON_DATA` (v2) stores `FalconUcodeTablePtr` at +0 (translated via
+        // PCI ROM image offset); keep legacy +0x28 offset as fallback.
+        let tbl_official = v.translate(rd32(rom, tbl_ptr)?) as usize;
+        let tbl_legacy = rd32(rom, tbl_ptr + 0x28)? as usize;
+        let plausible = |off: usize| -> bool {
+            off + 8 <= rom.len()
+                && rd8(rom, off) == Ok(1)
+                && rd8(rom, off + 1).is_ok_and(|x| x >= 6)
+                && rd8(rom, off + 2).is_ok_and(|x| x >= 6)
+                && rd8(rom, off + 3).is_ok_and(|x| x > 0)
+        };
+        let flcn_tbl_off = if plausible(tbl_official) {
+            tbl_official
+        } else {
+            tbl_legacy
+        };
         let ft_hdr_sz = rd8(rom, flcn_tbl_off + 1)? as usize;
         let ft_ent_sz = rd8(rom, flcn_tbl_off + 2)? as usize;
         let ft_cnt = rd8(rom, flcn_tbl_off + 3)? as usize;
@@ -533,6 +596,55 @@ pub fn patch_fwsec_dmem(
     frts_addr: u64,
 ) -> Result<(), Sec2BootError> {
     let iface = interface_off as usize;
+    // Official `FALCON_APPLICATION_INTERFACE_HEADER_V1` + `DMEM_MAPPER_V3` (`kernel_gsp_frts_tu102.c`).
+    if iface + 4 <= dmem.len() {
+        let (ver, hdr_sz, ent_sz, cnt) = (
+            dmem[iface],
+            dmem[iface + 1] as usize,
+            dmem[iface + 2] as usize,
+            dmem[iface + 3] as usize,
+        );
+        if ver == 1 && hdr_sz >= 4 && ent_sz >= 8 && cnt >= 1 {
+            let mut dmap_off: Option<usize> = None;
+            for i in 0..cnt {
+                let e = iface + hdr_sz + i * ent_sz;
+                if e + 8 > dmem.len() {
+                    break;
+                }
+                if rd32(dmem, e)? == 0x4 {
+                    dmap_off = Some(rd32(dmem, e + 4)? as usize);
+                    break;
+                }
+            }
+            if let Some(dm) = dmap_off
+                && dm + 0x40 <= dmem.len()
+                && rd32(dmem, dm)? == u32::from_le_bytes(*b"DMAP")
+            {
+                wr32(dmem, dm + 0x2C, cmd)?; // init_cmd
+                if cmd == FWSEC_CMD_FRTS {
+                    let cmd_in = rd32(dmem, dm + 0x08)? as usize;
+                    let cmd_in_sz = rd32(dmem, dm + 0x0C)? as usize;
+                    if cmd_in + 0x2C > dmem.len() || cmd_in_sz < 0x2C {
+                        return Err(Sec2BootError::BadLayout);
+                    }
+                    // FWSECLIC_FRTS_CMD { readVbiosDesc, frtsRegionDesc }
+                    wr32(dmem, cmd_in, 1)?; // readVbiosDesc.version = 1
+                    wr32(dmem, cmd_in + 0x04, 0x18)?; // readVbiosDesc.size = 24
+                    wr64(dmem, cmd_in + 0x08, 0)?; // gfwImageOffset = 0
+                    wr32(dmem, cmd_in + 0x10, 0)?; // gfwImageSize = 0
+                    wr32(dmem, cmd_in + 0x14, 2)?; // flags = 2 (ROM)
+                    wr32(dmem, cmd_in + 0x18, 1)?; // frtsRegionDesc.version = 1
+                    wr32(dmem, cmd_in + 0x1C, 0x14)?; // frtsRegionDesc.size = 20
+                    wr32(dmem, cmd_in + 0x20, (frts_addr >> 12) as u32)?; // frtsRegionOffset4K
+                    wr32(dmem, cmd_in + 0x24, FWSEC_FRTS_REGION_SIZE_4K)?; // frtsRegionSize (4K)
+                    wr32(dmem, cmd_in + 0x28, 2)?; // frtsRegionMediaType = FB (2)
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // Legacy DMEM interface layout fallback.
     let cnt = rd8(dmem, iface + 2)? as usize;
     let mut dmap_off: Option<usize> = None;
     let mut frts_off: Option<usize> = None;
@@ -623,12 +735,23 @@ pub fn parse_booter(blob: &[u8]) -> Result<BooterUcode, Sec2BootError> {
     })
 }
 
-fn falcon_reset(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
-    bar0.write32(base + FLCN_ENGINE, 1);
-    for _ in 0..10_000 {
-        core::hint::spin_loop();
+/// `kflcnSelectCore` on GA102 (`NV_PFALCON2 + 0x668`): switch to Falcon core before touching registers.
+fn falcon_select(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
+    if (bar0.read32(base + RV_OFF + 0x668) & 0x10) != 0 {
+        bar0.write32(base + RV_OFF + 0x668, 0);
+        for _ in 0..200_000 {
+            if (bar0.read32(base + RV_OFF + 0x668) & 1) != 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        return Err(Sec2BootError::FalconResetTimeout);
     }
-    bar0.write32(base + FLCN_ENGINE, 0);
+    Ok(())
+}
+
+fn falcon_wait_scrub(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
+    let _ = bar0.read32(base + 0x040);
     for _ in 0..500_000 {
         // Wait for IMEM/DMEM scrub completion (`NV_PFALCON_FALCON_HWCFG2_MEM_SCRUBBING` bit 12 == 0).
         if (bar0.read32(base + FLCN_HWCFG2) & (1 << 12)) == 0 {
@@ -637,6 +760,42 @@ fn falcon_reset(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
         core::hint::spin_loop();
     }
     Err(Sec2BootError::FalconResetTimeout)
+}
+
+fn falcon_reset_eng(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
+    let _ = bar0.read32(base + FLCN_HWCFG2);
+    for _ in 0..150_000 {
+        if (bar0.read32(base + FLCN_HWCFG2) & 0x8000_0000) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let v = bar0.read32(base + FLCN_ENGINE);
+    bar0.write32(base + FLCN_ENGINE, v | 1);
+    for _ in 0..2_000 {
+        core::hint::spin_loop();
+    }
+    bar0.write32(base + FLCN_ENGINE, v & !1);
+    for _ in 0..2_000 {
+        core::hint::spin_loop();
+    }
+    falcon_wait_scrub(bar0, base)
+}
+
+/// `kflcnReset_HAL` on GA102 (`kernel_falcon_ga102.c`): core select, IRQ/status masks,
+/// double engine reset with scrub, and `FALCON_RM` set to `NV_PMC_BOOT_0`.
+fn falcon_reset(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
+    falcon_select(bar0, base)?;
+    let v = bar0.read32(base + 0x048);
+    bar0.write32(base + 0x048, v & !3);
+    bar0.write32(base + 0x014, 0xFFFF_FFFF);
+    falcon_reset_eng(bar0, base)?;
+    falcon_reset_eng(bar0, base)?;
+    falcon_select(bar0, base)?;
+    falcon_wait_scrub(bar0, base)?;
+    let boot0 = bar0.read32(0);
+    bar0.write32(base + 0x084, boot0);
+    Ok(())
 }
 
 fn falcon_dma_load(
@@ -747,7 +906,8 @@ pub fn run_fwsec_frts(
     img[..rom_src.len()].copy_from_slice(rom_src);
 
     // Patch RSA3K signature matching GSP fuse version
-    let fuse = bar0.read32(NV_FUSE_OPT_FPF_GSP_UCODE1_VERSION);
+    let fuse_reg = fwsec.ucode.fuse_register()?;
+    let fuse = bar0.read32(fuse_reg);
     let sig_idx = fwsec.ucode.select_signature(fuse)?;
     let sig_src_off = (fwsec.rom_sigs + sig_idx * fwsec.ucode.sig_size) as usize;
     let sig_dst_off = fwsec.ucode.sig_base_img as usize;
@@ -767,12 +927,16 @@ pub fn run_fwsec_frts(
     let frts_err = bar0.read32(NV_PBUS_VBIOS_SCRATCH_FRTS) >> 16;
     let wpr2_lo = bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_LO);
     let wpr2_hi = bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI);
-    if m0 != 0
-        || frts_err != 0
-        || (wpr2_hi >> 4) == 0
-        || ((wpr2_lo >> 4) as u64) != (layout.frts_addr >> 12)
-    {
+    if m0 != 0 || frts_err != 0 {
         return Err(Sec2BootError::FwsecFailed { mbox0: m0, frts_err });
+    }
+    if (wpr2_hi >> 4) == 0 || ((wpr2_lo >> 4) as u64) != (layout.frts_addr >> 12) {
+        return Err(Sec2BootError::FwsecWpr2 {
+            lo: wpr2_lo,
+            hi: wpr2_hi,
+            mbox0: m0,
+            frts_err,
+        });
     }
     Ok(())
 }
@@ -792,7 +956,8 @@ pub fn run_sec2_booter(
     let src = &blob[booter.data_off as usize..(booter.data_off + booter.ucode.image_len) as usize];
     img[..src.len()].copy_from_slice(src);
 
-    let fuse = bar0.read32(NV_FUSE_OPT_FPF_SEC2_UCODE1_VERSION);
+    let fuse_reg = booter.ucode.fuse_register()?;
+    let fuse = bar0.read32(fuse_reg);
     let sig_idx = booter.ucode.select_signature(fuse)?;
     let sig_src = (booter.sigs_off + sig_idx * booter.ucode.sig_size) as usize;
     let sig_dst = booter.ucode.sig_base_img as usize;
@@ -830,7 +995,8 @@ pub fn teardown_wpr2_clean(
     let img = sb_buf.as_mut_slice();
     let rom_src = &rom[fwsec.rom_image as usize..(fwsec.rom_image + fwsec.rom_image_len) as usize];
     img[..rom_src.len()].copy_from_slice(rom_src);
-    let fuse = bar0.read32(NV_FUSE_OPT_FPF_GSP_UCODE1_VERSION);
+    let fuse_reg = fwsec.ucode.fuse_register()?;
+    let fuse = bar0.read32(fuse_reg);
     let sig_idx = fwsec.ucode.select_signature(fuse)?;
     let sig_src_off = (fwsec.rom_sigs + sig_idx * fwsec.ucode.sig_size) as usize;
     let sig_dst_off = fwsec.ucode.sig_base_img as usize;
@@ -877,7 +1043,9 @@ mod tests {
             .fill_wpr_meta(&mut meta, 0x1000_0000, 0x2000_0000, 0x1_0000, 0, 0x3000_0000, 0x1000)
             .unwrap();
         assert_eq!(u64::from_le_bytes(meta[0..8].try_into().unwrap()), 0xDC3A_AE21_371A_60B3);
+        assert_eq!(u64::from_le_bytes(meta[0x58..0x60].try_into().unwrap()), l3090.nonwpr_addr);
         assert_eq!(u64::from_le_bytes(meta[0xB0..0xB8].try_into().unwrap()), 24u64 << 30);
+        assert_eq!(u64::from_le_bytes(meta[0xC8..0xD0].try_into().unwrap()), 0);
 
         // RTX 3080: 10,240 MiB
         let mut l3080 = Ga102FbLayout::compute(10_240, 0).unwrap();
@@ -886,15 +1054,32 @@ mod tests {
     }
 
     #[test]
-    fn booter_signature_selection_matches_fuse_highest_bit() {
-        let u = HsUcode {
-            sig_count: 4,
+    fn booter_and_fwsec_signature_selection_matches_ga102_fuses() {
+        // SEC2 booter: engine_id=0x1, ucode_id=3 -> 0x824148, sig_count=2, fuse_ver=1
+        let booter = HsUcode {
+            engine_id: 0x1,
+            ucode_id: 3,
+            sig_count: 2,
+            fuse_ver: 1,
             ..HsUcode::default()
         };
-        assert_eq!(u.select_signature(0b0000).unwrap(), 3);
-        assert_eq!(u.select_signature(0b0001).unwrap(), 2);
-        assert_eq!(u.select_signature(0b0011).unwrap(), 1);
-        assert_eq!(u.select_signature(0b0111).unwrap(), 0);
-        assert_eq!(u.select_signature(0b1111), Err(Sec2BootError::NotFound));
+        assert_eq!(booter.fuse_register().unwrap(), 0x0082_4148);
+        assert_eq!(booter.select_signature(0x0).unwrap(), 1);
+        assert_eq!(booter.select_signature(0x1).unwrap(), 0);
+        assert_eq!(booter.select_signature(0x3), Err(Sec2BootError::NotFound));
+
+        // FWSEC: engine_id=0x400, ucode_id=9 -> 0x8241e0, sig_count=3, sig_vers=0x7
+        let fwsec = HsUcode {
+            engine_id: 0x400,
+            ucode_id: 9,
+            sig_count: 3,
+            fuse_ver: 0x7,
+            ..HsUcode::default()
+        };
+        assert_eq!(fwsec.fuse_register().unwrap(), 0x0082_41E0);
+        assert_eq!(fwsec.select_signature(0x0).unwrap(), 0);
+        assert_eq!(fwsec.select_signature(0x1).unwrap(), 1);
+        assert_eq!(fwsec.select_signature(0x3).unwrap(), 2);
+        assert_eq!(fwsec.select_signature(0xFF), Err(Sec2BootError::NotFound));
     }
 }
