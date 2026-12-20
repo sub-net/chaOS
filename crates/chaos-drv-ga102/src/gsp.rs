@@ -40,11 +40,12 @@ pub use crate::gsp_abi::{
 pub use crate::gsp_session::{GspAsyncEvent, GspSession, decode_async_event};
 pub use crate::msgq::{GspLogRing, GspMsgq, LOG_BUF_SIZE, MsgqTxHeader};
 pub use crate::rpc::{
-    GMCAPI_CMD_GSP_INIT, GMCAPI_CMD_GSP_SUSPEND, GSP_SET_SYSTEM_INFO_BYTES, GmcApiHeader,
-    GspAbiVersion, GspMsgQueueElementHeader, GspMsgQueueElementHeader580, GspStaticInfo,
-    GspSystemInfo, MCTP_MAGIC, MCTP_MAGIC_SEEN, NV_VGPU_MSG_HEADER_VERSION_3_0,
-    NV_VGPU_MSG_SIGNATURE_VALID, RpcMessageHeaderV3, RxGmcApiHeader, RxMessage, RxRpcHeader,
-    encode_packed_registry_dwords, rpc_fn,
+    GMCAPI_CMD_EXEC_GENERIC_BOOTLOADER, GMCAPI_CMD_EXEC_HS_BINARY, GMCAPI_CMD_GSP_INIT,
+    GMCAPI_CMD_GSP_SUSPEND, GSP_SET_SYSTEM_INFO_BYTES, GmcApiHeader, GspAbiVersion,
+    GspMsgQueueElementHeader, GspMsgQueueElementHeader580, GspStaticInfo, GspSystemInfo,
+    MCTP_MAGIC, MCTP_MAGIC_SEEN, NV_VGPU_MSG_HEADER_VERSION_3_0, NV_VGPU_MSG_SIGNATURE_VALID,
+    RpcMessageHeaderV3, RxGmcApiHeader, RxMessage, RxRpcHeader, encode_packed_registry_dwords,
+    rpc_fn,
 };
 
 /// RISC-V GSP-RM bootloader ucode (`bootloader_ga102.bin`) + `RM_RISCV_UCODE_DESC` offsets.
@@ -561,10 +562,46 @@ pub fn boot_gsp_rm(
         )?;
 
         let resp_slice = rpc_resp_buf.as_mut_slice();
-        for poll_idx in 0..max_polls {
+        // `try_recv_msg` performs a BAR0 MMIO read per poll (~0.8 us on Xeon), so cap the
+        // MMIO poll window to ~20 s (`25M` iterations) and reset on any handled boot event.
+        let mmio_budget = max_polls.min(25_000_000);
+        let mut poll_idx = 0u32;
+        while poll_idx < mmio_budget {
+            poll_idx += 1;
             if let Some(msg) = msgq.try_recv_msg(bar0, resp_slice) {
                 match msg {
                     RxMessage::GmcApi(gmc) => {
+                        if !gmc.is_response && gmc.command == GMCAPI_CMD_EXEC_HS_BINARY {
+                            let Some(hs) = vbios_sec2::HsBinaryParams::decode(
+                                &resp_slice[..gmc.payload_len as usize],
+                            ) else {
+                                let _ = writeln!(
+                                    log_sink,
+                                    "[gsp]  EXEC_HS_BINARY payload too short ({} B)",
+                                    gmc.payload_len
+                                );
+                                return Err(GspBootError::PayloadTooLarge);
+                            };
+                            let _ = writeln!(
+                                log_sink,
+                                "[gsp]  EXEC_HS_BINARY imem={:#x}+{:#x} dmem={:#x}+{:#x} eng={:#x} uid={}",
+                                hs.imem_phys_addr,
+                                hs.ucode_imem_size,
+                                hs.dmem_phys_addr,
+                                hs.ucode_dmem_size,
+                                hs.engine_id_mask,
+                                hs.ucode_id,
+                            );
+                            vbios_sec2::exec_hs_binary_ga102(bar0, &hs, libos_buf.phys())?;
+                            let _ = writeln!(
+                                log_sink,
+                                "[gsp]  EXEC_HS_BINARY done, GSP resumed (MB0={:#x} CPUCTL={:#x})",
+                                bar0.read32(NV_PGSP_FALCON_MAILBOX0),
+                                bar0.read32(NV_PRISCV_RISCV_CPUCTL),
+                            );
+                            poll_idx = 0;
+                            continue;
+                        }
                         if gmc.is_response
                             && gmc.command == GMCAPI_CMD_GSP_INIT
                             && gmc.sequence == init_seq
@@ -610,6 +647,11 @@ pub fn boot_gsp_rm(
                                 async_event_count: 0,
                             });
                         }
+                        let _ = writeln!(
+                            log_sink,
+                            "[gsp]  rx gmcapi cmd={:#x} resp={} seq={} status={:#x} len={}",
+                            gmc.command, gmc.is_response, gmc.sequence, gmc.status, gmc.payload_len
+                        );
                     }
                     RxMessage::Rpc(hdr) => {
                         if hdr.function == rpc_fn::EVENT_GSP_RUN_CPU_SEQUENCER {
@@ -623,6 +665,13 @@ pub fn boot_gsp_rm(
                                 log_sink,
                                 "[gsp]  sequencer executed {} commands",
                                 out.commands_executed
+                            );
+                            poll_idx = 0;
+                        } else {
+                            let _ = writeln!(
+                                log_sink,
+                                "[gsp]  rx rpc event fn={:#x} seq={} len={}",
+                                hdr.function, hdr.sequence, hdr.payload_len
                             );
                         }
                     }

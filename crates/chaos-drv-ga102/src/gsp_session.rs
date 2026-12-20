@@ -9,7 +9,8 @@ use chaos_pci::MmioRegion;
 use crate::gsp_abi::{GspBootError, NV_PGSP_FALCON_MAILBOX0, NV_PRISCV_RISCV_CPUCTL};
 use crate::msgq::{GspLogRing, GspMsgq};
 use crate::rpc::{
-    GMCAPI_CMD_GSP_SUSPEND, GspAbiVersion, GspStaticInfo, RxMessage, RxRpcHeader, rpc_fn,
+    GMCAPI_CMD_EXEC_HS_BINARY, GMCAPI_CMD_GSP_SUSPEND, GspAbiVersion, GspStaticInfo, RxMessage,
+    RxRpcHeader, rpc_fn,
 };
 use crate::sequencer::{self, Bar0SeqBus};
 use crate::vbios_sec2;
@@ -85,8 +86,19 @@ impl GspSession {
     ) -> Result<RxRpcHeader, GspBootError> {
         for poll_idx in 0..max_polls {
             if let Some(msg) = self.msgq.try_recv_msg(bar0, rx_buf) {
-                let RxMessage::Rpc(hdr) = msg else {
-                    continue;
+                let hdr = match msg {
+                    RxMessage::Rpc(h) => h,
+                    RxMessage::GmcApi(gmc) => {
+                        if !gmc.is_response
+                            && gmc.command == GMCAPI_CMD_EXEC_HS_BINARY
+                            && let Some(hs) = vbios_sec2::HsBinaryParams::decode(
+                                &rx_buf[..gmc.payload_len as usize],
+                            )
+                        {
+                            vbios_sec2::exec_hs_binary_ga102(bar0, &hs, self.libos_dma)?;
+                        }
+                        continue;
+                    }
                 };
                 if hdr.function == rpc_fn::EVENT_GSP_RUN_CPU_SEQUENCER {
                     let mut bus = Bar0SeqBus { bar0 };

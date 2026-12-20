@@ -272,6 +272,50 @@ pub fn reset_into_riscv_ga102(bus: &mut impl SeqBus) -> Result<(), SequencerErro
     Ok(())
 }
 
+/// Execute GA102 GSP `CORE_RESUME` (`kgspExecuteCoreResume_TU102`): reset GSP into RISC-V
+/// BRFETCH, restore `libos_dma` into `MAILBOX0/1`, kick the SEC2 resident reloader, wait for
+/// `NV_PGC6_BSI_SECURE_SCRATCH_14` bit 26, confirm `SEC2 MAILBOX0 == 0`, set `FALCON_OS = 0`,
+/// and wait for GSP RISC-V ACTIVE.
+pub fn core_resume_ga102(bus: &mut impl SeqBus, libos_dma: u64) -> Result<(), SequencerError> {
+    reset_into_riscv_ga102(bus)?;
+    bus.write32(NV_PGSP_FALCON_MAILBOX0 as u32, libos_dma as u32);
+    bus.write32(NV_PGSP_FALCON_MAILBOX1 as u32, (libos_dma >> 32) as u32);
+
+    let sec_ctl = bus.read32(NV_PSEC_FALCON_CPUCTL as u32);
+    if (sec_ctl & FALCON_CPUCTL_ALIAS_EN) != 0 {
+        bus.write32(NV_PSEC_FALCON_CPUCTL_ALIAS as u32, 2);
+    } else {
+        bus.write32(NV_PSEC_FALCON_CPUCTL as u32, 2);
+    }
+
+    let mut reloaded = false;
+    for _ in 0..400_000u32 {
+        let s14 = bus.read32(NV_PGC6_BSI_SECURE_SCRATCH_14 as u32);
+        if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
+            reloaded = true;
+            break;
+        }
+        bus.delay_us(10);
+    }
+    let sec_mb0 = bus.read32(NV_PSEC_FALCON_MAILBOX0 as u32);
+    if !reloaded || sec_mb0 != 0 {
+        return Err(SequencerError::Sec2ReloadFailed(sec_mb0));
+    }
+    bus.write32(NV_PGSP_FALCON_OS as u32, 0);
+    let mut active = false;
+    for _ in 0..200_000u32 {
+        if (bus.read32(NV_PRISCV_RISCV_CPUCTL as u32) & RISCV_CPUCTL_ACTIVE) != 0 {
+            active = true;
+            break;
+        }
+        bus.delay_us(1);
+    }
+    if !active {
+        return Err(SequencerError::CoreResetTimeout);
+    }
+    Ok(())
+}
+
 /// Decode and execute one `GSP_RUN_CPU_SEQUENCER` (`0x1002`) payload against `bus`.
 ///
 /// `libos_dma` is written back into `MAILBOX0/1` if GSP emits `CORE_RESUME`.
@@ -406,44 +450,7 @@ pub fn run_cpu_sequencer(
                 }
             }
             SeqCommand::CoreResume => {
-                // GA102 (`kgspExecuteCoreResume_TU102`): reset GSP into RISC-V BRFETCH,
-                // write LIBOS boot args to MAILBOX0/1, then kick SEC2 resident reloader.
-                reset_into_riscv_ga102(bus)?;
-                bus.write32(NV_PGSP_FALCON_MAILBOX0 as u32, libos_dma as u32);
-                bus.write32(NV_PGSP_FALCON_MAILBOX1 as u32, (libos_dma >> 32) as u32);
-
-                let sec_ctl = bus.read32(NV_PSEC_FALCON_CPUCTL as u32);
-                if (sec_ctl & FALCON_CPUCTL_ALIAS_EN) != 0 {
-                    bus.write32(NV_PSEC_FALCON_CPUCTL_ALIAS as u32, 2);
-                } else {
-                    bus.write32(NV_PSEC_FALCON_CPUCTL as u32, 2);
-                }
-
-                let mut reloaded = false;
-                for _ in 0..400_000u32 {
-                    let s14 = bus.read32(NV_PGC6_BSI_SECURE_SCRATCH_14 as u32);
-                    if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
-                        reloaded = true;
-                        break;
-                    }
-                    bus.delay_us(10);
-                }
-                let sec_mb0 = bus.read32(NV_PSEC_FALCON_MAILBOX0 as u32);
-                if !reloaded || sec_mb0 != 0 {
-                    return Err(SequencerError::Sec2ReloadFailed(sec_mb0));
-                }
-                bus.write32(NV_PGSP_FALCON_OS as u32, 0);
-                let mut active = false;
-                for _ in 0..200_000u32 {
-                    if (bus.read32(NV_PRISCV_RISCV_CPUCTL as u32) & RISCV_CPUCTL_ACTIVE) != 0 {
-                        active = true;
-                        break;
-                    }
-                    bus.delay_us(1);
-                }
-                if !active {
-                    return Err(SequencerError::CoreResetTimeout);
-                }
+                core_resume_ga102(bus, libos_dma)?;
             }
         }
         off += consumed;

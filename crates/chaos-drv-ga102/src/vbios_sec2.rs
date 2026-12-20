@@ -985,6 +985,194 @@ pub fn run_sec2_booter(
     Ok(())
 }
 
+/// `GspLoadExecHsBinaryParams` (`rmgspseq.h`, 80 bytes = `0x50`) sent by R620 GSP-RM via
+/// `GMCAPI_CMD_EXEC_HS_BINARY` (`0x0001_0003`) during `GSP_INIT` and runtime HS ucode loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HsBinaryParams {
+    pub imem_phys_addr: u64,
+    pub dmem_phys_addr: u64,
+    pub ucode_imem_va: u32,
+    pub ucode_imem_pa: u32,
+    pub ucode_imem_size: u32,
+    pub ucode_dmem_va: u32,
+    pub ucode_dmem_pa: u32,
+    pub ucode_dmem_size: u32,
+    pub hs_sig_dmem_addr: u32,
+    pub engine_id_mask: u32,
+    pub ucode_id: u32,
+}
+
+impl HsBinaryParams {
+    pub const WIRE_BYTES: usize = 0x50;
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::WIRE_BYTES {
+            return None;
+        }
+        let r32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let r64 = |o: usize| (r32(o) as u64) | ((r32(o + 4) as u64) << 32);
+        Some(Self {
+            imem_phys_addr: r64(0x00),
+            dmem_phys_addr: r64(0x08),
+            ucode_imem_va: r32(0x20),
+            ucode_imem_pa: r32(0x24),
+            ucode_imem_size: r32(0x28),
+            ucode_dmem_va: r32(0x2C),
+            ucode_dmem_pa: r32(0x30),
+            ucode_dmem_size: r32(0x34),
+            hs_sig_dmem_addr: r32(0x38),
+            engine_id_mask: r32(0x3C),
+            ucode_id: r32(0x40),
+        })
+    }
+}
+
+fn hs_fb_dma_transfer(
+    bar0: &MmioRegion,
+    base: usize,
+    mut dest: u32,
+    mut mem_off: u32,
+    src_fb: u64,
+    size: u32,
+    cmd: u32,
+) -> Result<(), Sec2BootError> {
+    const HS_DMA_MAX: u32 = 16 << 20;
+    if size > HS_DMA_MAX {
+        return Err(Sec2BootError::BadLayout);
+    }
+    let wait_not_full = || -> Result<(), Sec2BootError> {
+        for _ in 0..500_000 {
+            if (bar0.read32(base + FLCN_DMATRFCMD) & 1) == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(Sec2BootError::FalconDmaTimeout)
+    };
+    wait_not_full()?;
+    bar0.write32(base + FLCN_DMATRFBASE, (src_fb >> 8) as u32);
+    bar0.write32(base + FLCN_DMATRFBASE1, ((src_fb >> 40) as u32) & 0x1FF);
+    let mut done = 0u32;
+    while done < size {
+        wait_not_full()?;
+        bar0.write32(base + FLCN_DMATRFMOFFS, dest & 0x00FF_FFFF);
+        bar0.write32(base + FLCN_DMATRFFBOFFS, mem_off);
+        bar0.write32(base + FLCN_DMATRFCMD, cmd);
+        done = done.wrapping_add(256);
+        dest = dest.wrapping_add(256);
+        mem_off = mem_off.wrapping_add(256);
+    }
+    for _ in 0..500_000 {
+        if (bar0.read32(base + FLCN_DMATRFCMD) & (1 << 1)) != 0 {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(Sec2BootError::FalconDmaTimeout)
+}
+
+/// Execute one R620 `GMCAPI_CMD_EXEC_HS_BINARY` (`0x0001_0003`) request on GA102 GSP Falcon
+/// (`kgspLoadAndExecuteHsBinary_GA102`), then resume GSP-RM via `core_resume_ga102`.
+pub fn exec_hs_binary_ga102(
+    bar0: &MmioRegion,
+    p: &HsBinaryParams,
+    libos_dma: u64,
+) -> Result<(), crate::gsp_abi::GspBootError> {
+    const HS_DMA_MAX: u32 = 16 << 20;
+    const FLCN_CPUCTL_ALIAS: usize = 0x0130;
+    const FLCN_ERR_BINARY_NOT_STARTED: u32 = 0xFE;
+
+    if p.ucode_imem_size > HS_DMA_MAX || p.ucode_dmem_size > HS_DMA_MAX {
+        return Err(crate::gsp_abi::GspBootError::Sec2(Sec2BootError::BadLayout));
+    }
+
+    // 1. Wait for GSP RISC-V to enter processor suspend (`MAILBOX0` bit 31 = `0x8000_0000`).
+    let mut suspended = false;
+    for _ in 0..5_000_000u32 {
+        let mb0 = bar0.read32(NV_PGSP_BASE + FLCN_MAILBOX0);
+        if mb0 != u32::MAX && (mb0 & 0x8000_0000) != 0 {
+            suspended = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !suspended {
+        return Err(crate::gsp_abi::GspBootError::Sec2(
+            Sec2BootError::FalconHaltTimeout,
+        ));
+    }
+
+    // 2. Full GA102 `kflcnReset_HAL` (switches GSP out of RISC-V back to Falcon core).
+    falcon_reset(bar0, NV_PGSP_BASE)?;
+
+    // 3. Configure FBIF for physical LOCAL_FB DMA (`TARGET = LOCAL_FB (0)`, `MEM_TYPE = PHYSICAL (1 << 2)`).
+    let ctl = bar0.read32(NV_PGSP_BASE + FLCN_FBIF_CTL);
+    bar0.write32(NV_PGSP_BASE + FLCN_FBIF_CTL, ctl | (1 << 7));
+    bar0.write32(NV_PGSP_BASE + FLCN_DMACTL, 0);
+    let cfg = bar0.read32(NV_PGSP_BASE + FLCN_FBIF_TRANSCFG0);
+    bar0.write32(NV_PGSP_BASE + FLCN_FBIF_TRANSCFG0, (cfg & !0x0001_0007) | (1 << 2));
+
+    // 4. DMA secure IMEM and DMEM from FB addresses supplied by GSP-RM.
+    let imem_cmd = (6u32 << 8) | (1u32 << 4) | (1u32 << 2);
+    hs_fb_dma_transfer(
+        bar0,
+        NV_PGSP_BASE,
+        p.ucode_imem_pa,
+        p.ucode_imem_va,
+        p.imem_phys_addr,
+        p.ucode_imem_size,
+        imem_cmd,
+    )?;
+
+    let mut dmem_cmd = 6u32 << 8;
+    let mut dmem_off = 0u32;
+    if p.ucode_dmem_va != u32::MAX {
+        dmem_cmd |= 1 << 16; // SET_DMTAG
+        dmem_off = p.ucode_dmem_va;
+    }
+    hs_fb_dma_transfer(
+        bar0,
+        NV_PGSP_BASE,
+        p.ucode_dmem_pa,
+        dmem_off,
+        p.dmem_phys_addr,
+        p.ucode_dmem_size,
+        dmem_cmd,
+    )?;
+
+    // 5. Program BROM PKC parameters, set MAILBOX0 sentinel, start Falcon, and wait for halt.
+    bar0.write32(NV_PGSP_BASE + RV_BROM_PARAADDR0, p.hs_sig_dmem_addr);
+    bar0.write32(NV_PGSP_BASE + RV_BROM_ENGIDMASK, p.engine_id_mask);
+    bar0.write32(NV_PGSP_BASE + RV_BROM_CURR_UCODE_ID, p.ucode_id & 0xFF);
+    bar0.write32(NV_PGSP_BASE + RV_BROM_MOD_SEL, 1); // RSA3K
+    bar0.write32(NV_PGSP_BASE + FLCN_MAILBOX0, FLCN_ERR_BINARY_NOT_STARTED);
+    bar0.write32(NV_PGSP_BASE + FLCN_BOOTVEC, p.ucode_imem_va);
+    if (bar0.read32(NV_PGSP_BASE + FLCN_CPUCTL) & 0x40) != 0 {
+        bar0.write32(NV_PGSP_BASE + FLCN_CPUCTL_ALIAS, 2);
+    } else {
+        bar0.write32(NV_PGSP_BASE + FLCN_CPUCTL, 2);
+    }
+
+    let mut halted = false;
+    for _ in 0..5_000_000u32 {
+        if (bar0.read32(NV_PGSP_BASE + FLCN_CPUCTL) & 0x10) != 0 {
+            halted = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !halted {
+        return Err(crate::gsp_abi::GspBootError::Sec2(
+            Sec2BootError::FalconHaltTimeout,
+        ));
+    }
+
+    // 6. Resume GSP RISC-V via SEC2 reloader (`kgspExecuteCoreResume_TU102`).
+    let mut seq_bus = crate::sequencer::Bar0SeqBus { bar0 };
+    crate::sequencer::core_resume_ga102(&mut seq_bus, libos_dma)?;
+    Ok(())
+}
+
 /// Clean GA102 WPR2 teardown (`FWSEC-SB` -> `booter_unload` -> falcon resets -> verify WPR2_HI == 0).
 pub fn teardown_wpr2_clean(
     bar0: &MmioRegion,
@@ -1088,5 +1276,31 @@ mod tests {
         assert_eq!(fwsec.select_signature(0x1).unwrap(), 1);
         assert_eq!(fwsec.select_signature(0x3).unwrap(), 2);
         assert_eq!(fwsec.select_signature(0xFF), Err(Sec2BootError::NotFound));
+    }
+
+    #[test]
+    fn hs_binary_params_decode_matches_r620_wire_layout() {
+        let mut raw = [0u8; HsBinaryParams::WIRE_BYTES];
+        raw[0x00..0x08].copy_from_slice(&0x5F80_0000u64.to_le_bytes());
+        raw[0x08..0x10].copy_from_slice(&0x5F81_0000u64.to_le_bytes());
+        raw[0x20..0x24].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+        raw[0x24..0x28].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+        raw[0x28..0x2C].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+        raw[0x2C..0x30].copy_from_slice(&u32::MAX.to_le_bytes());
+        raw[0x30..0x34].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+        raw[0x34..0x38].copy_from_slice(&0x0000_2000u32.to_le_bytes());
+        raw[0x38..0x3C].copy_from_slice(&0x0000_0010u32.to_le_bytes());
+        raw[0x3C..0x40].copy_from_slice(&0x0000_0400u32.to_le_bytes());
+        raw[0x40..0x44].copy_from_slice(&0x0000_0005u32.to_le_bytes());
+        let p = HsBinaryParams::decode(&raw).unwrap();
+        assert_eq!(p.imem_phys_addr, 0x5F80_0000);
+        assert_eq!(p.dmem_phys_addr, 0x5F81_0000);
+        assert_eq!(p.ucode_imem_va, 0x100);
+        assert_eq!(p.ucode_imem_size, 0x4000);
+        assert_eq!(p.ucode_dmem_va, u32::MAX);
+        assert_eq!(p.ucode_dmem_size, 0x2000);
+        assert_eq!(p.hs_sig_dmem_addr, 0x10);
+        assert_eq!(p.engine_id_mask, 0x400);
+        assert_eq!(p.ucode_id, 5);
     }
 }
