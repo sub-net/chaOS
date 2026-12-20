@@ -333,6 +333,68 @@ impl GspSession {
         Ok(status)
     }
 
+    /// Issue a large multi-record `GSP_RM_CONTROL` (`0x4C`) using `CONTINUATION_RECORD` (`0x47`)
+    /// chunks for payloads exceeding a single 64 KiB MSGQ element (e.g. `0x2080_E0AF`, `80,904 B`).
+    ///
+    /// Caller places input parameter bytes in `scratch[0x28..0x28 + params_len]`; this function
+    /// writes the 40-byte RPC control header at `scratch[0..0x28]`, transmits all chunks, drains
+    /// the full multi-record reply into `scratch`, and returns the inner RM status (`+0x0C`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_control_large(
+        &mut self,
+        bar0: &MmioRegion,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        scratch: &mut [u8],
+        params_len: usize,
+        max_polls: u32,
+    ) -> Result<u32, GspBootError> {
+        let total_len = 0x28usize
+            .checked_add(params_len)
+            .ok_or(GspBootError::PayloadTooLarge)?;
+        if scratch.len() < total_len {
+            return Err(GspBootError::PayloadTooLarge);
+        }
+        scratch[0x00..0x04].copy_from_slice(&client.to_le_bytes());
+        scratch[0x04..0x08].copy_from_slice(&object.to_le_bytes());
+        scratch[0x08..0x0C].copy_from_slice(&cmd.to_le_bytes());
+        scratch[0x0C..0x10].copy_from_slice(&0u32.to_le_bytes());
+        scratch[0x10..0x14].copy_from_slice(&(params_len as u32).to_le_bytes());
+        scratch[0x14..0x28].fill(0);
+
+        let max_pay = self.msgq.max_rpc_payload();
+        let first_len = total_len.min(max_pay);
+        let seq = self
+            .msgq
+            .enqueue_rpc(Some(bar0), rpc_fn::GSP_RM_CONTROL, &scratch[..first_len])?;
+        let mut off = first_len;
+        while off < total_len {
+            let end = off.saturating_add(max_pay).min(total_len);
+            self.msgq.enqueue_rpc(
+                Some(bar0),
+                rpc_fn::CONTINUATION_RECORD,
+                &scratch[off..end],
+            )?;
+            off = end;
+        }
+
+        let hdr = self.poll_rpc_reply(
+            bar0,
+            rpc_fn::GSP_RM_CONTROL,
+            seq,
+            &mut scratch[..total_len],
+            max_polls,
+        )?;
+        if (hdr.payload_len as usize) < 0x14 {
+            return Err(GspBootError::RpcFailed {
+                function: rpc_fn::GSP_RM_CONTROL,
+                status: 0xFFFF_FFFF,
+            });
+        }
+        Ok(u32::from_le_bytes(scratch[0x0C..0x10].try_into().unwrap()))
+    }
+
     /// Issue `FREE` (`0x0A`) to destroy an allocated RM object.
     pub fn rm_free(
         &mut self,

@@ -435,6 +435,15 @@ impl GspMsgq {
         Ok(seq)
     }
 
+    /// Maximum payload bytes carried by a single TX RPC record (`65,480 B` = `0xFFC8` on R620).
+    pub const fn max_rpc_payload(&self) -> usize {
+        let hdr_size = match self.abi {
+            GspAbiVersion::R620 => size_of::<GspMsgQueueElementHeader>(),
+            GspAbiVersion::R580 => size_of::<GspMsgQueueElementHeader580>(),
+        };
+        MAX_TX_ELEMS * MSGQ_ELEMENT_SIZE - hdr_size - size_of::<RpcMessageHeaderV3>()
+    }
+
     /// Enqueue one unencrypted RM RPC into the TX ring. Pass `bar0 = None` to
     /// pre-enqueue boot RPCs (`GSP_SET_SYSTEM_INFO`, `SET_REGISTRY`) on R580 before FMC starts.
     pub fn enqueue_rpc(

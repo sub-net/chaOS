@@ -269,7 +269,12 @@ pub fn boot_gsp_rm(
     let mut log_rm = GspLogRing::alloc_for_abi("LOGRM", LOG_BUF_SIZE, fw.abi, dma)?;
     let (mut msgq, msgq_init_args) = GspMsgq::alloc(dma, fw.abi)?;
 
-    let default_reg: [(&str, u32); 0] = [];
+    // Enable PCIe Relaxed Ordering for faster host <-> VRAM CE DMA transfers (matches `nvdriver`
+    // `PCIE_RELAXED_ORDERING_REGISTRY`, `nv-reg.h:700-716`).
+    let default_reg: [(&str, u32); 2] = [
+        ("EnablePCIERelaxedOrderingMode", 1),
+        ("RmSetPCIERelaxedOrdering", 1),
+    ];
     if fw.abi == GspAbiVersion::R580 {
         let mut sysinfo_wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
         if let Some(n) = fw.sys_info.encode(&mut sysinfo_wire) {

@@ -52,6 +52,19 @@ const CLK_DOMAINS_CTRL_STRIDE: usize = 48;
 const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
 const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x0000_001F;
+/// `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (`80,904 B`) — live GPCCLK ceiling / undervolt cap.
+const NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2: u32 = 0x2080_E0AF;
+/// `NV2080_CTRL_CMD_PERF_SET_LOCKED_CLOCKS_MODE` reset companion (`12 B`, `client = 2`).
+const NV2080_CTRL_CMD_PERF_LOCKED_CLOCKS_RESET: u32 = 0x2080_206F;
+pub const PERF_LIMITS_SET_STATUS_V2_BYTES: usize = 80_904;
+/// Scratch buffer length (`0x28` RPC header + `80,904 B` params) for `apply_gpc_clk_max`.
+pub const LARGE_RM_CTRL_SCRATCH_BYTES: usize = 0x28 + PERF_LIMITS_SET_STATUS_V2_BYTES;
+const PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX: u32 = 0x76;
+const PERF_LIMIT_INPUT_TYPE_DISABLED: u32 = 0;
+const PERF_LIMIT_INPUT_TYPE_FREQ: u32 = 2;
+const PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML: u32 = 2;
+const MIN_GPC_CLK_MAX_MHZ: u32 = 210;
+const MAX_GPC_CLK_MAX_MHZ: u32 = 5_000;
 /// `NV00DE_RUSD_POLL_CLOCK (0x01) | PERF (0x02) | POWER (0x08) | THERMAL (0x10) | FAN (0x40)`.
 const RUSD_POLL_MASK: u64 = 0x01 | 0x02 | 0x08 | 0x10 | 0x40;
 /// Stock R620 default RUSD polling interval (`250 ms`, `0xfa`).
@@ -776,6 +789,99 @@ pub(crate) fn apply_clock_offsets(
     res
 }
 
+/// Clamp a non-zero GPCCLK ceiling to `[210, 5000]` MHz (`0` = unlocked / clear).
+#[inline]
+pub const fn clamp_gpc_clk_max_mhz(raw_mhz: u32) -> u32 {
+    if raw_mhz == 0 {
+        0
+    } else if raw_mhz < MIN_GPC_CLK_MAX_MHZ {
+        MIN_GPC_CLK_MAX_MHZ
+    } else if raw_mhz > MAX_GPC_CLK_MAX_MHZ {
+        MAX_GPC_CLK_MAX_MHZ
+    } else {
+        raw_mhz
+    }
+}
+
+/// Encode `0x2080_E0AF` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, `80,904 B`) to set or clear
+/// the `CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) GPCCLK frequency ceiling (`nvidia-smi -lgc` / `-rgc`).
+pub fn encode_gpc_clk_max_ceiling(buf: &mut [u8], max_mhz: u32) -> Option<u32> {
+    if buf.len() < PERF_LIMITS_SET_STATUS_V2_BYTES {
+        return None;
+    }
+    buf[..PERF_LIMITS_SET_STATUS_V2_BYTES].fill(0);
+    buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // numLimits = 1
+    buf[0x08..0x0C].copy_from_slice(&PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX.to_le_bytes());
+    let clamped = clamp_gpc_clk_max_mhz(max_mhz);
+    if clamped == 0 {
+        buf[0x0C..0x10].copy_from_slice(&PERF_LIMIT_INPUT_TYPE_DISABLED.to_le_bytes());
+        return Some(0);
+    }
+    let freq_khz = clamped.saturating_mul(1_000);
+    buf[0x0C..0x10].copy_from_slice(&PERF_LIMIT_INPUT_TYPE_FREQ.to_le_bytes());
+    buf[0x14..0x18].copy_from_slice(&freq_khz.to_le_bytes());
+    buf[0x18..0x1C].copy_from_slice(&CLK_DOMAIN_GPCCLK.to_le_bytes());
+    Some(freq_khz)
+}
+
+/// Encode the 12-byte `0x2080_206F` locked-clocks reset companion (`client=2, mode=0, flags=0`).
+pub fn encode_gpc_clk_lock_reset(buf: &mut [u8]) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    buf[..12].fill(0);
+    buf[0..4].copy_from_slice(&PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML.to_le_bytes());
+    true
+}
+
+/// Apply or clear a live GPCCLK boost ceiling via `0x2080_E0AF` (plus `0x2080_206F` when clearing).
+/// Returns `(applied_khz, rm_status)`. Requires `scratch.len() >= LARGE_RM_CTRL_SCRATCH_BYTES`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_gpc_clk_max(
+    bar0: &MmioRegion,
+    session: &mut GspSession,
+    client: u32,
+    subdev: u32,
+    max_mhz: u32,
+    scratch: &mut [u8],
+    max_polls: u32,
+) -> (u32, u32) {
+    if scratch.len() < LARGE_RM_CTRL_SCRATCH_BYTES {
+        return (0, 0xFFFF_0001);
+    }
+    let Some(freq_khz) = encode_gpc_clk_max_ceiling(&mut scratch[0x28..], max_mhz) else {
+        return (0, 0xFFFF_0001);
+    };
+    let st = match session.rm_control_large(
+        bar0,
+        client,
+        subdev,
+        NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2,
+        scratch,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+        max_polls,
+    ) {
+        Ok(st) => st,
+        Err(_) => return (0, 0xFFFF_0002),
+    };
+    if st != 0 {
+        return (0, st);
+    }
+    if freq_khz == 0 {
+        let mut reset_p = [0u8; 12];
+        encode_gpc_clk_lock_reset(&mut reset_p);
+        let _ = session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_PERF_LOCKED_CLOCKS_RESET,
+            &mut reset_p,
+            max_polls,
+        );
+    }
+    (freq_khz, 0)
+}
+
 /// Parse the milliwatt power limit returned at `+0x04` by `0x2080_A61F`
 /// (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`, 8 B).
 #[inline]
@@ -1223,5 +1329,28 @@ mod tests {
         let d_hdr = parse_clk_prog_domains(&info_r620_hdr).expect("r620 header+4");
         assert_eq!(d_hdr.gpc.unwrap().max_khz, 1_000_000);
         assert_eq!(d_hdr.mclk.unwrap().max_khz, 3_000_000);
+    }
+
+    #[test]
+    fn gpc_clk_max_ceiling_and_reset_encode_match_nvdriver() {
+        let mut buf = [0xAAu8; PERF_LIMITS_SET_STATUS_V2_BYTES];
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut buf, 1800), Some(1_800_000));
+        assert_eq!(u32::from_le_bytes(buf[0x00..0x04].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[0x08..0x0C].try_into().unwrap()), 0x76);
+        assert_eq!(u32::from_le_bytes(buf[0x0C..0x10].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(buf[0x14..0x18].try_into().unwrap()), 1_800_000);
+        assert_eq!(u32::from_le_bytes(buf[0x18..0x1C].try_into().unwrap()), CLK_DOMAIN_GPCCLK);
+
+        // Clamp bounds and clear (0 -> INPUT_TYPE_DISABLED)
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut buf, 100), Some(210_000));
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut buf, 9999), Some(5_000_000));
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut buf, 0), Some(0));
+        assert_eq!(u32::from_le_bytes(buf[0x0C..0x10].try_into().unwrap()), 0);
+
+        let mut rst = [0xFFu8; 12];
+        assert!(encode_gpc_clk_lock_reset(&mut rst));
+        assert_eq!(u32::from_le_bytes(rst[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(rst[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(rst[8..12].try_into().unwrap()), 0);
     }
 }

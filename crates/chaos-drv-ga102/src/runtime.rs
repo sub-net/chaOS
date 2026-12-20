@@ -34,8 +34,8 @@ use crate::rm_client::{
     schedule_channel_and_get_token, userd_sysmem_reachable,
 };
 use crate::telemetry::{
-    ClkOffsetResult, RusdRegion, apply_clock_offsets, boost_p0_clocks, query_telemetry,
-    set_tgp_power_limit,
+    ClkOffsetResult, RusdRegion, apply_clock_offsets, apply_gpc_clk_max, boost_p0_clocks,
+    query_telemetry, set_tgp_power_limit,
 };
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
@@ -44,7 +44,9 @@ use crate::vaspace::{
 use crate::vram::{Bar0Vram, VramBumpAlloc, align_up};
 
 pub use crate::ce_channel::CE_BOUNCE_BYTES;
-pub use crate::telemetry::{DEFAULT_POWER_LIMIT_MW, GpuTelemetry};
+pub use crate::telemetry::{
+    DEFAULT_POWER_LIMIT_MW, GpuTelemetry, LARGE_RM_CTRL_SCRATCH_BYTES,
+};
 
 /// Base physical VRAM offset for persistent runtime allocations (96 MiB into VRAM).
 pub const RUNTIME_VRAM_BASE: u64 = 0x0600_0000;
@@ -713,6 +715,26 @@ impl AmpereRuntime {
             gpc_offset_mhz,
             mem_eff_offset_mhz,
             probe_only,
+            2_000_000,
+        )
+    }
+
+    /// Apply or clear a live GPCCLK boost ceiling via `0x2080_E0AF` (`0` = unlocked).
+    /// Requires `scratch.len() >= LARGE_RM_CTRL_SCRATCH_BYTES` (`80,944 B`).
+    pub fn apply_gpc_clk_max(
+        &self,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        max_mhz: u32,
+        scratch: &mut [u8],
+    ) -> (u32, u32) {
+        apply_gpc_clk_max(
+            bar0,
+            session,
+            HANDLES.client,
+            HANDLES.subdev,
+            max_mhz,
+            scratch,
             2_000_000,
         )
     }
