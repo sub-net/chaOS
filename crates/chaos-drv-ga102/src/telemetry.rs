@@ -34,20 +34,24 @@ const NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA: u32 = 0x2080_0AFE;
 /// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL` (`16 B`: `polledDataMask: u64 @ 0`, `pollIntervalMs: u32 @ 8`).
 const NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0AFF;
 
-/// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO` (`904 B`) — programmable clock domain VBIOS bounds.
+/// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO` (`904 B` on R580/R615, `908 B` on R620) —
+/// programmable clock domain VBIOS bounds.
 const NV2080_CTRL_CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9029;
 /// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_CONTROL` (`1544 B`) — current programmable clock offsets.
 const NV2080_CTRL_CMD_CLK_DOMAINS_GET_CONTROL: u32 = 0x2080_9030;
 /// `NV2080_CTRL_CMD_CLK_CLK_DOMAINS_SET_CONTROL` (`1544 B`) — apply VBIOS-clamped VF offsets.
 const NV2080_CTRL_CMD_CLK_DOMAINS_SET_CONTROL: u32 = 0x2080_D031;
 const CLK_DOMAINS_GET_INFO_BYTES: usize = 904;
+const CLK_DOMAINS_GET_INFO_BYTES_R620: usize = 908;
 const CLK_DOMAINS_CONTROL_BYTES: usize = 1544;
 const CLK_DOMAINS_HEADER_BYTES: usize = 8;
+const CLK_DOMAINS_HEADER_BYTES_R620_ALT: usize = 12;
 const CLK_DOMAINS_MAX: usize = 32;
 const CLK_DOMAINS_INFO_STRIDE: usize = 28;
 const CLK_DOMAINS_CTRL_STRIDE: usize = 48;
 const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
 const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
+const NV_ERR_INVALID_ARGUMENT: u32 = 0x0000_001F;
 /// `NV00DE_RUSD_POLL_CLOCK (0x01) | PERF (0x02) | POWER (0x08) | THERMAL (0x10) | FAN (0x40)`.
 const RUSD_POLL_MASK: u64 = 0x01 | 0x02 | 0x08 | 0x10 | 0x40;
 /// Stock R620 default RUSD polling interval (`250 ms`, `0xfa`).
@@ -535,9 +539,8 @@ pub struct ClkOffsetResult {
     pub mclk_max_khz: i32,
 }
 
-/// Parse `0x2080_9029` (`GET_INFO`, 904 B) programmable GPCCLK/MCLK VBIOS offset ranges.
-pub fn parse_clk_prog_domains(info: &[u8]) -> Option<ClkProgDomains> {
-    if info.len() < CLK_DOMAINS_GET_INFO_BYTES {
+fn parse_clk_prog_domains_at(info: &[u8], header_bytes: usize) -> Option<ClkProgDomains> {
+    if info.len() < header_bytes + CLK_DOMAINS_MAX * CLK_DOMAINS_INFO_STRIDE {
         return None;
     }
     let obj_mask = u32::from_le_bytes(info[0..4].try_into().ok()?);
@@ -551,11 +554,11 @@ pub fn parse_clk_prog_domains(info: &[u8]) -> Option<ClkProgDomains> {
         if (prog_mask & (1u32 << i)) == 0 {
             continue;
         }
-        let base = CLK_DOMAINS_HEADER_BYTES + i * CLK_DOMAINS_INFO_STRIDE;
+        let base = header_bytes + i * CLK_DOMAINS_INFO_STRIDE;
         let domain = u32::from_le_bytes(info[base + 0x04..base + 0x08].try_into().ok()?);
         let max_khz = u32::from_le_bytes(info[base + 0x10..base + 0x14].try_into().ok()?) as i32;
         let min_khz = u32::from_le_bytes(info[base + 0x14..base + 0x18].try_into().ok()?) as i32;
-        if min_khz <= max_khz {
+        if min_khz <= max_khz && (-5_000_000..=10_000_000).contains(&min_khz) && (-5_000_000..=10_000_000).contains(&max_khz) {
             let bounds = ClkDomainBounds {
                 index: i as u8,
                 min_khz,
@@ -569,6 +572,23 @@ pub fn parse_clk_prog_domains(info: &[u8]) -> Option<ClkProgDomains> {
         }
     }
     Some(out)
+}
+
+/// Parse `0x2080_9029` (`GET_INFO`, `904 B` R580/R615 or `908 B` R620) programmable
+/// GPCCLK/MCLK VBIOS offset ranges.
+pub fn parse_clk_prog_domains(info: &[u8]) -> Option<ClkProgDomains> {
+    let primary = parse_clk_prog_domains_at(info, CLK_DOMAINS_HEADER_BYTES)?;
+    if (primary.gpc.is_some() || primary.mclk.is_some())
+        || info.len() < CLK_DOMAINS_GET_INFO_BYTES_R620
+    {
+        return Some(primary);
+    }
+    if let Some(alt) = parse_clk_prog_domains_at(info, CLK_DOMAINS_HEADER_BYTES_R620_ALT)
+        && (alt.gpc.is_some() || alt.mclk.is_some())
+    {
+        return Some(alt);
+    }
+    Some(primary)
 }
 
 /// Patch a `0x2080_9030` (`GET_CONTROL`, 1544 B) buffer in place for `0x2080_D031`.
@@ -638,13 +658,24 @@ pub(crate) fn apply_clock_offsets(
     probe_only: bool,
     max_polls: u32,
 ) -> ClkOffsetResult {
-    let mut info = [0u8; CLK_DOMAINS_GET_INFO_BYTES];
-    let info_st = match session.rm_control_inout(
+    let mut info = [0u8; CLK_DOMAINS_GET_INFO_BYTES_R620];
+    let primary_len = if matches!(session.msgq.abi, GspAbiVersion::R620) {
+        CLK_DOMAINS_GET_INFO_BYTES_R620
+    } else {
+        CLK_DOMAINS_GET_INFO_BYTES
+    };
+    let fallback_len = if primary_len == CLK_DOMAINS_GET_INFO_BYTES_R620 {
+        CLK_DOMAINS_GET_INFO_BYTES
+    } else {
+        CLK_DOMAINS_GET_INFO_BYTES_R620
+    };
+    let mut info_len = primary_len;
+    let mut info_st = match session.rm_control_inout(
         bar0,
         client,
         subdev,
         NV2080_CTRL_CMD_CLK_DOMAINS_GET_INFO,
-        &mut info,
+        &mut info[..info_len],
         max_polls,
     ) {
         Ok(st) => st,
@@ -655,13 +686,33 @@ pub(crate) fn apply_clock_offsets(
             };
         }
     };
+    if info_st == NV_ERR_INVALID_ARGUMENT {
+        info.fill(0);
+        info_len = fallback_len;
+        info_st = match session.rm_control_inout(
+            bar0,
+            client,
+            subdev,
+            NV2080_CTRL_CMD_CLK_DOMAINS_GET_INFO,
+            &mut info[..info_len],
+            max_polls,
+        ) {
+            Ok(st) => st,
+            Err(_) => {
+                return ClkOffsetResult {
+                    status: 0xFFFF_0001,
+                    ..ClkOffsetResult::default()
+                };
+            }
+        };
+    }
     if info_st != 0 {
         return ClkOffsetResult {
             status: info_st,
             ..ClkOffsetResult::default()
         };
     }
-    let Some(domains) = parse_clk_prog_domains(&info) else {
+    let Some(domains) = parse_clk_prog_domains(&info[..info_len]) else {
         return ClkOffsetResult {
             status: 0xFFFF_0002,
             ..ClkOffsetResult::default()
@@ -1151,5 +1202,26 @@ mod tests {
         assert_eq!((gpc2, mclk2, mask2), (0, 500_000, 3));
         assert_eq!(i32::from_le_bytes(ctrl[0x10..0x14].try_into().unwrap()), 0);
         assert_eq!(i32::from_le_bytes(ctrl[0x40..0x44].try_into().unwrap()), 500_000);
+
+        // R620 908 B reply with 4B trailing field (domains at +0x08) and 4B header field (+0x0C).
+        let mut info_r620_trail = [0u8; CLK_DOMAINS_GET_INFO_BYTES_R620];
+        info_r620_trail[..CLK_DOMAINS_GET_INFO_BYTES].copy_from_slice(&info);
+        let d_trail = parse_clk_prog_domains(&info_r620_trail).expect("r620 trailing");
+        assert_eq!(d_trail.gpc.unwrap().max_khz, 450_000);
+        assert_eq!(d_trail.mclk.unwrap().max_khz, 2_000_000);
+
+        let mut info_r620_hdr = [0u8; CLK_DOMAINS_GET_INFO_BYTES_R620];
+        info_r620_hdr[0..4].copy_from_slice(&0xFFu32.to_le_bytes());
+        info_r620_hdr[4..8].copy_from_slice(&0x03u32.to_le_bytes());
+        // Domain 0 at +0x0C, domain 1 at +0x28
+        info_r620_hdr[0x10..0x14].copy_from_slice(&CLK_DOMAIN_GPCCLK.to_le_bytes());
+        info_r620_hdr[0x1C..0x20].copy_from_slice(&1_000_000u32.to_le_bytes());
+        info_r620_hdr[0x20..0x24].copy_from_slice(&(-1_000_000i32 as u32).to_le_bytes());
+        info_r620_hdr[0x2C..0x30].copy_from_slice(&CLK_DOMAIN_MCLK.to_le_bytes());
+        info_r620_hdr[0x38..0x3C].copy_from_slice(&3_000_000u32.to_le_bytes());
+        info_r620_hdr[0x3C..0x40].copy_from_slice(&(-1_000_000i32 as u32).to_le_bytes());
+        let d_hdr = parse_clk_prog_domains(&info_r620_hdr).expect("r620 header+4");
+        assert_eq!(d_hdr.gpc.unwrap().max_khz, 1_000_000);
+        assert_eq!(d_hdr.mclk.unwrap().max_khz, 3_000_000);
     }
 }
