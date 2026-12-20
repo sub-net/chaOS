@@ -33,7 +33,8 @@ pub use crate::gsp_abi::{
     NV_PGSP_FALCON_HWCFG2, NV_PGSP_FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN_MASK,
     NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS, NV_PGSP_FBIF_CTL,
     NV_PGSP_MSGQ_HEAD_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
-    NV_PRISCV_RISCV_BCR_CTRL, NV_PRISCV_RISCV_BR_RETCODE, NV_PRISCV_RISCV_CPUCTL, PaSize,
+    NV_PRISCV_RISCV_BCR_CTRL, NV_PRISCV_RISCV_BCR_DMACFG, NV_PRISCV_RISCV_BR_RETCODE,
+    NV_PRISCV_RISCV_CPUCTL, PaSize,
     RISCV_BCR_CTRL_RISCV_BRFETCH, libos_id8,
 };
 pub use crate::gsp_session::{GspAsyncEvent, GspSession, decode_async_event};
@@ -346,9 +347,11 @@ pub fn boot_gsp_rm(
         entries[3] = log_region(b"RMARGS", gsp_args_buf.phys(), gsp_args_buf.len() as u64);
     }
 
-    // 5. Stage Radix-3 GSP ELF, RISC-V bootloader, signature, and 256-byte `GspFwWprMeta`.
+    // 5. Stage Radix-3 GSP ELF, RISC-V bootloader, 256B-aligned signature, and 256-byte `GspFwWprMeta`.
     let elf_buf = dma.alloc_copy(fw.gsp_elf_image, PAGE_SIZE)?;
-    let sig_buf = dma.alloc_copy(fw.gsp_signature, PAGE_SIZE)?;
+    let sig_len_aligned = (fw.gsp_signature.len() + 255) & !255;
+    let mut sig_buf = dma.alloc_zeroed(sig_len_aligned.max(256), PAGE_SIZE)?;
+    sig_buf.as_mut_slice()[..fw.gsp_signature.len()].copy_from_slice(fw.gsp_signature);
     let boot_buf = dma.alloc_copy(fw.bootloader.image, PAGE_SIZE)?;
     let radix3_root = dma.build_radix3(elf_buf.phys(), elf_buf.len())?;
 
@@ -367,8 +370,22 @@ pub fn boot_gsp_rm(
     let wpr = unsafe { wpr_meta_buf.as_mut::<GspFwWprMeta>() }.unwrap();
     wpr.bootloader_data_offset = fw.bootloader.data_offset;
     wpr.bootloader_manifest_offset = fw.bootloader.manifest_offset;
-    wpr.set_crashcat_queue(crashcat_buf.phys(), crashcat_buf.len() as u32);
+    // Leave CrashCat (`0xE0..0xEB`, union with elfCode/Data offsets) zeroed on GA102 to match
+    // `nvdriver`'s proven RTX 3090 620.85.02 WPR2 metadata layout.
     fence(Ordering::Release);
+    let _ = writeln!(
+        log_sink,
+        "[gsp]  dma wpr_meta={:#x} libos={:#x} rmargs={:#x} shm={:#x} radix3={:#x} sig={:#x}({}->{}) elf_sz={:#x}",
+        wpr_meta_buf.phys(),
+        libos_buf.phys(),
+        gsp_args_buf.phys(),
+        msgq.shared_buf.phys(),
+        radix3_root,
+        sig_buf.phys(),
+        fw.gsp_signature.len(),
+        sig_buf.len(),
+        elf_buf.len(),
+    );
 
     // 6. Run FWSEC-FRTS on GSP Falcon (tolerate already-active WPR2 by attempting SEC2 recovery).
     {
@@ -456,10 +473,25 @@ pub fn boot_gsp_rm(
     bar0.write32(NV_PGSP_FALCON_OS, 0);
     let cpuctl_post = bar0.read32(NV_PRISCV_RISCV_CPUCTL);
     let br_post = bar0.read32(NV_PRISCV_RISCV_BR_RETCODE);
+    let wpr2_lo_post = ((bar0.read32(gpu::NV_PFB_PRI_MMU_WPR2_ADDR_LO) >> 4) as u64) << 12;
+    let wpr2_hi_post = ((bar0.read32(gpu::NV_PFB_PRI_MMU_WPR2_ADDR_HI) >> 4) as u64) << 12;
+    let hwcfg2_post = bar0.read32(NV_PGSP_FALCON_HWCFG2);
+    let mb0_post = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+    let mb1_post = bar0.read32(NV_PGSP_FALCON_MAILBOX1);
+    let fmccode_lo = bar0.read32(0x0011_1678);
+    let pkcparam_lo = bar0.read32(0x0011_1670);
     let _ = writeln!(
         log_sink,
-        "[gsp]  post-booter_load CPUCTL={:#010x} BR_RETCODE={:#010x}",
-        cpuctl_post, br_post
+        "[gsp]  post-booter_load CPUCTL={:#010x} BR_RETCODE={:#010x} WPR2={:#x}..{:#x} HWCFG2={:#010x} MB0={:#x} MB1={:#x} FMCCODE={:#x} PKCPARAM={:#x}",
+        cpuctl_post,
+        br_post,
+        wpr2_lo_post,
+        wpr2_hi_post,
+        hwcfg2_post,
+        mb0_post,
+        mb1_post,
+        fmccode_lo,
+        pkcparam_lo,
     );
 
     // 8. Complete GSP-RM initialization handshake (R620 GMCAPI or R580 legacy RPC).
@@ -479,11 +511,20 @@ pub fn boot_gsp_rm(
         }
         if !linked {
             let gsp_rv = 0x0011_1000usize;
+            let wpr2_lo_now = ((bar0.read32(gpu::NV_PFB_PRI_MMU_WPR2_ADDR_LO) >> 4) as u64) << 12;
+            let wpr2_hi_now = ((bar0.read32(gpu::NV_PFB_PRI_MMU_WPR2_ADDR_HI) >> 4) as u64) << 12;
             let _ = writeln!(
                 log_sink,
-                "[gsp]  riscv diag CPUCTL={:#x} HALT={} RPC={:#x} PRIV_ERR={:#x} HUB_ERR={:#x} TRACEPC={:#x} BCR={:#x}",
+                "[gsp]  riscv diag CPUCTL={:#x} HALT={} HWCFG2={:#x} SCTL={:#x} DBG={:#x} EXCI={:#x} DMACFG={:#x} WPR2={:#x}..{:#x} RPC={:#x} PRIV_ERR={:#x} HUB_ERR={:#x} TRACEPC={:#x} BCR={:#x}",
                 bar0.read32(gsp_rv + 0x388),
                 (bar0.read32(gsp_rv + 0x388) >> 4) & 1,
+                bar0.read32(NV_PGSP_FALCON_HWCFG2),
+                bar0.read32(0x0011_0240),
+                bar0.read32(0x0011_00F0),
+                bar0.read32(0x0011_00D0),
+                bar0.read32(NV_PRISCV_RISCV_BCR_DMACFG),
+                wpr2_lo_now,
+                wpr2_hi_now,
                 bar0.read32(gsp_rv + 0x3EC),
                 bar0.read32(gsp_rv + 0x500),
                 bar0.read32(gsp_rv + 0x510),

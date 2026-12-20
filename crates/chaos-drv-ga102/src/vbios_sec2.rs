@@ -808,9 +808,16 @@ fn falcon_dma_load(
     size: u32,
     secure: bool,
 ) -> Result<(), Sec2BootError> {
-    let base_addr = dma_phys >> 8;
-    bar0.write32(base + FLCN_DMATRFBASE, base_addr as u32);
-    bar0.write32(base + FLCN_DMATRFBASE1, (base_addr >> 32) as u32);
+    // Match `nvdriver` `flcn_dma_wr` 1:1: for DMEM, rebase `DMATRFBASE` by `img_off` so
+    // `DMATRFFBOFFS` starts at 0; for IMEM, keep `DMATRFFBOFFS = img_off + off` so hardware
+    // IMEM tags match `boot_addr >> 8`.
+    let (addr, fb_start) = if is_imem {
+        (dma_phys, img_off)
+    } else {
+        (dma_phys.wrapping_add(img_off as u64), 0u32)
+    };
+    bar0.write32(base + FLCN_DMATRFBASE, (addr >> 8) as u32);
+    bar0.write32(base + FLCN_DMATRFBASE1, ((addr >> 40) as u32) & 0x1FF);
 
     let mut cmd = 6u32 << 8; // 256-byte transfer size
     if is_imem {
@@ -823,7 +830,7 @@ fn falcon_dma_load(
     let mut off = 0u32;
     while off < size {
         bar0.write32(base + FLCN_DMATRFMOFFS, dst_base + off);
-        bar0.write32(base + FLCN_DMATRFFBOFFS, img_off + off);
+        bar0.write32(base + FLCN_DMATRFFBOFFS, fb_start + off);
         bar0.write32(base + FLCN_DMATRFCMD, cmd);
         let mut done = false;
         for _ in 0..200_000 {
