@@ -604,6 +604,36 @@ pub fn parse_clk_prog_domains(info: &[u8]) -> Option<ClkProgDomains> {
     Some(primary)
 }
 
+/// Read currently active `(gpc_khz, mclk_khz, active_mask)` offsets from a `0x2080_9030`
+/// (`GET_CONTROL`, 1544 B) reply buffer without mutating it.
+pub fn read_clk_domain_offsets(domains: &ClkProgDomains, control: &[u8]) -> (i32, i32, u32) {
+    if control.len() < CLK_DOMAINS_CONTROL_BYTES {
+        return (0, 0, 0);
+    }
+    let obj_mask = u32::from_le_bytes(control[0..4].try_into().unwrap());
+    let prog_mask = u32::from_le_bytes(control[4..8].try_into().unwrap()) & obj_mask;
+    let mut gpc_khz = 0i32;
+    let mut mclk_khz = 0i32;
+    let mut mask = 0u32;
+    if let Some(gpc) = domains.gpc {
+        let idx = usize::from(gpc.index);
+        if idx < CLK_DOMAINS_MAX && (prog_mask & (1u32 << idx)) != 0 {
+            let off = CLK_DOMAINS_HEADER_BYTES + idx * CLK_DOMAINS_CTRL_STRIDE + 0x08;
+            gpc_khz = i32::from_le_bytes(control[off..off + 4].try_into().unwrap());
+            mask |= 1;
+        }
+    }
+    if let Some(mclk) = domains.mclk {
+        let idx = usize::from(mclk.index);
+        if idx < CLK_DOMAINS_MAX && (prog_mask & (1u32 << idx)) != 0 {
+            let off = CLK_DOMAINS_HEADER_BYTES + idx * CLK_DOMAINS_CTRL_STRIDE + 0x08;
+            mclk_khz = i32::from_le_bytes(control[off..off + 4].try_into().unwrap());
+            mask |= 2;
+        }
+    }
+    (gpc_khz, mclk_khz, mask)
+}
+
 /// Patch a `0x2080_9030` (`GET_CONTROL`, 1544 B) buffer in place for `0x2080_D031`.
 ///
 /// - `gpc_offset_mhz`: core offset in MHz (`1 MHz = 1000 kHz`).
@@ -741,9 +771,6 @@ pub(crate) fn apply_clock_offsets(
         mclk_min_khz: domains.mclk.map_or(0, |d| d.min_khz),
         mclk_max_khz: domains.mclk.map_or(0, |d| d.max_khz),
     };
-    if probe_only {
-        return res;
-    }
 
     let mut ctrl = [0u8; CLK_DOMAINS_CONTROL_BYTES];
     ctrl[4..8].copy_from_slice(&domains.prog_mask.to_le_bytes());
@@ -757,12 +784,26 @@ pub(crate) fn apply_clock_offsets(
     ) {
         Ok(st) => st,
         Err(_) => {
+            if probe_only {
+                return res;
+            }
             res.status = 0xFFFF_0003;
             return res;
         }
     };
     if get_st != 0 {
+        if probe_only {
+            return res;
+        }
         res.status = get_st;
+        return res;
+    }
+
+    if probe_only {
+        let (gpc_khz, mclk_khz, mask) = read_clk_domain_offsets(&domains, &ctrl);
+        res.gpc_applied_khz = gpc_khz;
+        res.mclk_applied_khz = mclk_khz;
+        res.patched_mask = mask;
         return res;
     }
 
@@ -1306,6 +1347,7 @@ mod tests {
         // Requesting +1000 MHz effective MCLK maps to +500_000 kHz real; 0 resets GPCCLK to stock.
         let (gpc2, mclk2, mask2) = patch_clk_domain_offsets(&domains, &mut ctrl, 0, 1000);
         assert_eq!((gpc2, mclk2, mask2), (0, 500_000, 3));
+        assert_eq!(read_clk_domain_offsets(&domains, &ctrl), (0, 500_000, 3));
         assert_eq!(i32::from_le_bytes(ctrl[0x10..0x14].try_into().unwrap()), 0);
         assert_eq!(i32::from_le_bytes(ctrl[0x40..0x44].try_into().unwrap()), 500_000);
 
