@@ -35,7 +35,7 @@ use crate::rm_client::{
 };
 use crate::telemetry::{
     ClkOffsetResult, RusdRegion, apply_clock_offsets, boost_p0_clocks, query_telemetry,
-    set_tgp_power_limit,
+    set_tgp_power_limit, set_tgp_power_limit_mw,
 };
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
@@ -764,6 +764,31 @@ impl BlackwellRuntime {
             self.vram_used_mib(),
             self.rusd.as_ref(),
         )
+    }
+
+    /// Update the live Total GPU Power (TGP) cap via GSP-RM PMGR policy control and verify
+    /// read-back. Clamped to `[150 W, 600 W]` and VBIOS hardware limits.
+    pub fn set_power_limit_mw(
+        &mut self,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        target_mw: u32,
+        log_sink: &mut impl Write,
+    ) -> u32 {
+        let effective = set_tgp_power_limit_mw(
+            bar0,
+            session,
+            HANDLES.client,
+            HANDLES.subdev,
+            target_mw,
+            false,
+            2_000_000,
+            log_sink,
+        );
+        if effective > 0 {
+            self.power_limit_mw = effective;
+        }
+        effective
     }
 
     /// Query VBIOS VF offset bounds (`0x2080_9029`) and optionally apply VBIOS-clamped
