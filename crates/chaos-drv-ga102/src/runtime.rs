@@ -143,6 +143,7 @@ pub struct AmpereRuntime {
     chain_active: bool,
     chain_prev_slot: Option<usize>,
     wave_open: bool,
+    qmd_cbuf0_prefetch: bool,
 
     // Async Copy Engine channel (AMPERE_DMA_COPY_B 0xC7B5)
     ce: CeChannel,
@@ -459,6 +460,7 @@ impl AmpereRuntime {
             chain_active: false,
             chain_prev_slot: None,
             wave_open: false,
+            qmd_cbuf0_prefetch: false,
             ce,
         };
 
@@ -995,6 +997,9 @@ impl AmpereRuntime {
             qmd.set_barrier_count(barriers);
         }
         qmd.set_cbuf(0, va_cb0, CB0_STRIDE as u32);
+        if self.qmd_cbuf0_prefetch {
+            qmd.set_cbuf_prefetch_post(0, true);
+        }
 
         let qmd_dst = &mut self.qmd_ring.as_mut_slice()[qmd_off..qmd_off + 256];
         for (i, &w) in qmd.as_words().iter().enumerate() {
@@ -1055,9 +1060,11 @@ impl AmpereRuntime {
         Ok(slot)
     }
 
-    /// API compatibility hook with `BlackwellRuntime` (no-op on Ampere QMD v3.0).
+    /// Configure Ampere QMD v3.0 scheduling hints (`CONSTANT_BUFFER_PREFETCH_POST(0)`).
     #[inline]
-    pub fn set_qmd_tuning(&mut self, _task_chasing: bool, _cbuf0_prefetch: bool) {}
+    pub fn set_qmd_tuning(&mut self, _task_chasing: bool, cbuf0_prefetch: bool) {
+        self.qmd_cbuf0_prefetch = cbuf0_prefetch;
+    }
 
     /// Enable pre-launch instruction-cache prefetch (`PROGRAM_PREFETCH`) on QMD v3.0.
     #[inline]

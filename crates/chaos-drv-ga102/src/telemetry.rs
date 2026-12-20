@@ -376,7 +376,7 @@ impl RusdRegion {
 /// Default Total GPU Power (TGP) cap in milliwatts (450 W) enforced after GSP-RM
 /// boot to keep dual-GPU servers inside PSU/12VHPWR transient budgets under
 /// continuous Tensor Core prefill load.
-pub const DEFAULT_POWER_LIMIT_MW: u32 = 350_000;
+pub const DEFAULT_POWER_LIMIT_MW: u32 = 420_000;
 
 /// Live Ring-0 GB202 hardware telemetry snapshot queried via GSP-RM.
 #[derive(Debug, Clone, Copy)]

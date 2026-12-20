@@ -234,6 +234,15 @@ impl QmdV3 {
         self.set_const_buf(slot, gpu_va, size_bytes, true);
     }
 
+    /// Enable `NVC7C0_QMDV03_00_CONSTANT_BUFFER_PREFETCH_POST(slot)` (`MW(1073 + slot * 64)`)
+    /// so SKED prefetches `c[slot]` into L2 for chained dependent QMDs.
+    #[inline]
+    pub fn set_cbuf_prefetch_post(&mut self, slot: usize, enable: bool) {
+        debug_assert!(slot < 8);
+        let bit = 1073 + slot * 64;
+        self.set_bits(bit, bit, u32::from(enable));
+    }
+
     /// Patch `DEPENDENT_QMD0` directly into a 256-byte little-endian serialized QMD v3.0.
     pub fn patch_dependent_qmd0_bytes(qmd_bytes: &mut [u8], next_qmd_va: u64, prefetch: bool) {
         debug_assert!(qmd_bytes.len() >= 256 && (next_qmd_va & 0xFF) == 0);
@@ -278,6 +287,7 @@ mod tests {
     fn qmd_v3_encodes_version_grid_cb0_and_chain() {
         let mut q = QmdV3::new_cta(0x1_0000_2000, [108, 2, 1], [256, 1, 1], 96, 32 * 1024);
         q.set_const_buf(0, 0x1_0000_4000, 0x400, true);
+        q.set_cbuf_prefetch_post(0, true);
         q.set_dependent_qmd0(0x00_2000_0100, DEPENDENT_QMD_ACTION_SCHEDULE, true);
         q.set_release0(0x00_3000_0000, 0xDEAD_BEEF_1234_5678, false, true);
 
@@ -290,6 +300,7 @@ mod tests {
         assert_eq!(q.get_bits(648, 656), 96);
         assert_eq!(q.get_bits(1656, 1663), SASS_VERSION_SM86);
         assert_eq!(q.get_bits(640, 640), 1); // CB0 valid
+        assert_eq!(q.get_bits(1073, 1073), 1); // CB0 prefetch post
         assert_eq!(q.get_bits(480, 511), 0x0020_0001); // dependent QMD0 >> 8
         assert_eq!(q.get_bits(512, 512), 1);
         assert_eq!(q.get_bits(823, 823), 1); // release0 enable
