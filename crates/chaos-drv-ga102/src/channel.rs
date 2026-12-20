@@ -1,5 +1,5 @@
 //! Ampere (`GA102`) GPFIFO entries, Copy Engine (`0xC7B5`) / Host (`0xC56F`)
-//! pushbuffer encoders, and `AMPERE_USERMODE_A` (`0xC661`) BAR0 doorbell helper.
+//! pushbuffer encoders, and `TURING_USERMODE_A` (`0xC461`) BAR0 doorbell helper.
 //!
 //! Ported from MIT-licensed `nvdriver` (Copyright (c) 2026 QuixiAI / Eric Hartford).
 
@@ -62,7 +62,7 @@ pub const COMPUTE_SET_SHADER_LOCAL_MEMORY_WINDOW_B: u32 = 0x07B4;
 /// `NVC7C0_SEND_SIGNALING_PCAS2_B_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE`.
 pub const COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE: u32 = 0x3;
 
-/// Usermode BAR0 register offsets relative to `NV_USERMODE_BAR0_BASE` (`0x0081_0000` on GA102).
+/// Usermode BAR0 register offsets relative to `NV_USERMODE_BAR0_BASE` (`0x00BB_0000` on GA102).
 pub const NV_USERMODE_TIME_0: usize = 0x80;
 pub const NV_USERMODE_TIME_1: usize = 0x84;
 pub const NV_USERMODE_NOTIFY_CHANNEL_PENDING: usize = 0x90;
@@ -280,13 +280,13 @@ impl<const N: usize> PushBuffer<N> {
 }
 
 /// Compute the 32-bit Ampere (`GA102`) doorbell token written to
-/// `NV_USERMODE_NOTIFY_CHANNEL_PENDING` (`BAR0 + 0x0081_0090`).
+/// `NV_USERMODE_NOTIFY_CHANNEL_PENDING` (`BAR0 + 0x00BB_0090`).
 #[inline]
 pub const fn work_submit_token(runlist_id: u16, chid: u16) -> u32 {
     ((runlist_id as u32) << 16) | ((chid as u32) & 0x0FFF)
 }
 
-/// Read the GPU monotonic nanosecond timer (`PTIMER`) from `BAR0 + 0x0081_0080/84`
+/// Read the GPU monotonic nanosecond timer (`PTIMER`) from `BAR0 + 0x00BB_0080/84`
 /// with wrap-safe hi/lo/hi sampling.
 #[inline]
 pub fn read_gpu_time_ns(bar0: &MmioRegion) -> u64 {
@@ -301,7 +301,7 @@ pub fn read_gpu_time_ns(bar0: &MmioRegion) -> u64 {
     }
 }
 
-/// Ring the `AMPERE_USERMODE_A` channel doorbell after updating `USERD.GP_PUT`.
+/// Ring the `TURING_USERMODE_A` channel doorbell (`BAR0 + 0x00BB_0090`) after updating `USERD.GP_PUT`.
 #[inline]
 pub fn ring_channel_doorbell(bar0: &MmioRegion, token: u32) {
     fence(Ordering::Release);
@@ -348,5 +348,11 @@ mod tests {
         assert!(cpb.push_compute_shader_windows(0x4_0000_0000, 0x8_0000_0000));
         assert!(cpb.push_compute_send_pcas(0x2_0005_0000));
         assert_eq!(cpb.as_slice()[1], 0xC7C0);
+        assert_eq!(NV_USERMODE_BAR0_BASE + NV_USERMODE_TIME_0, 0x00BB_0080);
+        assert_eq!(NV_USERMODE_BAR0_BASE + NV_USERMODE_TIME_1, 0x00BB_0084);
+        assert_eq!(
+            NV_USERMODE_BAR0_BASE + NV_USERMODE_NOTIFY_CHANNEL_PENDING,
+            0x00BB_0090
+        );
     }
 }

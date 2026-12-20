@@ -104,6 +104,14 @@ impl CeChannel {
         self.wait_ce_seq(target)
     }
 
+    pub(crate) fn read_gp_get_put(&self, bar0: &MmioRegion) -> (u32, u32) {
+        self.userd.read_gp_get_put(bar0)
+    }
+
+    pub(crate) fn userd_is_sysmem(&self) -> bool {
+        self.userd.is_sysmem()
+    }
+
     /// Bind `AMPERE_DMA_COPY_B` (`0xC7B5`) on `SUBCH_COPY_ENGINE`.
     pub(crate) fn bind_object(
         &mut self,

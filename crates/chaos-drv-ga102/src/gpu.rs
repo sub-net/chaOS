@@ -27,8 +27,9 @@ pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: usize = 0x001F_A828;
 pub const NV_PGSP_BASE: usize = 0x0011_0000;
 /// SEC2 Falcon BAR0 base on GA102 (runs `booter_load` / `booter_unload`).
 pub const NV_PSEC_BASE: usize = 0x0084_0000;
-/// BAR0 usermode doorbell aperture (`AMPERE_USERMODE_A`, 64 KiB).
-pub const NV_USERMODE_BAR0_BASE: usize = 0x0081_0000;
+/// BAR0 usermode doorbell aperture (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + 0x3_0000`
+/// = `0x00B8_0000 + 0x0003_0000 = 0x00BB_0000`, `TURING_USERMODE_A` `0xC461`, 64 KiB).
+pub const NV_USERMODE_BAR0_BASE: usize = 0x00BB_0000;
 pub const NV_USERMODE_BAR0_SIZE: usize = 0x0001_0000;
 
 /// NVIDIA Ampere (`GA102`) & core RM hardware class IDs.
@@ -46,7 +47,7 @@ pub mod classes {
     pub const FERMI_VASPACE_A: u32 = 0x90F1;
     pub const KEPLER_CHANNEL_GROUP_A: u32 = 0xA06C;
     pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xC56F;
-    pub const AMPERE_USERMODE_A: u32 = 0xC661;
+    pub const TURING_USERMODE_A: u32 = 0xC461;
     pub const AMPERE_B: u32 = 0xC797;
     pub const AMPERE_DMA_COPY_B: u32 = 0xC7B5;
     pub const AMPERE_COMPUTE_B: u32 = 0xC7C0;

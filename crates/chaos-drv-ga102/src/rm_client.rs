@@ -554,6 +554,7 @@ impl UserdBacking {
                 let vram = Bar0Vram::new(bar0);
                 fence(Ordering::Release);
                 vram.wr32(*vram_pa + rm::USERD_GP_PUT_OFFSET, gp_put);
+                let _ = vram.rd32(*vram_pa + rm::USERD_GP_PUT_OFFSET);
                 vram.fb_flush().map_err(ExecError::from)
             }
         }

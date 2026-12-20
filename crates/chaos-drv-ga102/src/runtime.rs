@@ -39,7 +39,7 @@ use crate::telemetry::{
 };
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
-    map_bar1_doorbell_at_zero, map_range_2m, map_range_4k,
+    map_range_2m, map_range_4k,
 };
 use crate::vram::{Bar0Vram, VramBumpAlloc, align_up};
 
@@ -161,7 +161,7 @@ impl AmpereRuntime {
         log_sink: &mut impl Write,
     ) -> Result<Self, ExecError> {
         const MAX_POLLS: u32 = 50_000_000;
-        let info = session.static_info.ok_or(ExecError::MissingStaticInfo)?;
+        let _info = session.static_info.ok_or(ExecError::MissingStaticInfo)?;
 
         // Leave 512 MiB below top of VRAM for GSP-RM WPR2 + FRTS + VGA carveout.
         let usable_end = vram_total_bytes.saturating_sub(512 * 1024 * 1024);
@@ -178,12 +178,8 @@ impl AmpereRuntime {
             discover_copy_engine_runlist(bar0, session, ce_stub_mask, MAX_POLLS)?;
         let fmb_size = query_fmb_size(bar0, session, MAX_POLLS)?;
 
-        let bar1_doorbell_mapped = if bar1.is_some() && info.bar1_pde != 0 {
-            map_bar1_doorbell_at_zero(bar0, &vram, &mut valloc, info.bar1_pde)?;
-            true
-        } else {
-            false
-        };
+        // Pre-Hopper (GA102 / MMU V2) doorbells live only in BAR0 (`0x00BB_0090`), never BAR1 SMSKED.
+        let bar1_doorbell_mapped = false;
 
         // 2. Capture GR0 golden context (`AMPERE_B` 0xC797), reclaiming temporary golden VRAM.
         let globals = {
@@ -269,6 +265,10 @@ impl AmpereRuntime {
         map_range_4k(&vram, &mut valloc, pd3, VA_CE_SEM, ce_sem.phys(), PAGE_SIZE as u64, false, false, false)?;
         map_range_2m(&vram, &mut valloc, pd3, VA_CE_BOUNCE_0, ce_bounce_0.phys(), CE_BOUNCE_BYTES as u64, false, false, false)?;
         map_range_2m(&vram, &mut valloc, pd3, VA_CE_BOUNCE_1, ce_bounce_1.phys(), CE_BOUNCE_BYTES as u64, false, false, false)?;
+        vram.fb_flush()?;
+        if !mmu_v2::invalidate_tlb(bar0, pd3, false, 100_000) {
+            return Err(ExecError::TlbInvalidateTimeout);
+        }
 
         // 5. Create GR0 TSG + Channel (`0xC56F`) + Promote Context + Compute (`0xC7C0`).
         let gr_tsg_params = TsgAllocParams {
@@ -485,7 +485,7 @@ impl AmpereRuntime {
         );
 
         // 8. Bind objects once on each persistent channel (`SET_OBJECT` + SMEM/LMEM windows).
-        rt.init_channel_state(bar0, bar1)?;
+        rt.init_channel_state(bar0, bar1, guard.session(), log_sink)?;
         guard.disarm();
 
         let _ = writeln!(
@@ -506,8 +506,24 @@ impl AmpereRuntime {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
+        session: &mut GspSession,
+        log_sink: &mut impl Write,
     ) -> Result<(), ExecError> {
-        self.ce.bind_object(bar0, bar1)?;
+        if let Err(e) = self.ce.bind_object(bar0, bar1) {
+            let (gp_get, gp_put) = self.ce.read_gp_get_put(bar0);
+            let _ = writeln!(
+                log_sink,
+                "[rt]   init CE bind_object failed: {:?} (rl={} tok={:#010x} gp={}/{} sys={})",
+                e,
+                self.ce.runlist,
+                self.ce.token,
+                gp_get,
+                gp_put,
+                self.ce.userd_is_sysmem()
+            );
+            session.log_rm.drain_to(log_sink);
+            return Err(e);
+        }
 
         self.begin_compute_batch();
         let mut init_pb = PushBuffer::<16>::new();
@@ -519,7 +535,21 @@ impl AmpereRuntime {
         for &w in init_pb.as_slice() {
             self.push_gr_word(w)?;
         }
-        let _ = self.submit_compute_batch_and_wait(bar0, bar1, 50_000_000)?;
+        if let Err(e) = self.submit_compute_batch_and_wait(bar0, bar1, 50_000_000) {
+            let (gp_get, gp_put) = self.gr_userd.read_gp_get_put(bar0);
+            let _ = writeln!(
+                log_sink,
+                "[rt]   init GR0 SET_OBJECT failed: {:?} (rl={} tok={:#010x} gp={}/{} sys={})",
+                e,
+                self.gr_runlist,
+                self.gr_token,
+                gp_get,
+                gp_put,
+                self.gr_userd.is_sysmem()
+            );
+            session.log_rm.drain_to(log_sink);
+            return Err(e);
+        }
         self.begin_compute_batch();
         Ok(())
     }
