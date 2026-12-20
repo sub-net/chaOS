@@ -8,16 +8,16 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 
 ### Appliances & GPU Modules
 
-- [chaOS-sn-mc-blackwell](https://github.com/sub-net/chaOS-sn-mc-blackwell) — Ring-0 LLM and vision engine for NVIDIA Blackwell (`GB202`, RTX 5090 / RTX PRO 6000), no CUDA.
+- [chaOS-sn-mc-blackwell](https://git.exil.es/chaos/chaOS-sn-mc-blackwell) — Ring-0 LLM and vision engine for NVIDIA Blackwell (`GB202`, RTX 5090 / RTX PRO 6000), no CUDA.
 - [chaOS-sn-mc-ampere](https://git.exil.es/chaos/chaOS-sn-mc-ampere) — Ring-0 LLM engine for NVIDIA Ampere (`GA102`, RTX 3080 / RTX 3090), no CUDA.
-- [chaOS-sn-mc-battlemage](https://github.com/sub-net/chaOS-sn-mc-battlemage) — Ring-0 GPU module for Intel Arc Pro B70 / Battlemage (`BMG-G31` / Xe2-HPG) on Proxmox VE.
-- [chaOS-kv](https://github.com/sub-net/chaOS-kv) — Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent KV store.
-- [chaOS-anubis](https://github.com/sub-net/chaOS-anubis) — Ring-0 PVH unikernel anti-bot proof-of-work gate with HAProxy SPOE v2.0 and raw L2 replay.
+- [chaOS-sn-mc-battlemage](https://git.exil.es/chaos/chaOS-sn-mc-battlemage) — Ring-0 GPU module for Intel Arc Pro B70 / Battlemage (`BMG-G31` / Xe2-HPG) on Proxmox VE.
+- [chaOS-kv](https://git.exil.es/chaos/chaOS-kv) — Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent KV store.
+- [chaOS-anubis](https://git.exil.es/chaos/chaOS-anubis) — Ring-0 PVH unikernel anti-bot proof-of-work gate with HAProxy SPOE v2.0 and raw L2 replay.
 
 ### Benchmarks & Deployment
 
-- [chaos-llm-bench](https://github.com/sub-net/chaos-llm-bench) — Zero-dependency OpenAI-compatible LLM benchmark, `tok/s/W` power telemetry, and parity kit.
-- [chaOS-ansible-snippets](https://github.com/sub-net/chaOS-ansible-snippets) — MIT Ansible snippets for IPv6 UEFI HTTP/PXE boot, Proxmox VFIO, NVDIMM, and `ivshmem-plain`.
+- [chaos-llm-bench](https://git.exil.es/chaos/chaos-llm-bench) — Zero-dependency OpenAI-compatible LLM benchmark, `tok/s/W` power telemetry, and parity kit.
+- [chaOS-ansible-snippets](https://git.exil.es/chaos/chaOS-ansible-snippets) — MIT Ansible snippets for IPv6 UEFI HTTP/PXE boot, Proxmox VFIO, NVDIMM, and `ivshmem-plain`.
 
 ## Feature Flags
 
@@ -49,7 +49,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 
 ```toml
 [dependencies]
-chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "alloc", "time", "rng", "idt", "virtio-pmem", "ipv6"] }
+chaos = { git = "https://git.exil.es/chaos/chaOS", default-features = false, features = ["serial", "acpi", "alloc", "time", "rng", "idt", "virtio-pmem", "ipv6"] }
 ```
 
 ```rust
