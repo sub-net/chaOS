@@ -8,9 +8,21 @@
 //! - Depth 3: `PDE0` (VA bits `28:21`, `256` dual entries x `16 B`: low 8 B = BIG 64K / 2M PTE, high 8 B = SMALL 4K)
 //! - Depth 4: `PTE_4K` (VA bits `20:12`, `512` entries x `8 B`)
 
+use chaos_pci::MmioRegion;
+
 pub const PAGE_4K: u64 = 0x1000;
 pub const PAGE_64K: u64 = 0x1_0000;
 pub const PAGE_2M: u64 = 0x20_0000;
+
+/// Ampere MMU V2 PTE kind codes (`NV_MMU_PTE_KIND_*`).
+pub const PTE_KIND_PITCH: u32 = 0x00;
+pub const PTE_KIND_GENERIC_MEMORY: u32 = 0x06;
+pub const PTE_KIND_SMSKED_MESSAGE: u32 = 0x07;
+
+/// Turing/Ampere VF MMU TLB invalidate registers (`kgmmuCommitTlbInvalidate_TU102`).
+pub const NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB: usize = 0x00B8_30A0;
+pub const NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_UPPER_PDB: usize = 0x00B8_30A4;
+pub const NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE: usize = 0x00B8_30B0;
 
 /// PDE / Dual-PDE aperture bits (`[2:1]` for PDE3/PDE2/PDE1/PDE0-BIG, `[66:65]` for PDE0-SMALL).
 pub const PDE_APERTURE_INVALID: u64 = 0 << 1;
@@ -109,6 +121,62 @@ pub const fn encode_pte(
     let addr_field = (phys >> 12) << ADDR_SHIFT;
     let kind_field = (kind as u64) << 56;
     PTE_VALID_TRUE | ap | vol | ro | addr_field | kind_field
+}
+
+/// Encode an 8-byte V2 leaf PTE (`4 KiB`, `64 KiB`, or `2 MiB` inside `PDE0[0]`)
+/// matching GSP-RM's privilege and read-only bits.
+#[inline]
+pub const fn make_rm_pte(
+    phys: u64,
+    is_sysmem: bool,
+    kind: u8,
+    priv_only: bool,
+    read_only: bool,
+) -> u64 {
+    let ap = if is_sysmem {
+        PTE_APERTURE_SYS_MEM_COH
+    } else {
+        PTE_APERTURE_VID_MEM
+    };
+    let vol = if is_sysmem { PTE_VOL_TRUE } else { 0 };
+    let priv_bit = if priv_only { PTE_PRIVILEGE_TRUE } else { 0 };
+    let ro = if read_only { PTE_READ_ONLY_TRUE } else { 0 };
+    let addr_field = (phys >> 12) << ADDR_SHIFT;
+    let kind_field = (kind as u64) << 56;
+    PTE_VALID_TRUE | ap | vol | priv_bit | ro | addr_field | kind_field
+}
+
+/// Issue a VF MMU TLB invalidation for `pdb_phys` (`0` = all PDBs) and wait for hardware completion.
+pub fn invalidate_tlb(bar0: &MmioRegion, pdb_phys: u64, is_sysmem: bool, max_polls: u32) -> bool {
+    let wait_idle = || {
+        for _ in 0..max_polls {
+            let v = bar0.read32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE);
+            if v == 0xFFFF_FFFF && crate::gpu::bar0_bus_lost(bar0) {
+                return false;
+            }
+            if (v & (1 << 31)) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    };
+    if !wait_idle() {
+        return false;
+    }
+    if pdb_phys != 0 {
+        let ap_bit = if is_sysmem { 1u32 << 1 } else { 0 };
+        let pdb_lo = (((pdb_phys >> 12) as u32) << 4) | ap_bit;
+        let pdb_hi = ((pdb_phys >> 40) & 0x000F_FFFF) as u32;
+        bar0.write32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB, pdb_lo);
+        bar0.write32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_UPPER_PDB, pdb_hi);
+    }
+    let mut trigger = (1u32 << 31) | 1; // TRIGGER | ALL_VA
+    if pdb_phys == 0 {
+        trigger |= 1 << 1; // ALL_PDB
+    }
+    bar0.write32(NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE, trigger);
+    wait_idle()
 }
 
 #[cfg(test)]

@@ -210,6 +210,60 @@ impl QmdV3 {
         self.set_bits(1641, 1649, chunks_256b);
     }
 
+    /// Use VRAM-only L2 membar (`CWD_MEMBAR_L1_MEMBAR`) instead of PCIe sysmembar.
+    #[inline]
+    pub fn set_membar_vram_only(&mut self) {
+        self.set_bits(368, 369, CWD_MEMBAR_L1_MEMBAR);
+    }
+
+    /// Keep the SM constant cache warm across consecutive kernels in the same slice.
+    #[inline]
+    pub fn set_keep_const_cache(&mut self) {
+        self.set_bits(191, 191, 0);
+    }
+
+    /// Set `NVC7C0_QMDV03_00_BARRIER_COUNT` (`MW(767:763)`).
+    #[inline]
+    pub fn set_barrier_count(&mut self, barriers: u8) {
+        self.set_bits(763, 767, (barriers.min(16)) as u32);
+    }
+
+    /// Bind constant buffer slot `slot` (`0..=7`) with invalidation enabled.
+    #[inline]
+    pub fn set_cbuf(&mut self, slot: usize, gpu_va: u64, size_bytes: u32) {
+        self.set_const_buf(slot, gpu_va, size_bytes, true);
+    }
+
+    /// Patch `DEPENDENT_QMD0` directly into a 256-byte little-endian serialized QMD v3.0.
+    pub fn patch_dependent_qmd0_bytes(qmd_bytes: &mut [u8], next_qmd_va: u64, prefetch: bool) {
+        debug_assert!(qmd_bytes.len() >= 256 && (next_qmd_va & 0xFF) == 0);
+        // Word 15 (bits 511:480): DEPENDENT_QMD0_POINTER = next_qmd_va >> 8
+        let ptr_word = (next_qmd_va >> 8) as u32;
+        qmd_bytes[60..64].copy_from_slice(&ptr_word.to_le_bytes());
+        // Word 16 (bits 543:512): bit 0 = ENABLE, bits 3:1 = ACTION (3 = INVALIDATE_COPY_SCHEDULE), bit 4 = PREFETCH
+        let mut w16 = u32::from_le_bytes(qmd_bytes[64..68].try_into().unwrap());
+        w16 &= !0x1F;
+        w16 |= 1
+            | (DEPENDENT_QMD_ACTION_INVALIDATE_COPY_SCHEDULE << 1)
+            | (u32::from(prefetch) << 4);
+        qmd_bytes[64..68].copy_from_slice(&w16.to_le_bytes());
+    }
+
+    /// Patch `PROGRAM_PREFETCH` directly into a 256-byte little-endian serialized QMD v3.0.
+    pub fn patch_program_prefetch_bytes(qmd_bytes: &mut [u8], program_va: u64, size_bytes: u32) {
+        debug_assert!(qmd_bytes.len() >= 256 && (program_va & 0xFF) == 0);
+        let shifted = program_va >> 8;
+        // Word 8 (bits 287:256): PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED
+        qmd_bytes[32..36].copy_from_slice(&(shifted as u32).to_le_bytes());
+        // Word 51 (bits 1663:1632): bits [8:0] = ADDR_UPPER_SHIFTED, bits [17:9] = SIZE (256B chunks)
+        let mut w51 = u32::from_le_bytes(qmd_bytes[204..208].try_into().unwrap());
+        let hi = ((shifted >> 32) as u32) & 0x1FF;
+        let chunks = size_bytes.div_ceil(256).min(511);
+        w51 &= !0x0003_FFFF;
+        w51 |= hi | (chunks << 9);
+        qmd_bytes[204..208].copy_from_slice(&w51.to_le_bytes());
+    }
+
     #[inline]
     pub const fn as_words(&self) -> &[u32; 64] {
         &self.words

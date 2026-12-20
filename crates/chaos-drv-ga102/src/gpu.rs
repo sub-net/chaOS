@@ -47,6 +47,7 @@ pub mod classes {
     pub const KEPLER_CHANNEL_GROUP_A: u32 = 0xA06C;
     pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xC56F;
     pub const AMPERE_USERMODE_A: u32 = 0xC661;
+    pub const AMPERE_B: u32 = 0xC797;
     pub const AMPERE_DMA_COPY_B: u32 = 0xC7B5;
     pub const AMPERE_COMPUTE_B: u32 = 0xC7C0;
 }

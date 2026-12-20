@@ -6,4 +6,5 @@ license.workspace = true
 description = "Clean-room MIT no_std NVIDIA Ampere (GA102) driver module for chaOS"
 
 [dependencies]
+chaos-dma.workspace = true
 chaos-pci.workspace = true

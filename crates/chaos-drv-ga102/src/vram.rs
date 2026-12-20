@@ -97,6 +97,18 @@ impl<'a> Bar0Vram<'a> {
         }
     }
 
+    pub fn zero_range(&self, fb_addr: u64, size: u64) {
+        let mut off = 0u64;
+        while off + 4096 <= size {
+            self.zero_4k(fb_addr + off);
+            off += 4096;
+        }
+        while off + 4 <= size {
+            self.wr32(fb_addr + off, 0);
+            off += 4;
+        }
+    }
+
     pub fn write_words(&self, fb_addr: u64, words: &[u32]) {
         for (i, &w) in words.iter().enumerate() {
             self.wr32(fb_addr + (i as u64) * 4, w);
@@ -119,6 +131,7 @@ impl<'a> Bar0Vram<'a> {
 
 /// Simple bump allocator inside a dedicated physical VRAM range.
 pub struct VramBumpAlloc {
+    base: u64,
     next: u64,
     end: u64,
 }
@@ -126,6 +139,7 @@ pub struct VramBumpAlloc {
 impl VramBumpAlloc {
     pub const fn new(base: u64, size: u64) -> Self {
         Self {
+            base,
             next: base,
             end: base.saturating_add(size),
         }
@@ -147,8 +161,31 @@ impl VramBumpAlloc {
         Ok(addr)
     }
 
+    #[inline]
+    pub const fn mark(&self) -> u64 {
+        self.next
+    }
+
+    #[inline]
+    pub fn rewind(&mut self, mark: u64) {
+        if mark >= self.base && mark <= self.next {
+            self.next = mark;
+        }
+    }
+
+    #[inline]
+    pub const fn used_bytes(&self) -> u64 {
+        self.next.saturating_sub(self.base)
+    }
+
+    #[inline]
     pub const fn remaining(&self) -> u64 {
         self.end.saturating_sub(self.next)
+    }
+
+    #[inline]
+    pub const fn remaining_bytes(&self) -> u64 {
+        self.remaining()
     }
 }
 
