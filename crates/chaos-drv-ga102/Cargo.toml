@@ -1,0 +1,9 @@
+[package]
+name = "chaos-drv-ga102"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room MIT no_std NVIDIA Ampere (GA102) driver module for chaOS"
+
+[dependencies]
+chaos-pci.workspace = true

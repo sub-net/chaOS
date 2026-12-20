@@ -24,6 +24,19 @@ pub const PCI_DEVICE_RTX_PRO_6000_WS_ALT: u16 = 0x2BB2;
 pub const PCI_DEVICE_RTX_PRO_6000D_MAXQ: u16 = 0x2BB4;
 pub const PCI_DEVICE_RTX_PRO_6000_SERVER: u16 = 0x2BB5;
 
+/// Known Ampere GA102 PCI device IDs.
+pub const PCI_DEVICE_RTX_3090_TI: u16 = 0x2203;
+pub const PCI_DEVICE_RTX_3090: u16 = 0x2204;
+pub const PCI_DEVICE_RTX_3080: u16 = 0x2206;
+pub const PCI_DEVICE_RTX_3080_TI: u16 = 0x2208;
+pub const PCI_DEVICE_RTX_3080_12G: u16 = 0x220A;
+pub const PCI_DEVICE_RTX_3080_LHR: u16 = 0x2216;
+pub const PCI_DEVICE_RTX_A6000: u16 = 0x2230;
+pub const PCI_DEVICE_RTX_A5000: u16 = 0x2231;
+pub const PCI_DEVICE_RTX_A4500: u16 = 0x2232;
+pub const PCI_DEVICE_RTX_A40: u16 = 0x2235;
+pub const PCI_DEVICE_RTX_A10: u16 = 0x2236;
+
 /// Known Intel Arc Battlemage (Xe2-HPG: BMG-G21 / BMG-G31) PCI device IDs.
 pub const PCI_DEVICE_ARC_B580: u16 = 0xE20B;
 pub const PCI_DEVICE_ARC_B570: u16 = 0xE20C;

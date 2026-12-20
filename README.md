@@ -9,6 +9,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 ### Appliances & GPU Modules
 
 - [chaOS-sn-mc-blackwell](https://github.com/sub-net/chaOS-sn-mc-blackwell) — Ring-0 LLM and vision engine for NVIDIA Blackwell (`GB202`, RTX 5090 / RTX PRO 6000), no CUDA.
+- [chaOS-sn-mc-ampere](https://git.exil.es/chaos/chaOS-sn-mc-ampere) — Ring-0 LLM engine for NVIDIA Ampere (`GA102`, RTX 3080 / RTX 3090), no CUDA.
 - [chaOS-sn-mc-battlemage](https://github.com/sub-net/chaOS-sn-mc-battlemage) — Ring-0 GPU module for Intel Arc Pro B70 / Battlemage (`BMG-G31` / Xe2-HPG) on Proxmox VE.
 - [chaOS-kv](https://github.com/sub-net/chaOS-kv) — Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent KV store.
 - [chaOS-anubis](https://github.com/sub-net/chaOS-anubis) — Ring-0 PVH unikernel anti-bot proof-of-work gate with HAProxy SPOE v2.0 and raw L2 replay.
@@ -41,6 +42,7 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 | `l2-fabric` | no | Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType `0x88B5`, CRC32, MTU 1500..=9000, up to 8,980 B/frame) for dedicated switch-ASIC L2 VLAN replication/RPC |
 | `virtio-pmem` | no | `virtio-pmem` zero-copy mapped `&'static [u8]` host aperture driver |
 | `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, async Copy Engine `0xCAB5`, Compute `0xCEC0`, 8,192-slot GDDR7 SKED-chained QMD v5.0 graphs) |
+| `gpu-ga102` | no | Clean-room MIT NVIDIA Ampere GA102 driver (`chaos-drv-ga102`: BAR0 PRAMIN, 5-level MMU V2, SM Speed-Select probe, `0xC7C0` QMD v3.0 descriptors) |
 | `gpu-bmg` | no | Clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (`chaos-drv-bmg`: `GMD_ID`, Forcewake, GuC WOPCM/DMA, CTB) |
 
 ## Write a Module
@@ -93,6 +95,7 @@ On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,fla
 - `crates/chaos-pci` — `no_std` recursive PCIe ECAM bridge scanner, 64-bit BAR prober, and volatile MMIO wrapper.
 - `crates/chaos-dma` — `no_std` physical DMA allocator and Radix-3 page-table builder.
 - `crates/chaos-drv-gb202` — clean-room MIT NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
+- `crates/chaos-drv-ga102` — clean-room MIT NVIDIA Ampere GA102 driver (no proprietary firmware committed).
 - `crates/chaos-drv-bmg` — clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (no proprietary firmware committed).
 - `crates/chaos-nfsv3` — pure `no_std` + `alloc` ONC-RPC v2, RPCBIND v3/v4, MOUNT v3, and pipelined NFSv3 client.
 

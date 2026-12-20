@@ -63,6 +63,8 @@ pub use chaos_crc32 as crc32;
 pub use chaos_dma as dma;
 #[cfg(feature = "gpu-bmg")]
 pub use chaos_drv_bmg as bmg;
+#[cfg(feature = "gpu-ga102")]
+pub use chaos_drv_ga102 as ga102;
 #[cfg(feature = "gpu-gb202")]
 pub use chaos_drv_gb202 as gb202;
 #[cfg(feature = "ivshmem")]
@@ -92,6 +94,7 @@ pub mod features {
     pub const L2_FABRIC: bool = cfg!(feature = "l2-fabric");
     pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
     pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
+    pub const GPU_GA102: bool = cfg!(feature = "gpu-ga102");
     pub const GPU_BMG: bool = cfg!(feature = "gpu-bmg");
 
     /// Printable summary of compiled-in features shown at boot.
@@ -102,7 +105,7 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} nfsv3={} l2={} pmem={} gb202={} bmg={}",
+                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} nfsv3={} l2={} pmem={} gb202={} ga102={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
                 yn(PVH),
@@ -122,6 +125,7 @@ pub mod features {
                 yn(L2_FABRIC),
                 yn(VIRTIO_PMEM),
                 yn(GPU_GB202),
+                yn(GPU_GA102),
                 yn(GPU_BMG),
             )
         }
@@ -288,6 +292,11 @@ mod tests {
             "gb202=on"
         } else {
             "gb202=off"
+        }));
+        assert!(s.contains(if features::GPU_GA102 {
+            "ga102=on"
+        } else {
+            "ga102=off"
         }));
         assert!(s.contains(if features::GPU_BMG {
             "bmg=on"

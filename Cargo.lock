@@ -27,6 +27,7 @@ dependencies = [
  "chaos-crc32",
  "chaos-dma",
  "chaos-drv-bmg",
+ "chaos-drv-ga102",
  "chaos-drv-gb202",
  "chaos-ipc",
  "chaos-nfsv3",
@@ -49,6 +50,13 @@ name = "chaos-drv-bmg"
 version = "0.1.0"
 dependencies = [
  "chaos-dma",
+ "chaos-pci",
+]
+
+[[package]]
+name = "chaos-drv-ga102"
+version = "0.1.0"
+dependencies = [
  "chaos-pci",
 ]
 
