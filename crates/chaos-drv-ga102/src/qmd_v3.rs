@@ -128,24 +128,18 @@ impl QmdV3 {
         q.set_bits(608, 623, block[1].max(1) as u32);
         q.set_bits(624, 639, block[2].max(1) as u32);
 
-        // Register & SM shared-memory carveout (Ampere GA102: 100 KiB max smem / SM).
+        // Register & SM shared-memory carveout (Ampere GA102: 100 KiB max smem / 28 KiB L1).
+        // Use a uniform 100 KiB carveout (code 26) across all kernels so SKED never drains SMs
+        // to repartition L1/SMEM between chained kernels, and 36-46 KiB kernels (w4a16_gemm_b16,
+        // nvfp4_gemm_pf, nvfp4_matvec, gqa_prefill, df_window_gqa) run at 2 CTAs/SM instead of 1.
         let regs = registers.clamp(8, 255) as u32;
         q.set_bits(648, 656, regs); // REGISTER_COUNT_V
         let smem_aligned = (smem_bytes + 255) & !255;
         q.set_bits(544, 561, smem_aligned); // SHARED_MEMORY_SIZE
-        // Ampere SMEM carveout codes (4 KiB units: 0=0K, 3=8K, 5=16K, 9=32K, 17=64K, 26=100K).
-        let target_cfg = if smem_aligned <= 8 * 1024 {
-            3
-        } else if smem_aligned <= 32 * 1024 {
-            9
-        } else if smem_aligned <= 64 * 1024 {
-            17
-        } else {
-            26
-        };
-        q.set_bits(562, 567, target_cfg); // MIN_SM_CONFIG_SHARED_MEM_SIZE
-        q.set_bits(569, 574, 26); // MAX_SM_CONFIG_SHARED_MEM_SIZE (100 KiB)
-        q.set_bits(657, 662, target_cfg); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
+        const GA102_SMEM_100K_CFG: u32 = 26;
+        q.set_bits(562, 567, GA102_SMEM_100K_CFG); // MIN_SM_CONFIG_SHARED_MEM_SIZE
+        q.set_bits(569, 574, GA102_SMEM_100K_CFG); // MAX_SM_CONFIG_SHARED_MEM_SIZE
+        q.set_bits(657, 662, GA102_SMEM_100K_CFG); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
 
         // Program entry VA (49-bit).
         q.set_bits(1536, 1567, program_va as u32);
@@ -298,6 +292,8 @@ mod tests {
         assert_eq!(q.get_bits(384, 415), 108);
         assert_eq!(q.get_bits(592, 607), 256);
         assert_eq!(q.get_bits(648, 656), 96);
+        assert_eq!(q.get_bits(562, 567), 26); // uniform 100 KiB SMEM carveout
+        assert_eq!(q.get_bits(657, 662), 26);
         assert_eq!(q.get_bits(1656, 1663), SASS_VERSION_SM86);
         assert_eq!(q.get_bits(640, 640), 1); // CB0 valid
         assert_eq!(q.get_bits(1073, 1073), 1); // CB0 prefetch post
