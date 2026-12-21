@@ -13,7 +13,7 @@ use chaos_pci::MmioRegion;
 use crate::ctb::GucCtb;
 use crate::ggtt::{PAT_IDX_SYSMEM_UC_COH1, PAT_IDX_VRAM_UC, PAT_IDX_VRAM_WB, clflush_range};
 use crate::lrc::{LrcError, MI_BATCH_BUFFER_END, MI_NOOP, Xe2Lrc};
-use crate::ppgtt::{Ppgtt, PpgttError};
+use crate::ppgtt::{HUGE_PAGE_2M, Ppgtt, PpgttError};
 use crate::submit::{
     PIPE_CONTROL_CS_STALL, PIPE_CONTROL_DC_FLUSH_ENABLE, PIPE_CONTROL_DW0,
     PIPE_CONTROL_FLUSH_ENABLE, PIPE_CONTROL_FLUSH_LLC, PIPE_CONTROL_HDC_PIPELINE_FLUSH,
@@ -21,8 +21,8 @@ use crate::submit::{
     PIPE_CONTROL_QW_WRITE, PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH,
     PIPE_CONTROL_STATE_CACHE_INVALIDATE, PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE,
     PIPE_CONTROL_TLB_INVALIDATE, PIPE_CONTROL_UNTYPED_DATAPORT_FLUSH, SubmitError,
-    emit_mi_batch_buffer_start, read_engine_ring_regs, register_context, schedule_context,
-    wait_fence_eq,
+    emit_mi_batch_buffer_start, emit_mi_flush_dw_qw, emit_xy_fast_copy_blt_linear,
+    read_engine_ring_regs, register_context, schedule_context, wait_fence_eq,
 };
 
 /// Intel Graphics ZEBin ELF `e_machine` identifier (`0xCD` = 205).
@@ -52,6 +52,11 @@ pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0001_0000;
 pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0002_0000;
 pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0020_0000;
 pub const GPU_VA_CCS_RT_ARENA_BASE: u64 = 0x0000_0004_0100_0000;
+/// Fixed PPGTT VAs for BCS0 non-ReBAR DMA staging buffer (2 MiB coherent sysmem) and fence.
+pub const GPU_VA_BCS_STAGING: u64 = 0x0000_0005_0000_0000;
+pub const GPU_VA_BCS_FENCE: u64 = 0x0000_0005_0020_0000;
+/// Linear 2 MiB-page PPGTT mirror of `[0 .. usable_vram_size)` used by BCS0 DMA (`PAT_IDX_VRAM_UC`).
+pub const GPU_VA_VRAM_LINEAR_BASE: u64 = 0x0000_0100_0000_0000;
 
 /// BAR2 VRAM layout for the reusable `CcsRuntime` (starts at 16 MiB into GDDR6).
 pub const VRAM_CCS_ISA_BASE: u64 = 0x0100_0000;
@@ -65,10 +70,15 @@ pub const CCS_BATCH_BYTES: usize = 32 * 1024;
 pub const CCS_INDIRECT_BYTES: usize = 16 * 1024;
 /// Size of the reusable coherent sysmem compute RPC arena (256 KiB: covers 0x00000..0x40000).
 pub const CCS_ARENA_BYTES: usize = 256 * 1024;
+/// Size of the coherent sysmem BCS0 DMA staging buffer (2 MiB = 512 x 4 KiB pages per BLT).
+pub const BCS_STAGING_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum payload bytes per single BCS0 staging pass (reserves 32 B for 16-byte head/tail RMW).
+const BCS_MAX_CHUNK_BYTES: usize = BCS_STAGING_BYTES - 32;
 
 /// Completion fence magic written by CCS0 `PIPE_CONTROL` after `COMPUTE_WALKER` finishes.
 pub const CCS_VECADD_FENCE_MAGIC: u64 = 0xB70C_CC50_C0DE_0001;
 const CCS_RT_FENCE_PREFIX: u64 = 0xB70C_CC51_0000_0000;
+const BCS_DMA_FENCE_PREFIX: u64 = 0xB70B_C5D0_0000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CcsError {
@@ -80,6 +90,8 @@ pub enum CcsError {
     InvalidSlot,
     KernelNotLoaded,
     InvalidVramRange,
+    /// Attempted to transfer VRAM outside the CPU-visible BAR2 window without a BCS0 mover.
+    BcsNotConfigured,
     IndirectTooLarge,
     BatchFull,
     Dma(DmaError),
@@ -493,6 +505,8 @@ pub struct BatchFlags {
     pub invalidate_icache: bool,
     /// Invalidate GPU PPGTT TLB in `PIPE_CONTROL` (needed after mapping new VRAM/sysmem pages).
     pub invalidate_tlb: bool,
+    /// Invalidate L3/data caches before dispatch (needed after CPU BAR2 or BCS0 DMA writes to VRAM).
+    pub invalidate_vram_cache: bool,
 }
 
 impl BatchFlags {
@@ -500,12 +514,14 @@ impl BatchFlags {
         emit_pipeline_state: true,
         invalidate_icache: true,
         invalidate_tlb: true,
+        invalidate_vram_cache: true,
     };
 
     pub const SLIM: Self = Self {
         emit_pipeline_state: false,
         invalidate_icache: false,
         invalidate_tlb: false,
+        invalidate_vram_cache: false,
     };
 }
 
@@ -693,13 +709,22 @@ pub fn encode_compute_batch_ex(
     if flags.emit_pipeline_state {
         push_pipeline_state(dst, &mut n, desc);
     }
+    if flags.invalidate_icache || flags.invalidate_tlb || flags.invalidate_vram_cache {
+        push_pipe_control(
+            dst,
+            &mut n,
+            None,
+            flags.invalidate_icache || flags.invalidate_vram_cache,
+            flags.invalidate_tlb,
+        );
+    }
     push_compute_walker(dst, &mut n, desc, 0);
     push_pipe_control(
         dst,
         &mut n,
         Some((desc.fence_va, desc.fence_magic)),
-        flags.invalidate_icache,
-        flags.invalidate_tlb,
+        false,
+        false,
     );
     dst[n] = MI_BATCH_BUFFER_END;
     dst[n + 1] = MI_NOOP;
@@ -746,23 +771,33 @@ pub struct DispatchMetrics {
     pub dispatch_count: u64,
 }
 
-/// Reusable bare-metal Xe2 CCS0 multi-kernel compute runtime.
+/// Reusable bare-metal Xe2 CCS0 multi-kernel compute runtime with optional BCS0 GPU DMA mover.
 ///
 /// Manages:
 /// - Up to [`MAX_KERNEL_SLOTS`] compiled ZEBin `.text.*` shaders staged in BAR2 GDDR6 VRAM
 ///   at [`VRAM_CCS_ISA_BASE`] (64 KiB per slot, mapped at [`GPU_VA_CCS_RT_ISA_BASE`]).
-/// - A reusable 512 KiB BAR2 GDDR6 VRAM RPC arena at [`VRAM_CCS_ARENA_BASE`]
-///   (mapped at [`GPU_VA_CCS_RT_ARENA_BASE`], `PAT_IDX_VRAM_UC` for zero stale L3 lines).
-/// - Dynamic 5-level PPGTT mapping for larger cached VRAM buffers (e.g. XMX GEMM matrices).
+/// - A reusable 256 KiB coherent sysmem RPC arena mapped at [`GPU_VA_CCS_RT_ARENA_BASE`].
+/// - Dynamic 5-level PPGTT mapping across the full GPU-addressable VRAM (`vram_size`, e.g. 24 GiB
+///   on Arc Pro B60 or 32 GiB on Arc Pro B70) independent of the CPU-visible BAR2 aperture.
+/// - Transparent BCS0 `XY_FAST_COPY_BLT` GPU DMA staging whenever transfers touch VRAM above
+///   `bar2_size` (enabling full 24/32 GiB VRAM without Resizable BAR).
 /// - Fast repeated `COMPUTE_WALKER` dispatches with ring-buffer wraparound safety and
 ///   live microsecond timing (`last_gpu_us`).
 pub struct CcsRuntime {
     bar0: MmioRegion,
     bar2_addr: u64,
     bar2_size: u64,
+    vram_size: u64,
     ctb: GucCtb,
     ppgtt: Ppgtt,
     ccs_lrc: Xe2Lrc,
+    bcs_lrc: Option<Xe2Lrc>,
+    bcs_staging_buf: Option<DmaBuf>,
+    bcs_fence_buf: Option<DmaBuf>,
+    bcs_fence_seq: u64,
+    bcs_max_polls: u32,
+    bcs_dma_bytes: u64,
+    bcs_dma_ops: u64,
     batch_buf: DmaBuf,
     indirect_buf: DmaBuf,
     fence_buf: DmaBuf,
@@ -772,29 +807,52 @@ pub struct CcsRuntime {
     cached_pipeline: Option<(bool, bool, u16)>,
     icache_dirty: bool,
     tlb_dirty: bool,
+    vram_cache_dirty: bool,
     dispatch_count: u64,
     last_gpu_us: u32,
 }
 
+/// Pure alignment helper for 16-byte-aligned BCS0 `XY_FAST_COPY_BLT` transfers.
+#[inline]
+pub(crate) fn bcs_align_16(offset: u64, len: usize) -> (u64, usize, usize, usize) {
+    let aligned_off = offset & !15u64;
+    let head_pad = (offset - aligned_off) as usize;
+    let end = offset + len as u64;
+    let aligned_end = end.next_multiple_of(16);
+    let aligned_len = (aligned_end - aligned_off) as usize;
+    let tail_pad = (aligned_end - end) as usize;
+    (aligned_off, head_pad, aligned_len, tail_pad)
+}
+
 impl CcsRuntime {
     /// Initialize a reusable multi-kernel CCS0 compute runtime over an existing GuC CTB,
-    /// 5-level VRAM-backed PPGTT, and CCS0 LRC.
+    /// 5-level VRAM-backed PPGTT, CCS0 LRC, and optional BCS0 LRC (required to access VRAM
+    /// above `bar2_size` when Resizable BAR is disabled).
     ///
     /// # Safety
     /// `bar0` and `bar2_addr..bar2_addr + bar2_size` must remain valid identity-mapped MMIO/VRAM
     /// regions for the entire lifetime of the runtime.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
         bar0: MmioRegion,
         bar2_addr: u64,
         bar2_size: u64,
+        vram_size: u64,
         dma: &mut DmaAllocator,
         mut ctb: GucCtb,
         mut ppgtt: Ppgtt,
         mut ccs_lrc: Xe2Lrc,
+        mut bcs_lrc: Option<Xe2Lrc>,
         max_polls: u32,
     ) -> Result<Self, CcsError> {
         let isa_total = (MAX_KERNEL_SLOTS * KERNEL_SLOT_STRIDE) as u64;
         if bar2_addr == 0 || VRAM_CCS_ISA_BASE + isa_total > bar2_size {
+            return Err(CcsError::InvalidVramRange);
+        }
+        // Align GPU-usable VRAM ceiling down to 2 MiB so every 16-byte BCS0 RMW and 2 MiB
+        // linear mirror PDE stays strictly inside usable GDDR6.
+        let effective_vram_size = vram_size.max(bar2_size) & !(HUGE_PAGE_2M - 1);
+        if effective_vram_size < VRAM_CCS_ISA_BASE + isa_total {
             return Err(CcsError::InvalidVramRange);
         }
 
@@ -842,15 +900,60 @@ impl CcsRuntime {
             )
             .map_err(CcsError::Ppgtt)?;
 
+        // Optional BCS0 GPU DMA mover for full VRAM access without ReBAR (2 MiB staging + linear VRAM mirror).
+        let (bcs_staging_buf, bcs_fence_buf) = if let Some(bcs) = bcs_lrc.as_mut() {
+            let staging = dma
+                .alloc_zeroed(BCS_STAGING_BYTES, PAGE_SIZE)
+                .map_err(CcsError::Dma)?;
+            let bfence = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
+            clflush_range(staging.ptr(), staging.len());
+            clflush_range(bfence.ptr(), bfence.len());
+            ppgtt
+                .map_sysmem_4k(
+                    GPU_VA_BCS_STAGING,
+                    staging.phys(),
+                    staging.len(),
+                    PAT_IDX_SYSMEM_UC_COH1,
+                )
+                .map_err(CcsError::Ppgtt)?;
+            ppgtt
+                .map_sysmem_4k(
+                    GPU_VA_BCS_FENCE,
+                    bfence.phys(),
+                    bfence.len(),
+                    PAT_IDX_SYSMEM_UC_COH1,
+                )
+                .map_err(CcsError::Ppgtt)?;
+            // Map `[0 .. effective_vram_size)` via 2 MiB leaf PDEs at `GPU_VA_VRAM_LINEAR_BASE`
+            // (24 GiB = 26 PT pages, 32 GiB = 34 PT pages — well inside `MAX_PT_PAGES = 256`).
+            let linear_len = usize::try_from(effective_vram_size)
+                .map_err(|_| CcsError::InvalidVramRange)?;
+            ppgtt
+                .map_vram_2m(GPU_VA_VRAM_LINEAR_BASE, 0, linear_len, PAT_IDX_VRAM_UC)
+                .map_err(CcsError::Ppgtt)?;
+            register_context(&bar0, &mut ctb, bcs, max_polls).map_err(CcsError::Submit)?;
+            (Some(staging), Some(bfence))
+        } else {
+            (None, None)
+        };
+
         register_context(&bar0, &mut ctb, &mut ccs_lrc, max_polls).map_err(CcsError::Submit)?;
 
         Ok(Self {
             bar0,
             bar2_addr,
             bar2_size,
+            vram_size: effective_vram_size,
             ctb,
             ppgtt,
             ccs_lrc,
+            bcs_lrc,
+            bcs_staging_buf,
+            bcs_fence_buf,
+            bcs_fence_seq: 1,
+            bcs_max_polls: max_polls.max(20_000_000),
+            bcs_dma_bytes: 0,
+            bcs_dma_ops: 0,
             batch_buf,
             indirect_buf,
             fence_buf,
@@ -860,6 +963,7 @@ impl CcsRuntime {
             cached_pipeline: None,
             icache_dirty: true,
             tlb_dirty: true,
+            vram_cache_dirty: true,
             dispatch_count: 0,
             last_gpu_us: 0,
         })
@@ -871,6 +975,26 @@ impl CcsRuntime {
 
     pub const fn bar2_size(&self) -> u64 {
         self.bar2_size
+    }
+
+    pub const fn vram_size(&self) -> u64 {
+        self.vram_size
+    }
+
+    pub const fn has_rebar(&self) -> bool {
+        self.bar2_size >= self.vram_size
+    }
+
+    pub const fn has_bcs_dma(&self) -> bool {
+        self.bcs_lrc.is_some()
+    }
+
+    pub const fn bcs_dma_bytes(&self) -> u64 {
+        self.bcs_dma_bytes
+    }
+
+    pub const fn bcs_dma_ops(&self) -> u64 {
+        self.bcs_dma_ops
     }
 
     pub const fn dispatch_count(&self) -> u64 {
@@ -898,8 +1022,8 @@ impl CcsRuntime {
         read_engine_ring_regs(&self.bar0, self.ccs_lrc.engine.mmio_base())
     }
 
-    /// Map an arbitrary BAR2 VRAM region into the runtime's 5-level PPGTT (automatically using
-    /// 2 MiB leaf PDEs for 2 MiB-aligned runs and 4 KiB PTEs for unaligned edges).
+    /// Map an arbitrary GDDR6 VRAM region (up to `vram_size`, including non-CPU-visible VRAM
+    /// above `bar2_size` when ReBAR is off) into the runtime's 5-level PPGTT.
     pub fn map_vram_region(
         &mut self,
         gpu_va: u64,
@@ -909,7 +1033,7 @@ impl CcsRuntime {
     ) -> Result<(), CcsError> {
         if vram_off
             .checked_add(byte_len as u64)
-            .is_none_or(|e| e > self.bar2_size)
+            .is_none_or(|e| e > self.vram_size)
         {
             return Err(CcsError::InvalidVramRange);
         }
@@ -1020,17 +1144,280 @@ impl CcsRuntime {
         Ok(())
     }
 
-    /// Write a slice of `u32` words into BAR2 GDDR6 VRAM at `vram_off` and fence.
-    pub fn write_vram_u32(&self, vram_off: u64, src: &[u32]) -> Result<(), CcsError> {
-        let byte_len = core::mem::size_of_val(src) as u64;
+    /// Execute a single synchronous 16-byte-aligned BCS0 `XY_FAST_COPY_BLT` transfer
+    /// (`byte_len` must be a non-zero multiple of 16, `<= BCS_STAGING_BYTES`).
+    fn bcs_submit_copy_16b(
+        &mut self,
+        src_va: u64,
+        dst_va: u64,
+        byte_len: usize,
+    ) -> Result<(), CcsError> {
+        let Some(bcs) = self.bcs_lrc.as_mut() else {
+            return Err(CcsError::BcsNotConfigured);
+        };
+        let Some(fence_buf) = self.bcs_fence_buf.as_ref() else {
+            return Err(CcsError::BcsNotConfigured);
+        };
+        debug_assert!(byte_len > 0 && (byte_len & 15) == 0 && byte_len <= BCS_STAGING_BYTES);
+        debug_assert!((src_va & 15) == 0 && (dst_va & 15) == 0);
+
+        let full_pages = byte_len / PAGE_SIZE;
+        let rem_bytes = byte_len % PAGE_SIZE;
+
+        let _ = self.ctb.drain_g2h();
+        if full_pages > 0 {
+            emit_xy_fast_copy_blt_linear(bcs, src_va, dst_va, PAGE_SIZE as u16, full_pages as u16)
+                .map_err(CcsError::Lrc)?;
+        }
+        if rem_bytes > 0 {
+            let tail_off = (full_pages * PAGE_SIZE) as u64;
+            emit_xy_fast_copy_blt_linear(
+                bcs,
+                src_va + tail_off,
+                dst_va + tail_off,
+                rem_bytes as u16,
+                1,
+            )
+            .map_err(CcsError::Lrc)?;
+        }
+
+        let fence_val = BCS_DMA_FENCE_PREFIX | self.bcs_fence_seq;
+        self.bcs_fence_seq = self.bcs_fence_seq.wrapping_add(1).max(1);
+        emit_mi_flush_dw_qw(bcs, GPU_VA_BCS_FENCE, fence_val, false).map_err(CcsError::Lrc)?;
+        schedule_context(&self.bar0, &mut self.ctb, bcs, self.bcs_max_polls)
+            .map_err(CcsError::Submit)?;
+        wait_fence_eq(
+            &self.bar0,
+            bcs.engine.mmio_base(),
+            fence_buf.ptr() as *const u64,
+            fence_val,
+            self.bcs_max_polls,
+        )
+        .map_err(CcsError::Submit)?;
+
+        self.bcs_dma_ops = self.bcs_dma_ops.saturating_add(1);
+        self.bcs_dma_bytes = self.bcs_dma_bytes.saturating_add(byte_len as u64);
+        Ok(())
+    }
+
+    /// Copy `src` into GDDR6 VRAM at any `vram_off` (`< vram_size`) via BCS0 GPU DMA,
+    /// handling arbitrary byte offsets and lengths via 16-byte RMW edge preservation.
+    pub fn write_vram_dma(&mut self, vram_off: u64, src: &[u8]) -> Result<(), CcsError> {
+        let byte_len = src.len() as u64;
         if vram_off
             .checked_add(byte_len)
-            .is_none_or(|e| e > self.bar2_size)
+            .is_none_or(|e| e > self.vram_size)
         {
             return Err(CcsError::InvalidVramRange);
         }
         if src.is_empty() {
             return Ok(());
+        }
+        if self.bcs_lrc.is_none() || self.bcs_staging_buf.is_none() {
+            return Err(CcsError::BcsNotConfigured);
+        }
+
+        let mut pos = 0usize;
+        while pos < src.len() {
+            let chunk_len = (src.len() - pos).min(BCS_MAX_CHUNK_BYTES);
+            let cur_off = vram_off + pos as u64;
+            let (aligned_off, head_pad, aligned_len, tail_pad) = bcs_align_16(cur_off, chunk_len);
+            let vram_va = GPU_VA_VRAM_LINEAR_BASE + aligned_off;
+
+            // Preserve leading/trailing untouched bytes inside 16-byte edge blocks via RMW.
+            if head_pad != 0 {
+                self.bcs_submit_copy_16b(vram_va, GPU_VA_BCS_STAGING, 16)?;
+                if let Some(staging) = self.bcs_staging_buf.as_ref() {
+                    clflush_range(staging.ptr(), 16);
+                }
+            }
+            if tail_pad != 0 {
+                let last_16_off = aligned_off + (aligned_len - 16) as u64;
+                if head_pad == 0 || last_16_off != aligned_off {
+                    let dst_va = GPU_VA_BCS_STAGING + (aligned_len - 16) as u64;
+                    self.bcs_submit_copy_16b(GPU_VA_VRAM_LINEAR_BASE + last_16_off, dst_va, 16)?;
+                    if let Some(staging) = self.bcs_staging_buf.as_ref() {
+                        unsafe {
+                            clflush_range(staging.ptr().add(aligned_len - 16), 16);
+                        }
+                    }
+                }
+            }
+
+            if let Some(staging) = self.bcs_staging_buf.as_mut() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(pos),
+                        staging.ptr().add(head_pad),
+                        chunk_len,
+                    );
+                }
+                clflush_range(staging.ptr(), aligned_len);
+            }
+            self.bcs_submit_copy_16b(GPU_VA_BCS_STAGING, vram_va, aligned_len)?;
+            pos += chunk_len;
+        }
+        self.vram_cache_dirty = true;
+        Ok(())
+    }
+
+    /// Copy GDDR6 VRAM from any `vram_off` (`< vram_size`) into `dst` via BCS0 GPU DMA.
+    pub fn read_vram_dma(&mut self, vram_off: u64, dst: &mut [u8]) -> Result<(), CcsError> {
+        let byte_len = dst.len() as u64;
+        if vram_off
+            .checked_add(byte_len)
+            .is_none_or(|e| e > self.vram_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if self.bcs_lrc.is_none() || self.bcs_staging_buf.is_none() {
+            return Err(CcsError::BcsNotConfigured);
+        }
+
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let chunk_len = (dst.len() - pos).min(BCS_MAX_CHUNK_BYTES);
+            let cur_off = vram_off + pos as u64;
+            let (aligned_off, head_pad, aligned_len, _tail_pad) = bcs_align_16(cur_off, chunk_len);
+            let vram_va = GPU_VA_VRAM_LINEAR_BASE + aligned_off;
+
+            self.bcs_submit_copy_16b(vram_va, GPU_VA_BCS_STAGING, aligned_len)?;
+            if let Some(staging) = self.bcs_staging_buf.as_ref() {
+                clflush_range(staging.ptr(), aligned_len);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        staging.ptr().add(head_pad),
+                        dst.as_mut_ptr().add(pos),
+                        chunk_len,
+                    );
+                }
+            }
+            pos += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Copy a 16-byte-aligned VRAM range `[src_off, src_off + byte_len)` to `dst_off` purely on
+    /// the GPU via BCS0 DMA (works anywhere in `[0 .. vram_size)` without CPU involvement).
+    pub fn copy_vram_to_vram(
+        &mut self,
+        src_off: u64,
+        dst_off: u64,
+        byte_len: usize,
+    ) -> Result<(), CcsError> {
+        if ((src_off | dst_off) & 15) != 0 || (byte_len & 15) != 0 {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if src_off
+            .checked_add(byte_len as u64)
+            .is_none_or(|e| e > self.vram_size)
+            || dst_off
+                .checked_add(byte_len as u64)
+                .is_none_or(|e| e > self.vram_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while pos < byte_len {
+            let chunk = (byte_len - pos).min(BCS_STAGING_BYTES);
+            self.bcs_submit_copy_16b(
+                GPU_VA_VRAM_LINEAR_BASE + src_off + pos as u64,
+                GPU_VA_VRAM_LINEAR_BASE + dst_off + pos as u64,
+                chunk,
+            )?;
+            pos += chunk;
+        }
+        self.vram_cache_dirty = true;
+        Ok(())
+    }
+
+    /// Prove BCS0 GPU DMA round-trip at `test_vram_off` (typically `>= 256 MiB`, above non-ReBAR BAR2):
+    /// 1. Unaligned RMW write/read (`+3`, 73 bytes) verifying untouched sentinel guard bytes.
+    /// 2. Multi-page + sub-page tail write/read (`+4096`, `8,448` bytes = 2 pages + 256 B tail).
+    /// Returns the FNV-1a checksum of the verified multi-page payload.
+    pub fn selftest_bcs_high_vram_dma(&mut self, test_vram_off: u64) -> Result<u64, CcsError> {
+        if (test_vram_off & 0xFFF) != 0
+            || test_vram_off
+                .checked_add(16 * 1024)
+                .is_none_or(|e| e > self.vram_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+
+        // 1. Unaligned RMW edge preservation test (`+3`, 73 bytes inside 96-byte sentinel block).
+        let sentinel = [0xA5u8; 96];
+        self.write_vram_dma(test_vram_off, &sentinel)?;
+        let mut unaligned_in = [0u8; 73];
+        for (i, b) in unaligned_in.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(37)) ^ 0x5C;
+        }
+        self.write_vram_dma(test_vram_off + 3, &unaligned_in)?;
+        let mut unaligned_out = [0u8; 96];
+        self.read_vram_dma(test_vram_off, &mut unaligned_out)?;
+        for (i, &got) in unaligned_out.iter().enumerate() {
+            let exp = if (3..76).contains(&i) {
+                unaligned_in[i - 3]
+            } else {
+                0xA5
+            };
+            if got != exp {
+                return Err(CcsError::ResultMismatch {
+                    index: i,
+                    expected: exp as u32,
+                    observed: got as u32,
+                });
+            }
+        }
+
+        // 2. Multi-page + tail transfer (`2 * 4096 + 256 = 8,448` bytes) via BCS0 DMA.
+        const BULK_LEN: usize = 2 * PAGE_SIZE + 256;
+        let mut bulk_in = [0u8; BULK_LEN];
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (i, b) in bulk_in.iter_mut().enumerate() {
+            let v = ((i as u32).wrapping_mul(0x9E37_79B9) >> 24) as u8 ^ (i as u8);
+            *b = v;
+            hash ^= v as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.write_vram_dma(test_vram_off + PAGE_SIZE as u64, &bulk_in)?;
+        let mut bulk_out = [0u8; BULK_LEN];
+        self.read_vram_dma(test_vram_off + PAGE_SIZE as u64, &mut bulk_out)?;
+        for (i, (&exp, &got)) in bulk_in.iter().zip(bulk_out.iter()).enumerate() {
+            if got != exp {
+                return Err(CcsError::ResultMismatch {
+                    index: i,
+                    expected: exp as u32,
+                    observed: got as u32,
+                });
+            }
+        }
+        Ok(hash)
+    }
+
+    /// Write a slice of `u32` words into GDDR6 VRAM at `vram_off` (direct BAR2 when visible,
+    /// transparent BCS0 GPU DMA above `bar2_size`).
+    pub fn write_vram_u32(&mut self, vram_off: u64, src: &[u32]) -> Result<(), CcsError> {
+        let byte_len = core::mem::size_of_val(src) as u64;
+        let Some(end) = vram_off.checked_add(byte_len) else {
+            return Err(CcsError::InvalidVramRange);
+        };
+        if end > self.vram_size {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        if end > self.bar2_size {
+            let bytes = unsafe {
+                core::slice::from_raw_parts(src.as_ptr() as *const u8, core::mem::size_of_val(src))
+            };
+            return self.write_vram_dma(vram_off, bytes);
         }
         let dst = (self.bar2_addr + vram_off) as usize as *mut u32;
         unsafe {
@@ -1040,17 +1427,31 @@ impl CcsRuntime {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let _ = core::ptr::read_volatile(dst);
         }
+        self.vram_cache_dirty = true;
         Ok(())
     }
 
-    /// Read a slice of `u32` words from BAR2 GDDR6 VRAM at `vram_off`.
-    pub fn read_vram_u32(&self, vram_off: u64, dst: &mut [u32]) -> Result<(), CcsError> {
+    /// Read a slice of `u32` words from GDDR6 VRAM at `vram_off` (direct BAR2 when visible,
+    /// transparent BCS0 GPU DMA above `bar2_size`).
+    pub fn read_vram_u32(&mut self, vram_off: u64, dst: &mut [u32]) -> Result<(), CcsError> {
         let byte_len = core::mem::size_of_val(dst) as u64;
-        if vram_off
-            .checked_add(byte_len)
-            .is_none_or(|e| e > self.bar2_size)
-        {
+        let Some(end) = vram_off.checked_add(byte_len) else {
             return Err(CcsError::InvalidVramRange);
+        };
+        if end > self.vram_size {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if end > self.bar2_size {
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr() as *mut u8,
+                    core::mem::size_of_val(dst),
+                )
+            };
+            return self.read_vram_dma(vram_off, bytes);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let src = (self.bar2_addr + vram_off) as usize as *const u32;
@@ -1060,17 +1461,21 @@ impl CcsRuntime {
         Ok(())
     }
 
-    /// Copy an arbitrary byte slice into BAR2 GDDR6 VRAM at `vram_off` using 64-bit stores and fence.
-    pub fn write_vram_bytes(&self, vram_off: u64, src: &[u8]) -> Result<(), CcsError> {
+    /// Copy an arbitrary byte slice into GDDR6 VRAM at `vram_off` (direct 64-bit BAR2 stores
+    /// when within `bar2_size`, transparent BCS0 GPU DMA when above `bar2_size`).
+    pub fn write_vram_bytes(&mut self, vram_off: u64, src: &[u8]) -> Result<(), CcsError> {
         let byte_len = src.len() as u64;
-        if vram_off
-            .checked_add(byte_len)
-            .is_none_or(|e| e > self.bar2_size)
-        {
+        let Some(end) = vram_off.checked_add(byte_len) else {
+            return Err(CcsError::InvalidVramRange);
+        };
+        if end > self.vram_size {
             return Err(CcsError::InvalidVramRange);
         }
         if src.is_empty() {
             return Ok(());
+        }
+        if end > self.bar2_size {
+            return self.write_vram_dma(vram_off, src);
         }
         let dst = (self.bar2_addr + vram_off) as usize as *mut u8;
         let qwords = src.len() / 8;
@@ -1086,20 +1491,25 @@ impl CcsRuntime {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let _ = core::ptr::read_volatile(dst);
         }
+        self.vram_cache_dirty = true;
         Ok(())
     }
 
-    /// Copy an arbitrary byte slice from BAR2 GDDR6 VRAM at `vram_off` into `dst`.
-    pub fn read_vram_bytes(&self, vram_off: u64, dst: &mut [u8]) -> Result<(), CcsError> {
+    /// Copy an arbitrary byte slice from GDDR6 VRAM at `vram_off` into `dst` (direct BAR2 loads
+    /// when within `bar2_size`, transparent BCS0 GPU DMA when above `bar2_size`).
+    pub fn read_vram_bytes(&mut self, vram_off: u64, dst: &mut [u8]) -> Result<(), CcsError> {
         let byte_len = dst.len() as u64;
-        if vram_off
-            .checked_add(byte_len)
-            .is_none_or(|e| e > self.bar2_size)
-        {
+        let Some(end) = vram_off.checked_add(byte_len) else {
+            return Err(CcsError::InvalidVramRange);
+        };
+        if end > self.vram_size {
             return Err(CcsError::InvalidVramRange);
         }
         if dst.is_empty() {
             return Ok(());
+        }
+        if end > self.bar2_size {
+            return self.read_vram_dma(vram_off, dst);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let src = (self.bar2_addr + vram_off) as usize as *const u8;
@@ -1161,6 +1571,7 @@ impl CcsRuntime {
             emit_pipeline_state,
             invalidate_icache: self.icache_dirty || emit_pipeline_state,
             invalidate_tlb: self.tlb_dirty,
+            invalidate_vram_cache: self.vram_cache_dirty,
         };
 
         // Encode slim or full COMPUTE_WALKER + PIPE_CONTROL batch buffer.
@@ -1219,6 +1630,7 @@ impl CcsRuntime {
         self.cached_pipeline = Some(pipe_key);
         self.icache_dirty = false;
         self.tlb_dirty = false;
+        self.vram_cache_dirty = false;
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         self.last_gpu_us = gpu_us;
 
@@ -1265,6 +1677,21 @@ impl CcsRuntime {
 
         let fence_magic = CCS_RT_FENCE_PREFIX | self.fence_seq;
         self.fence_seq = self.fence_seq.wrapping_add(1).max(1);
+
+        if icache_dirty || tlb_dirty || self.vram_cache_dirty {
+            if n + 6 > batch_cap {
+                return Err(CcsError::BatchFull);
+            }
+            push_pipe_control(
+                batch_slice,
+                &mut n,
+                None,
+                icache_dirty || self.vram_cache_dirty,
+                tlb_dirty,
+            );
+            icache_dirty = false;
+            tlb_dirty = false;
+        }
 
         for (idx, step) in steps.iter().enumerate() {
             if step.slot >= MAX_KERNEL_SLOTS {
@@ -1380,6 +1807,7 @@ impl CcsRuntime {
         self.cached_pipeline = cur_pipe;
         self.icache_dirty = false;
         self.tlb_dirty = false;
+        self.vram_cache_dirty = false;
         self.dispatch_count = self.dispatch_count.saturating_add(steps.len() as u64);
         self.last_gpu_us = gpu_us;
 
@@ -1622,8 +2050,8 @@ mod tests {
                 fence_magic: CCS_VECADD_FENCE_MAGIC,
             },
         );
-        // 2 (PIPELINE_SELECT+NOOP) + 22 (SBA) + 3 (SCM) + 6 (CFE) + 40 (WALKER) + 6 (PC) + 2 (BBE+NOOP) = 81 dwords
-        assert_eq!(count, 81);
+        // 2 (PIPELINE_SELECT+NOOP) + 22 (SBA) + 3 (SCM) + 6 (CFE) + 6 (leading PC) + 40 (WALKER) + 6 (fence PC) + 2 (BBE+NOOP) = 87 dwords
+        assert_eq!(count, 87);
         assert_eq!(buf[0], PIPELINE_SELECT_GPGPU);
         assert_eq!(buf[2], STATE_BASE_ADDRESS_DW0);
         assert_eq!(buf[5], 0); // L1 WBP
@@ -1631,17 +2059,20 @@ mod tests {
         assert_eq!(buf[25], (1 << 31) | (1 << 15)); // Large GRF enabled
         assert_eq!(buf[27], CFE_STATE_DW0);
         assert_eq!(buf[30], 2047 << 16);
-        assert_eq!(buf[33], COMPUTE_WALKER_DW0 | COMPUTE_WALKER_SYSTOLIC_ENABLE);
-        assert_eq!(buf[33 + 4], (1 << 30) | (1 << 25) | (1 << 17)); // SIMD16 + inline
-        assert_eq!(buf[33 + 5], 0x0000_FFFF);
-        assert_eq!(buf[33 + 7], 32);
-        assert_eq!(buf[33 + 8], 16);
-        assert_eq!(buf[33 + 19], 0x1_0000); // Kernel Start Pointer
-        assert_eq!(buf[33 + 24], (1 << 28) | (2 << 26) | (3 << 16) | 2); // B1, TG2, 4K SLM, 2 threads
-        assert_eq!(buf[33 + 26], 1); // Preferred SLM Allocation Size = 16K
-        assert_eq!(buf[33 + 36], 0x1000);
-        assert_eq!(buf[33 + 38], 0x2000);
-        assert_eq!(buf[79], MI_BATCH_BUFFER_END);
+        // Leading PIPE_CONTROL invalidates icache + TLB before COMPUTE_WALKER runs.
+        assert_ne!(buf[34] & PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE, 0);
+        assert_ne!(buf[34] & PIPE_CONTROL_TLB_INVALIDATE, 0);
+        assert_eq!(buf[39], COMPUTE_WALKER_DW0 | COMPUTE_WALKER_SYSTOLIC_ENABLE);
+        assert_eq!(buf[39 + 4], (1 << 30) | (1 << 25) | (1 << 17)); // SIMD16 + inline
+        assert_eq!(buf[39 + 5], 0x0000_FFFF);
+        assert_eq!(buf[39 + 7], 32);
+        assert_eq!(buf[39 + 8], 16);
+        assert_eq!(buf[39 + 19], 0x1_0000); // Kernel Start Pointer
+        assert_eq!(buf[39 + 24], (1 << 28) | (2 << 26) | (3 << 16) | 2); // B1, TG2, 4K SLM, 2 threads
+        assert_eq!(buf[39 + 26], 1); // Preferred SLM Allocation Size = 16K
+        assert_eq!(buf[39 + 36], 0x1000);
+        assert_eq!(buf[39 + 38], 0x2000);
+        assert_eq!(buf[85], MI_BATCH_BUFFER_END);
 
         // Slim steady-state batch omits 33 dwords of PIPELINE_SELECT/SBA/SCM/CFE -> 48 dwords.
         let slim = encode_compute_batch_ex(
@@ -1699,5 +2130,13 @@ mod tests {
         let mc = parse_ze_info(clean);
         assert_eq!(mc.spill_mem_size, 0);
         assert_eq!(mc.grf_count, 256);
+    }
+
+    #[test]
+    fn bcs_align_16_handles_aligned_and_unaligned_edges() {
+        assert_eq!(bcs_align_16(0x1000_0000, 4096), (0x1000_0000, 0, 4096, 0));
+        assert_eq!(bcs_align_16(0x1000_0003, 73), (0x1000_0000, 3, 80, 4));
+        assert_eq!(bcs_align_16(0x1000_000F, 1), (0x1000_0000, 15, 16, 0));
+        assert_eq!(bcs_align_16(0x1000_000F, 2), (0x1000_0000, 15, 32, 15));
     }
 }

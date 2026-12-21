@@ -38,10 +38,16 @@ pub const PCI_DEVICE_RTX_A40: u16 = 0x2235;
 pub const PCI_DEVICE_RTX_A10: u16 = 0x2236;
 
 /// Known Intel Arc Battlemage (Xe2-HPG: BMG-G21 / BMG-G31) PCI device IDs.
+pub const PCI_DEVICE_BMG_G21_0: u16 = 0xE202;
+pub const PCI_DEVICE_BMG_G21_1: u16 = 0xE209;
 pub const PCI_DEVICE_ARC_B580: u16 = 0xE20B;
 pub const PCI_DEVICE_ARC_B570: u16 = 0xE20C;
+pub const PCI_DEVICE_BMG_G21_2: u16 = 0xE20D;
+pub const PCI_DEVICE_BMG_G21_3: u16 = 0xE210;
 pub const PCI_DEVICE_ARC_PRO_B60: u16 = 0xE211;
 pub const PCI_DEVICE_ARC_PRO_B50: u16 = 0xE212;
+pub const PCI_DEVICE_ARC_PRO_B60_DUAL: u16 = 0xE215;
+pub const PCI_DEVICE_ARC_PRO_B60_ALT: u16 = 0xE216;
 pub const PCI_DEVICE_BMG_G31_0: u16 = 0xE220;
 pub const PCI_DEVICE_BMG_G31_1: u16 = 0xE221;
 pub const PCI_DEVICE_BMG_G31_2: u16 = 0xE222;
@@ -91,10 +97,16 @@ impl PciDevice {
         self.is_intel_gpu()
             && matches!(
                 self.device_id,
-                PCI_DEVICE_ARC_B580
+                PCI_DEVICE_BMG_G21_0
+                    | PCI_DEVICE_BMG_G21_1
+                    | PCI_DEVICE_ARC_B580
                     | PCI_DEVICE_ARC_B570
+                    | PCI_DEVICE_BMG_G21_2
+                    | PCI_DEVICE_BMG_G21_3
                     | PCI_DEVICE_ARC_PRO_B60
                     | PCI_DEVICE_ARC_PRO_B50
+                    | PCI_DEVICE_ARC_PRO_B60_DUAL
+                    | PCI_DEVICE_ARC_PRO_B60_ALT
                     | PCI_DEVICE_BMG_G31_0
                     | PCI_DEVICE_BMG_G31_1
                     | PCI_DEVICE_BMG_G31_2
