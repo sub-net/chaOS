@@ -1666,7 +1666,9 @@ impl CcsRuntime {
         if src.is_empty() {
             return Ok(());
         }
-        if end > self.bar2_size {
+        // Use pipelined hardware BCS0 DMA for anything above BAR2 OR bulk uploads >= 64 KiB
+        // (even with full ReBAR, uncached CPU BAR2 writes are ~0.07 GiB/s vs BCS0 DMA ~0.38+ GiB/s).
+        if end > self.bar2_size || (src.len() >= 65_536 && self.bcs_lrc.is_some()) {
             return self.write_vram_dma(vram_off, src);
         }
         let dst = (self.bar2_addr + vram_off) as usize as *mut u8;
