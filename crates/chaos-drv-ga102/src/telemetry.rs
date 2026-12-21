@@ -1023,6 +1023,31 @@ pub(crate) fn set_tgp_power_limit(
     max_polls: u32,
     log_sink: &mut impl Write,
 ) -> u32 {
+    set_tgp_power_limit_mw(
+        bar0,
+        session,
+        client,
+        subdev,
+        DEFAULT_POWER_LIMIT_MW,
+        true,
+        max_polls,
+        log_sink,
+    )
+}
+
+/// Set (or query when `req_mw == 0`) the Total GPU Power (TGP) cap via GSP-RM PMGR policy control
+/// and verify read-back. Clamped to `[150 W, 600 W]` and VBIOS hardware limits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_tgp_power_limit_mw(
+    bar0: &MmioRegion,
+    session: &mut GspSession,
+    client: u32,
+    subdev: u32,
+    req_mw: u32,
+    clamp_to_before: bool,
+    max_polls: u32,
+    log_sink: &mut impl Write,
+) -> u32 {
     let probed_idx = discover_tgp_policy_idx(bar0, session, client, subdev, max_polls);
     let (policy_idx, pwr_before_mw, get_cmd, set_cmd) = if let Some((before, g, s)) =
         query_tgp_limit_for_idx(bar0, session, client, subdev, probed_idx, max_polls)
@@ -1048,10 +1073,15 @@ pub(crate) fn set_tgp_power_limit(
         )
     };
 
-    let target_mw = if pwr_before_mw > 0 && pwr_before_mw < DEFAULT_POWER_LIMIT_MW {
+    if req_mw == 0 {
+        return pwr_before_mw;
+    }
+
+    let clamped_req = req_mw.clamp(150_000, 600_000);
+    let target_mw = if clamp_to_before && pwr_before_mw > 0 && pwr_before_mw < clamped_req {
         pwr_before_mw
     } else {
-        DEFAULT_POWER_LIMIT_MW
+        clamped_req
     };
 
     let mut set_p = [0u8; 12];
