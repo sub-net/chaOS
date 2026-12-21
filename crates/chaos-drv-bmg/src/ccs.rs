@@ -808,6 +808,7 @@ pub struct CcsRuntime {
     icache_dirty: bool,
     tlb_dirty: bool,
     vram_cache_dirty: bool,
+    hw_max_threads: u16,
     dispatch_count: u64,
     last_gpu_us: u32,
 }
@@ -964,9 +965,22 @@ impl CcsRuntime {
             icache_dirty: true,
             tlb_dirty: true,
             vram_cache_dirty: true,
+            hw_max_threads: 2047,
             dispatch_count: 0,
             last_gpu_us: 0,
         })
+    }
+
+    /// Set the hardware `CFE_STATE.Maximum Number of Threads` ceiling (e.g. `1279` on 20-core
+    /// `BMG-G21` Arc Pro B60, `2047` on 32-core `BMG-G31` Arc Pro B70). Every dispatched kernel's
+    /// `KernelConfig::max_threads` is clamped to this ceiling.
+    pub fn set_hw_max_threads(&mut self, max_threads: u16) {
+        self.hw_max_threads = max_threads.max(63);
+        self.cached_pipeline = None;
+    }
+
+    pub const fn hw_max_threads(&self) -> u16 {
+        self.hw_max_threads
     }
 
     pub const fn bar2_addr(&self) -> u64 {
@@ -1561,10 +1575,11 @@ impl CcsRuntime {
         let fence_magic = CCS_RT_FENCE_PREFIX | self.fence_seq;
         self.fence_seq = self.fence_seq.wrapping_add(1).max(1);
 
+        let eff_max_threads = loaded.cfg.max_threads.min(self.hw_max_threads);
         let pipe_key = (
             loaded.cfg.l1_uncached,
             loaded.cfg.large_grf,
-            loaded.cfg.max_threads,
+            eff_max_threads,
         );
         let emit_pipeline_state = self.cached_pipeline != Some(pipe_key);
         let flags = BatchFlags {
@@ -1593,7 +1608,7 @@ impl CcsRuntime {
                 pref_slm_size_enc: encode_xe2_pref_slm_size(loaded.cfg.slm_bytes),
                 num_barriers_enc: loaded.cfg.num_barriers_enc,
                 threads_per_tg: loaded.cfg.threads_per_tg,
-                max_threads: loaded.cfg.max_threads,
+                max_threads: eff_max_threads,
                 num_groups_x: params.num_groups[0],
                 num_groups_y: params.num_groups[1],
                 num_groups_z: params.num_groups[2],
@@ -1721,10 +1736,11 @@ impl CcsRuntime {
             }
             ind_cursor += ind_len;
 
+            let eff_max_threads = loaded.cfg.max_threads.min(self.hw_max_threads);
             let pipe_key = (
                 loaded.cfg.l1_uncached,
                 loaded.cfg.large_grf,
-                loaded.cfg.max_threads,
+                eff_max_threads,
             );
             let need_pipe = cur_pipe != Some(pipe_key);
             let needed_dw = (if need_pipe { 33 } else { 0 }) + 40 + 6 + 2;
@@ -1745,7 +1761,7 @@ impl CcsRuntime {
                 pref_slm_size_enc: encode_xe2_pref_slm_size(loaded.cfg.slm_bytes),
                 num_barriers_enc: loaded.cfg.num_barriers_enc,
                 threads_per_tg: loaded.cfg.threads_per_tg,
-                max_threads: loaded.cfg.max_threads,
+                max_threads: eff_max_threads,
                 num_groups_x: step.num_groups[0],
                 num_groups_y: step.num_groups[1],
                 num_groups_z: step.num_groups[2],

@@ -16,7 +16,7 @@ use crate::ggtt::{
     self, GgttAllocator, GgttError, PAT_IDX_SYSMEM_UC_COH1, PAT_IDX_SYSMEM_WB_COH1, clflush_range,
     init_xe2_pat_and_mocs,
 };
-use crate::gpu::GGTT_OFFSET;
+use crate::gpu::{GGTT_OFFSET, GmdId, XE2_HPG_G21_RELEASE, XE2_HPG_G31_RELEASE};
 
 // Re-export GGTT/PAT symbols previously defined in `guc.rs` for convenience.
 pub use crate::ggtt::{
@@ -1060,6 +1060,33 @@ pub fn fetch_hwconfig(
     Ok(parse_hwconfig_blob(&buf.as_slice()[..size as usize]))
 }
 
+/// Compute Xe2 `CFE_STATE.Maximum Number of Threads` (`total_hw_threads - 1`) from
+/// live `GET_HWCONFIG` data, falling back to `GMD_ID` (`BMG-G21` = 1279, `BMG-G31` = 2047).
+pub fn compute_max_hw_threads(hwcfg: Option<&HwConfigInfo>, gmd: GmdId) -> u16 {
+    if let Some(hc) = hwcfg
+        && hc.max_subslices > 0
+        && hc.max_eu_per_dss > 0
+    {
+        let tpe = if hc.threads_per_eu > 0 {
+            hc.threads_per_eu
+        } else {
+            8
+        };
+        let total = hc
+            .max_subslices
+            .saturating_mul(hc.max_eu_per_dss)
+            .saturating_mul(tpe);
+        if (64..=4096).contains(&total) {
+            return (total - 1) as u16;
+        }
+    }
+    match gmd.release {
+        XE2_HPG_G21_RELEASE => (20 * 8 * 8 - 1) as u16, // 1279 (20 Xe2-cores: Arc Pro B60 / B580)
+        XE2_HPG_G31_RELEASE => (32 * 8 * 8 - 1) as u16, // 2047 (32 Xe2-cores: Arc Pro B70)
+        _ => (20 * 8 * 8 - 1) as u16,
+    }
+}
+
 /// Write, fence, read back, and verify `qwords` 64-bit words in GPU BAR2 (`LMEMBAR`) VRAM.
 ///
 /// # Safety
@@ -1339,6 +1366,26 @@ mod tests {
         assert_eq!(info.max_eu_per_dss, 8);
         assert_eq!(info.max_ccs, 4);
         assert_eq!(info.max_bcs, 2);
+
+        let g21 = GmdId::decode((20u32 << 22) | (1u32 << 14));
+        let g31 = GmdId::decode((20u32 << 22) | (2u32 << 14));
+        assert_eq!(compute_max_hw_threads(Some(&info), g31), 2047);
+        assert_eq!(compute_max_hw_threads(None, g21), 1279);
+        assert_eq!(compute_max_hw_threads(None, g31), 2047);
+        let b60_hc = HwConfigInfo {
+            max_subslices: 20,
+            max_eu_per_dss: 8,
+            threads_per_eu: 8,
+            ..HwConfigInfo::default()
+        };
+        assert_eq!(compute_max_hw_threads(Some(&b60_hc), g21), 1279);
+        let b50_hc = HwConfigInfo {
+            max_subslices: 16,
+            max_eu_per_dss: 8,
+            threads_per_eu: 0,
+            ..HwConfigInfo::default()
+        };
+        assert_eq!(compute_max_hw_threads(Some(&b50_hc), g21), 1023);
     }
 
     #[test]
