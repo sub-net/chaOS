@@ -10,7 +10,7 @@ use core::ptr;
 use r_efi::efi;
 use r_efi::protocols::{file, loaded_image, simple_file_system};
 
-pub const MAX_STAGED_FILES: usize = 16;
+pub const MAX_STAGED_FILES: usize = 24;
 
 /// File staged into `EfiLoaderData` physical pages before `ExitBootServices()`.
 ///

@@ -52,9 +52,11 @@ pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0001_0000;
 pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0002_0000;
 pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0020_0000;
 pub const GPU_VA_CCS_RT_ARENA_BASE: u64 = 0x0000_0004_0100_0000;
-/// Fixed PPGTT VAs for BCS0 non-ReBAR DMA staging buffer (2 MiB coherent sysmem) and fence.
+/// Fixed PPGTT VAs for double-buffered BCS0 non-ReBAR DMA staging buffers (2 x 4 MiB coherent
+/// sysmem) and the BCS0 completion fence page.
 pub const GPU_VA_BCS_STAGING: u64 = 0x0000_0005_0000_0000;
-pub const GPU_VA_BCS_FENCE: u64 = 0x0000_0005_0020_0000;
+pub const GPU_VA_BCS_STAGING_1: u64 = 0x0000_0005_0040_0000;
+pub const GPU_VA_BCS_FENCE: u64 = 0x0000_0005_0080_0000;
 /// Linear 2 MiB-page PPGTT mirror of `[0 .. usable_vram_size)` used by BCS0 DMA (`PAT_IDX_VRAM_UC`).
 pub const GPU_VA_VRAM_LINEAR_BASE: u64 = 0x0000_0100_0000_0000;
 
@@ -70,8 +72,10 @@ pub const CCS_BATCH_BYTES: usize = 32 * 1024;
 pub const CCS_INDIRECT_BYTES: usize = 16 * 1024;
 /// Size of the reusable coherent sysmem compute RPC arena (256 KiB: covers 0x00000..0x40000).
 pub const CCS_ARENA_BYTES: usize = 256 * 1024;
-/// Size of the coherent sysmem BCS0 DMA staging buffer (2 MiB = 512 x 4 KiB pages per BLT).
-pub const BCS_STAGING_BYTES: usize = 2 * 1024 * 1024;
+/// Size of each coherent sysmem BCS0 DMA staging buffer (4 MiB; double-buffered = 8 MiB total).
+pub const BCS_STAGING_BYTES: usize = 4 * 1024 * 1024;
+/// Row pitch for bulk `XY_FAST_COPY_BLT` transfers (16 KiB = 4096 dwords/row; 4 MiB = 256 rows).
+const BCS_BLT_ROW_BYTES: usize = 16 * 1024;
 /// Maximum payload bytes per single BCS0 staging pass (reserves 32 B for 16-byte head/tail RMW).
 const BCS_MAX_CHUNK_BYTES: usize = BCS_STAGING_BYTES - 32;
 
@@ -792,7 +796,7 @@ pub struct CcsRuntime {
     ppgtt: Ppgtt,
     ccs_lrc: Xe2Lrc,
     bcs_lrc: Option<Xe2Lrc>,
-    bcs_staging_buf: Option<DmaBuf>,
+    bcs_staging_bufs: Option<[DmaBuf; 2]>,
     bcs_fence_buf: Option<DmaBuf>,
     bcs_fence_seq: u64,
     bcs_max_polls: u32,
@@ -808,6 +812,7 @@ pub struct CcsRuntime {
     icache_dirty: bool,
     tlb_dirty: bool,
     vram_cache_dirty: bool,
+    hw_xe_cores: u32,
     hw_max_threads: u16,
     dispatch_count: u64,
     last_gpu_us: u32,
@@ -901,19 +906,32 @@ impl CcsRuntime {
             )
             .map_err(CcsError::Ppgtt)?;
 
-        // Optional BCS0 GPU DMA mover for full VRAM access without ReBAR (2 MiB staging + linear VRAM mirror).
-        let (bcs_staging_buf, bcs_fence_buf) = if let Some(bcs) = bcs_lrc.as_mut() {
-            let staging = dma
+        // Optional double-buffered BCS0 GPU DMA mover for full VRAM access without ReBAR
+        // (2 x 4 MiB coherent sysmem staging buffers + linear 2 MiB-page VRAM mirror).
+        let (bcs_staging_bufs, bcs_fence_buf) = if let Some(bcs) = bcs_lrc.as_mut() {
+            let staging0 = dma
+                .alloc_zeroed(BCS_STAGING_BYTES, PAGE_SIZE)
+                .map_err(CcsError::Dma)?;
+            let staging1 = dma
                 .alloc_zeroed(BCS_STAGING_BYTES, PAGE_SIZE)
                 .map_err(CcsError::Dma)?;
             let bfence = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE).map_err(CcsError::Dma)?;
-            clflush_range(staging.ptr(), staging.len());
+            clflush_range(staging0.ptr(), staging0.len());
+            clflush_range(staging1.ptr(), staging1.len());
             clflush_range(bfence.ptr(), bfence.len());
             ppgtt
                 .map_sysmem_4k(
                     GPU_VA_BCS_STAGING,
-                    staging.phys(),
-                    staging.len(),
+                    staging0.phys(),
+                    staging0.len(),
+                    PAT_IDX_SYSMEM_UC_COH1,
+                )
+                .map_err(CcsError::Ppgtt)?;
+            ppgtt
+                .map_sysmem_4k(
+                    GPU_VA_BCS_STAGING_1,
+                    staging1.phys(),
+                    staging1.len(),
                     PAT_IDX_SYSMEM_UC_COH1,
                 )
                 .map_err(CcsError::Ppgtt)?;
@@ -933,7 +951,7 @@ impl CcsRuntime {
                 .map_vram_2m(GPU_VA_VRAM_LINEAR_BASE, 0, linear_len, PAT_IDX_VRAM_UC)
                 .map_err(CcsError::Ppgtt)?;
             register_context(&bar0, &mut ctb, bcs, max_polls).map_err(CcsError::Submit)?;
-            (Some(staging), Some(bfence))
+            (Some([staging0, staging1]), Some(bfence))
         } else {
             (None, None)
         };
@@ -949,7 +967,7 @@ impl CcsRuntime {
             ppgtt,
             ccs_lrc,
             bcs_lrc,
-            bcs_staging_buf,
+            bcs_staging_bufs,
             bcs_fence_buf,
             bcs_fence_seq: 1,
             bcs_max_polls: max_polls.max(20_000_000),
@@ -965,10 +983,19 @@ impl CcsRuntime {
             icache_dirty: true,
             tlb_dirty: true,
             vram_cache_dirty: true,
+            hw_xe_cores: 32,
             hw_max_threads: 2047,
             dispatch_count: 0,
             last_gpu_us: 0,
         })
+    }
+
+    /// Set the hardware Xe2-core count (`20` on Arc Pro B60, `32` on Arc Pro B70) and
+    /// `CFE_STATE.Maximum Number of Threads` ceiling (`1279` on B60, `2047` on B70).
+    pub fn set_hw_geometry(&mut self, xe_cores: u32, max_threads: u16) {
+        self.hw_xe_cores = xe_cores.max(1);
+        self.hw_max_threads = max_threads.max(63);
+        self.cached_pipeline = None;
     }
 
     /// Set the hardware `CFE_STATE.Maximum Number of Threads` ceiling (e.g. `1279` on 20-core
@@ -977,6 +1004,10 @@ impl CcsRuntime {
     pub fn set_hw_max_threads(&mut self, max_threads: u16) {
         self.hw_max_threads = max_threads.max(63);
         self.cached_pipeline = None;
+    }
+
+    pub const fn xe_cores(&self) -> u32 {
+        self.hw_xe_cores
     }
 
     pub const fn hw_max_threads(&self) -> u16 {
@@ -1158,37 +1189,65 @@ impl CcsRuntime {
         Ok(())
     }
 
-    /// Execute a single synchronous 16-byte-aligned BCS0 `XY_FAST_COPY_BLT` transfer
-    /// (`byte_len` must be a non-zero multiple of 16, `<= BCS_STAGING_BYTES`).
-    fn bcs_submit_copy_16b(
+    #[inline]
+    const fn bcs_staging_va(slot: usize) -> u64 {
+        if slot == 0 {
+            GPU_VA_BCS_STAGING
+        } else {
+            GPU_VA_BCS_STAGING_1
+        }
+    }
+
+    /// Enqueue an asynchronous 16-byte-aligned BCS0 `XY_FAST_COPY_BLT` transfer using 16 KiB
+    /// bulk rows (`4096` dwords/row) and return the completion fence token for [`Self::bcs_wait_fence`].
+    fn bcs_enqueue_copy_16b(
         &mut self,
         src_va: u64,
         dst_va: u64,
         byte_len: usize,
-    ) -> Result<(), CcsError> {
+    ) -> Result<u64, CcsError> {
         let Some(bcs) = self.bcs_lrc.as_mut() else {
             return Err(CcsError::BcsNotConfigured);
         };
-        let Some(fence_buf) = self.bcs_fence_buf.as_ref() else {
+        if self.bcs_fence_buf.is_none() {
             return Err(CcsError::BcsNotConfigured);
-        };
+        }
         debug_assert!(byte_len > 0 && (byte_len & 15) == 0 && byte_len <= BCS_STAGING_BYTES);
         debug_assert!((src_va & 15) == 0 && (dst_va & 15) == 0);
 
-        let full_pages = byte_len / PAGE_SIZE;
-        let rem_bytes = byte_len % PAGE_SIZE;
-
         let _ = self.ctb.drain_g2h();
-        if full_pages > 0 {
-            emit_xy_fast_copy_blt_linear(bcs, src_va, dst_va, PAGE_SIZE as u16, full_pages as u16)
-                .map_err(CcsError::Lrc)?;
-        }
-        if rem_bytes > 0 {
-            let tail_off = (full_pages * PAGE_SIZE) as u64;
+        let mut off = 0usize;
+        let bulk_rows = byte_len / BCS_BLT_ROW_BYTES;
+        if bulk_rows > 0 {
             emit_xy_fast_copy_blt_linear(
                 bcs,
-                src_va + tail_off,
-                dst_va + tail_off,
+                src_va,
+                dst_va,
+                BCS_BLT_ROW_BYTES as u16,
+                bulk_rows as u16,
+            )
+            .map_err(CcsError::Lrc)?;
+            off = bulk_rows * BCS_BLT_ROW_BYTES;
+        }
+        let rem_after_bulk = byte_len - off;
+        let full_pages = rem_after_bulk / PAGE_SIZE;
+        if full_pages > 0 {
+            emit_xy_fast_copy_blt_linear(
+                bcs,
+                src_va + off as u64,
+                dst_va + off as u64,
+                PAGE_SIZE as u16,
+                full_pages as u16,
+            )
+            .map_err(CcsError::Lrc)?;
+            off += full_pages * PAGE_SIZE;
+        }
+        let rem_bytes = byte_len - off;
+        if rem_bytes > 0 {
+            emit_xy_fast_copy_blt_linear(
+                bcs,
+                src_va + off as u64,
+                dst_va + off as u64,
                 rem_bytes as u16,
                 1,
             )
@@ -1200,6 +1259,20 @@ impl CcsRuntime {
         emit_mi_flush_dw_qw(bcs, GPU_VA_BCS_FENCE, fence_val, false).map_err(CcsError::Lrc)?;
         schedule_context(&self.bar0, &mut self.ctb, bcs, self.bcs_max_polls)
             .map_err(CcsError::Submit)?;
+
+        self.bcs_dma_ops = self.bcs_dma_ops.saturating_add(1);
+        self.bcs_dma_bytes = self.bcs_dma_bytes.saturating_add(byte_len as u64);
+        Ok(fence_val)
+    }
+
+    /// Wait for a previously enqueued BCS0 completion fence.
+    fn bcs_wait_fence(&self, fence_val: u64) -> Result<(), CcsError> {
+        let Some(bcs) = self.bcs_lrc.as_ref() else {
+            return Err(CcsError::BcsNotConfigured);
+        };
+        let Some(fence_buf) = self.bcs_fence_buf.as_ref() else {
+            return Err(CcsError::BcsNotConfigured);
+        };
         wait_fence_eq(
             &self.bar0,
             bcs.engine.mmio_base(),
@@ -1207,14 +1280,23 @@ impl CcsRuntime {
             fence_val,
             self.bcs_max_polls,
         )
-        .map_err(CcsError::Submit)?;
-
-        self.bcs_dma_ops = self.bcs_dma_ops.saturating_add(1);
-        self.bcs_dma_bytes = self.bcs_dma_bytes.saturating_add(byte_len as u64);
-        Ok(())
+        .map_err(CcsError::Submit)
     }
 
-    /// Copy `src` into GDDR6 VRAM at any `vram_off` (`< vram_size`) via BCS0 GPU DMA,
+    /// Execute a single synchronous 16-byte-aligned BCS0 `XY_FAST_COPY_BLT` transfer
+    /// (`byte_len` must be a non-zero multiple of 16, `<= BCS_STAGING_BYTES`).
+    fn bcs_submit_copy_16b(
+        &mut self,
+        src_va: u64,
+        dst_va: u64,
+        byte_len: usize,
+    ) -> Result<(), CcsError> {
+        let fence_val = self.bcs_enqueue_copy_16b(src_va, dst_va, byte_len)?;
+        self.bcs_wait_fence(fence_val)
+    }
+
+    /// Copy `src` into GDDR6 VRAM at any `vram_off` (`< vram_size`) via double-buffered pipelined
+    /// BCS0 GPU DMA (overlapping CPU copy + `clflush` into buffer B with PCIe DMA from buffer A),
     /// handling arbitrary byte offsets and lengths via 16-byte RMW edge preservation.
     pub fn write_vram_dma(&mut self, vram_off: u64, src: &[u8]) -> Result<(), CcsError> {
         let byte_len = src.len() as u64;
@@ -1227,55 +1309,79 @@ impl CcsRuntime {
         if src.is_empty() {
             return Ok(());
         }
-        if self.bcs_lrc.is_none() || self.bcs_staging_buf.is_none() {
+        if self.bcs_lrc.is_none() || self.bcs_staging_bufs.is_none() {
             return Err(CcsError::BcsNotConfigured);
         }
 
         let mut pos = 0usize;
+        let mut slot = 0usize;
+        let mut pending_fence: Option<u64> = None;
+
         while pos < src.len() {
             let chunk_len = (src.len() - pos).min(BCS_MAX_CHUNK_BYTES);
             let cur_off = vram_off + pos as u64;
             let (aligned_off, head_pad, aligned_len, tail_pad) = bcs_align_16(cur_off, chunk_len);
             let vram_va = GPU_VA_VRAM_LINEAR_BASE + aligned_off;
+            let stage_va = Self::bcs_staging_va(slot);
 
-            // Preserve leading/trailing untouched bytes inside 16-byte edge blocks via RMW.
-            if head_pad != 0 {
-                self.bcs_submit_copy_16b(vram_va, GPU_VA_BCS_STAGING, 16)?;
-                if let Some(staging) = self.bcs_staging_buf.as_ref() {
-                    clflush_range(staging.ptr(), 16);
+            // Edge chunks that require read-modify-write drain any in-flight DMA first so edge
+            // bytes cannot race with an earlier adjacent transfer.
+            if head_pad != 0 || tail_pad != 0 {
+                if let Some(f) = pending_fence.take() {
+                    self.bcs_wait_fence(f)?;
                 }
-            }
-            if tail_pad != 0 {
-                let last_16_off = aligned_off + (aligned_len - 16) as u64;
-                if head_pad == 0 || last_16_off != aligned_off {
-                    let dst_va = GPU_VA_BCS_STAGING + (aligned_len - 16) as u64;
-                    self.bcs_submit_copy_16b(GPU_VA_VRAM_LINEAR_BASE + last_16_off, dst_va, 16)?;
-                    if let Some(staging) = self.bcs_staging_buf.as_ref() {
-                        unsafe {
-                            clflush_range(staging.ptr().add(aligned_len - 16), 16);
+                if head_pad != 0 {
+                    self.bcs_submit_copy_16b(vram_va, stage_va, 16)?;
+                    if let Some(bufs) = self.bcs_staging_bufs.as_ref() {
+                        clflush_range(bufs[slot].ptr(), 16);
+                    }
+                }
+                if tail_pad != 0 {
+                    let last_16_off = aligned_off + (aligned_len - 16) as u64;
+                    if head_pad == 0 || last_16_off != aligned_off {
+                        let dst_va = stage_va + (aligned_len - 16) as u64;
+                        self.bcs_submit_copy_16b(GPU_VA_VRAM_LINEAR_BASE + last_16_off, dst_va, 16)?;
+                        if let Some(bufs) = self.bcs_staging_bufs.as_ref() {
+                            unsafe {
+                                clflush_range(bufs[slot].ptr().add(aligned_len - 16), 16);
+                            }
                         }
                     }
                 }
             }
 
-            if let Some(staging) = self.bcs_staging_buf.as_mut() {
+            // Stage + flush into `bufs[slot]` while BCS0 is still DMA-ing `bufs[1 - slot]`.
+            if let Some(bufs) = self.bcs_staging_bufs.as_mut() {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         src.as_ptr().add(pos),
-                        staging.ptr().add(head_pad),
+                        bufs[slot].ptr().add(head_pad),
                         chunk_len,
                     );
                 }
-                clflush_range(staging.ptr(), aligned_len);
+                clflush_range(bufs[slot].ptr(), aligned_len);
             }
-            self.bcs_submit_copy_16b(GPU_VA_BCS_STAGING, vram_va, aligned_len)?;
+
+            // Wait for the previous staging buffer to finish before submitting the next BLT so
+            // GuC/BCS0 never exceeds one in-flight ring slot and `bufs[1 - slot]` is immediately
+            // reusable on the next iteration.
+            if let Some(f) = pending_fence.take() {
+                self.bcs_wait_fence(f)?;
+            }
+            let f = self.bcs_enqueue_copy_16b(stage_va, vram_va, aligned_len)?;
+            pending_fence = Some(f);
+            slot ^= 1;
             pos += chunk_len;
+        }
+        if let Some(f) = pending_fence.take() {
+            self.bcs_wait_fence(f)?;
         }
         self.vram_cache_dirty = true;
         Ok(())
     }
 
-    /// Copy GDDR6 VRAM from any `vram_off` (`< vram_size`) into `dst` via BCS0 GPU DMA.
+    /// Copy GDDR6 VRAM from any `vram_off` (`< vram_size`) into `dst` via double-buffered
+    /// pipelined BCS0 GPU DMA (overlapping PCIe read of chunk N+1 with CPU readback of chunk N).
     pub fn read_vram_dma(&mut self, vram_off: u64, dst: &mut [u8]) -> Result<(), CcsError> {
         let byte_len = dst.len() as u64;
         if vram_off
@@ -1287,30 +1393,97 @@ impl CcsRuntime {
         if dst.is_empty() {
             return Ok(());
         }
-        if self.bcs_lrc.is_none() || self.bcs_staging_buf.is_none() {
+        if self.bcs_lrc.is_none() || self.bcs_staging_bufs.is_none() {
             return Err(CcsError::BcsNotConfigured);
         }
 
         let mut pos = 0usize;
-        while pos < dst.len() {
-            let chunk_len = (dst.len() - pos).min(BCS_MAX_CHUNK_BYTES);
-            let cur_off = vram_off + pos as u64;
-            let (aligned_off, head_pad, aligned_len, _tail_pad) = bcs_align_16(cur_off, chunk_len);
-            let vram_va = GPU_VA_VRAM_LINEAR_BASE + aligned_off;
+        let mut cur_slot = 0usize;
+        let first_len = dst.len().min(BCS_MAX_CHUNK_BYTES);
+        let (first_off, mut cur_head_pad, mut cur_aligned_len, _) =
+            bcs_align_16(vram_off, first_len);
+        let mut cur_chunk_len = first_len;
+        let mut cur_fence = self.bcs_enqueue_copy_16b(
+            GPU_VA_VRAM_LINEAR_BASE + first_off,
+            Self::bcs_staging_va(cur_slot),
+            cur_aligned_len,
+        )?;
 
-            self.bcs_submit_copy_16b(vram_va, GPU_VA_BCS_STAGING, aligned_len)?;
-            if let Some(staging) = self.bcs_staging_buf.as_ref() {
-                clflush_range(staging.ptr(), aligned_len);
+        loop {
+            self.bcs_wait_fence(cur_fence)?;
+            let next_pos = pos + cur_chunk_len;
+            let next_slot = cur_slot ^ 1;
+            let next_info = if next_pos < dst.len() {
+                let next_len = (dst.len() - next_pos).min(BCS_MAX_CHUNK_BYTES);
+                let (next_off, next_head_pad, next_aligned_len, _) =
+                    bcs_align_16(vram_off + next_pos as u64, next_len);
+                let nf = self.bcs_enqueue_copy_16b(
+                    GPU_VA_VRAM_LINEAR_BASE + next_off,
+                    Self::bcs_staging_va(next_slot),
+                    next_aligned_len,
+                )?;
+                Some((next_len, next_head_pad, next_aligned_len, nf))
+            } else {
+                None
+            };
+
+            if let Some(bufs) = self.bcs_staging_bufs.as_ref() {
+                clflush_range(bufs[cur_slot].ptr(), cur_aligned_len);
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        staging.ptr().add(head_pad),
+                        bufs[cur_slot].ptr().add(cur_head_pad),
                         dst.as_mut_ptr().add(pos),
-                        chunk_len,
+                        cur_chunk_len,
                     );
                 }
             }
-            pos += chunk_len;
+
+            pos = next_pos;
+            match next_info {
+                Some((nl, nhp, nal, nf)) => {
+                    cur_slot = next_slot;
+                    cur_chunk_len = nl;
+                    cur_head_pad = nhp;
+                    cur_aligned_len = nal;
+                    cur_fence = nf;
+                }
+                None => break,
+            }
         }
+        Ok(())
+    }
+
+    /// Zero-copy BCS0 DMA directly from any already-PPGTT-mapped GPU VA (`src_gpu_va`, 16-byte
+    /// aligned, e.g. a mapped `ivshmem` bulk window) into GDDR6 VRAM at `vram_off`.
+    pub fn write_vram_dma_from_va(
+        &mut self,
+        src_gpu_va: u64,
+        vram_off: u64,
+        byte_len: usize,
+    ) -> Result<(), CcsError> {
+        if ((src_gpu_va | vram_off) & 15) != 0 || (byte_len & 15) != 0 {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if vram_off
+            .checked_add(byte_len as u64)
+            .is_none_or(|e| e > self.vram_size)
+        {
+            return Err(CcsError::InvalidVramRange);
+        }
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while pos < byte_len {
+            let chunk = (byte_len - pos).min(BCS_STAGING_BYTES);
+            self.bcs_submit_copy_16b(
+                src_gpu_va + pos as u64,
+                GPU_VA_VRAM_LINEAR_BASE + vram_off + pos as u64,
+                chunk,
+            )?;
+            pos += chunk;
+        }
+        self.vram_cache_dirty = true;
         Ok(())
     }
 

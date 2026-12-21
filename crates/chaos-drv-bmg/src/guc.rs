@@ -1060,6 +1060,21 @@ pub fn fetch_hwconfig(
     Ok(parse_hwconfig_blob(&buf.as_slice()[..size as usize]))
 }
 
+/// Compute Xe2-core (DSS/subslice) count from live `GET_HWCONFIG` data, falling back to
+/// `GMD_ID` (`BMG-G21` = 20 on Arc Pro B60 / B580, `BMG-G31` = 32 on Arc Pro B70).
+pub fn compute_xe_core_count(hwcfg: Option<&HwConfigInfo>, gmd: GmdId) -> u32 {
+    if let Some(hc) = hwcfg
+        && (1..=64).contains(&hc.max_subslices)
+    {
+        return hc.max_subslices;
+    }
+    match gmd.release {
+        XE2_HPG_G21_RELEASE => 20,
+        XE2_HPG_G31_RELEASE => 32,
+        _ => 20,
+    }
+}
+
 /// Compute Xe2 `CFE_STATE.Maximum Number of Threads` (`total_hw_threads - 1`) from
 /// live `GET_HWCONFIG` data, falling back to `GMD_ID` (`BMG-G21` = 1279, `BMG-G31` = 2047).
 pub fn compute_max_hw_threads(hwcfg: Option<&HwConfigInfo>, gmd: GmdId) -> u16 {
@@ -1369,6 +1384,9 @@ mod tests {
 
         let g21 = GmdId::decode((20u32 << 22) | (1u32 << 14));
         let g31 = GmdId::decode((20u32 << 22) | (2u32 << 14));
+        assert_eq!(compute_xe_core_count(Some(&info), g31), 32);
+        assert_eq!(compute_xe_core_count(None, g21), 20);
+        assert_eq!(compute_xe_core_count(None, g31), 32);
         assert_eq!(compute_max_hw_threads(Some(&info), g31), 2047);
         assert_eq!(compute_max_hw_threads(None, g21), 1279);
         assert_eq!(compute_max_hw_threads(None, g31), 2047);
@@ -1378,6 +1396,7 @@ mod tests {
             threads_per_eu: 8,
             ..HwConfigInfo::default()
         };
+        assert_eq!(compute_xe_core_count(Some(&b60_hc), g21), 20);
         assert_eq!(compute_max_hw_threads(Some(&b60_hc), g21), 1279);
         let b50_hc = HwConfigInfo {
             max_subslices: 16,
@@ -1385,6 +1404,7 @@ mod tests {
             threads_per_eu: 0,
             ..HwConfigInfo::default()
         };
+        assert_eq!(compute_xe_core_count(Some(&b50_hc), g21), 16);
         assert_eq!(compute_max_hw_threads(Some(&b50_hc), g21), 1023);
     }
 
