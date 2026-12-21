@@ -667,10 +667,15 @@ fn push_pipe_control(
     };
 
     let mut dw1 = PIPE_CONTROL_CS_STALL
-        | PIPE_CONTROL_FLUSH_LLC
         | PIPE_CONTROL_FLUSH_ENABLE
         | PIPE_CONTROL_DC_FLUSH_ENABLE
         | PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH;
+    // Only flush the LLC (L2 -> GDDR6) on fenced batch completion or explicit cache invalidation.
+    // Inter-walker barriers inside `dispatch_chain` flush L1 -> coherent L2 (`DC_FLUSH_ENABLE` +
+    // `UNTYPED_DATAPORT_FLUSH` + `HDC_PIPELINE_FLUSH`), keeping hot activations resident in L2.
+    if fence.is_some() || invalidate_icache || invalidate_tlb {
+        dw1 |= PIPE_CONTROL_FLUSH_LLC;
+    }
     if fence.is_some() {
         dw1 |= PIPE_CONTROL_QW_WRITE;
     }
