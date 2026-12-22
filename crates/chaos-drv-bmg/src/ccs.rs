@@ -64,7 +64,8 @@ pub const GPU_VA_VRAM_LINEAR_BASE: u64 = 0x0000_0100_0000_0000;
 pub const VRAM_CCS_ISA_BASE: u64 = 0x0100_0000;
 pub const VRAM_CCS_ARENA_BASE: u64 = 0x0120_0000;
 /// Number of distinct kernel ISA slots in `CcsRuntime` (32 x 64 KiB = 2 MiB total).
-pub const MAX_KERNEL_SLOTS: usize = 32;
+/// Maximum kernel slots in [`CcsRuntime`] (`96 * 64 KiB = 6 MiB`, well inside the `16 MiB` ISA window before `0x0200_0000`).
+pub const MAX_KERNEL_SLOTS: usize = 96;
 pub const KERNEL_SLOT_STRIDE: usize = 64 * 1024;
 /// Size of the CCS0 batch buffer (128 KiB = 32,768 dwords, ~700 chained walkers per submission).
 pub const CCS_BATCH_BYTES: usize = 128 * 1024;
@@ -759,6 +760,9 @@ pub struct ChainStep<'a> {
     pub num_groups: [u32; 3],
     pub inline_data: [u32; 8],
     pub indirect_data: &'a [u8],
+    /// Skip the inter-walker `PIPE_CONTROL` barrier before the next step when safe,
+    /// allowing independent walkers with identical pipeline state to run concurrently.
+    pub no_barrier: bool,
 }
 
 /// Per-dispatch parameters passed to [`CcsRuntime::dispatch`].
@@ -1983,19 +1987,41 @@ impl CcsRuntime {
             }
             push_compute_walker(batch_slice, &mut n, &desc, ind_start as u32);
             let is_last = idx + 1 == steps.len();
-            push_pipe_control(
-                batch_slice,
-                &mut n,
-                if is_last {
-                    Some((GPU_VA_CCS_RT_FENCE, fence_magic))
+            let next_changes_pipe = if !is_last {
+                let next_step = &steps[idx + 1];
+                if next_step.slot < MAX_KERNEL_SLOTS {
+                    if let Some(next_loaded) = self.kernels[next_step.slot] {
+                        let next_mt = next_loaded.cfg.max_threads.min(self.hw_max_threads);
+                        let next_key = (
+                            next_loaded.cfg.l1_uncached,
+                            next_loaded.cfg.large_grf,
+                            next_mt,
+                        );
+                        Some(next_key) != cur_pipe
+                    } else {
+                        true
+                    }
                 } else {
-                    None
-                },
-                icache_dirty,
-                tlb_dirty,
-            );
-            icache_dirty = false;
-            tlb_dirty = false;
+                    true
+                }
+            } else {
+                true
+            };
+            if is_last || !step.no_barrier || next_changes_pipe || icache_dirty || tlb_dirty {
+                push_pipe_control(
+                    batch_slice,
+                    &mut n,
+                    if is_last {
+                        Some((GPU_VA_CCS_RT_FENCE, fence_magic))
+                    } else {
+                        None
+                    },
+                    icache_dirty,
+                    tlb_dirty,
+                );
+                icache_dirty = false;
+                tlb_dirty = false;
+            }
         }
 
         batch_slice[n] = MI_BATCH_BUFFER_END;
