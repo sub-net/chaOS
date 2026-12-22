@@ -48,8 +48,8 @@ pub const GPU_VA_CCS_FENCE: u64 = 0x0000_0003_0060_0000;
 
 /// Fixed PPGTT GPU virtual addresses for the reusable multi-kernel `CcsRuntime`.
 pub const GPU_VA_CCS_RT_BATCH: u64 = 0x0000_0004_0000_0000;
-pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0001_0000;
-pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0002_0000;
+pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0004_0000;
+pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0008_0000;
 pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0020_0000;
 pub const GPU_VA_CCS_RT_ARENA_BASE: u64 = 0x0000_0004_0100_0000;
 /// Fixed PPGTT VAs for double-buffered BCS0 non-ReBAR DMA staging buffers (2 x 4 MiB coherent
@@ -66,10 +66,10 @@ pub const VRAM_CCS_ARENA_BASE: u64 = 0x0120_0000;
 /// Number of distinct kernel ISA slots in `CcsRuntime` (32 x 64 KiB = 2 MiB total).
 pub const MAX_KERNEL_SLOTS: usize = 32;
 pub const KERNEL_SLOT_STRIDE: usize = 64 * 1024;
-/// Size of the CCS0 batch buffer (32 KiB = 8,192 dwords, ~150 chained walkers per submission).
-pub const CCS_BATCH_BYTES: usize = 32 * 1024;
-/// Size of the CCS0 indirect payload buffer (16 KiB = 256 x 64 B records per chain).
-pub const CCS_INDIRECT_BYTES: usize = 16 * 1024;
+/// Size of the CCS0 batch buffer (128 KiB = 32,768 dwords, ~700 chained walkers per submission).
+pub const CCS_BATCH_BYTES: usize = 128 * 1024;
+/// Size of the CCS0 indirect payload buffer (64 KiB = 1,024 x 64 B records per chain).
+pub const CCS_INDIRECT_BYTES: usize = 64 * 1024;
 /// Size of the reusable coherent sysmem compute RPC arena (256 KiB: covers 0x00000..0x40000).
 pub const CCS_ARENA_BYTES: usize = 256 * 1024;
 /// Size of each coherent sysmem BCS0 DMA staging buffer (4 MiB; double-buffered = 8 MiB total).
@@ -1865,7 +1865,9 @@ impl CcsRuntime {
         let ind_slice = self.indirect_buf.as_mut_slice();
 
         let mut n = 0usize;
-        let mut ind_cursor = 0usize;
+        // Reserve bytes 0..64 as a shared zero indirect record for inline-only walkers.
+        let mut ind_cursor = 64usize;
+        let mut ind_dirty = false;
         let mut cur_pipe = self.cached_pipeline;
         let mut icache_dirty = self.icache_dirty;
         let mut tlb_dirty = self.tlb_dirty;
@@ -1894,27 +1896,23 @@ impl CcsRuntime {
             }
             let loaded = self.kernels[step.slot].ok_or(CcsError::KernelNotLoaded)?;
 
-            let ind_start = ind_cursor;
-            let ind_len = if step.indirect_data.is_empty() {
-                64usize
+            let (ind_start, ind_len) = if step.indirect_data.is_empty() {
+                (0usize, 64usize)
             } else {
-                step.indirect_data.len().div_ceil(64) * 64
-            };
-            if ind_start + ind_len > CCS_INDIRECT_BYTES {
-                return Err(CcsError::IndirectTooLarge);
-            }
-            if !step.indirect_data.is_empty() {
-                ind_slice[ind_start..ind_start + step.indirect_data.len()]
+                let start = ind_cursor;
+                let len = step.indirect_data.len().div_ceil(64) * 64;
+                if start + len > CCS_INDIRECT_BYTES {
+                    return Err(CcsError::IndirectTooLarge);
+                }
+                ind_slice[start..start + step.indirect_data.len()]
                     .copy_from_slice(step.indirect_data);
-                for b in &mut ind_slice[ind_start + step.indirect_data.len()..ind_start + ind_len] {
+                for b in &mut ind_slice[start + step.indirect_data.len()..start + len] {
                     *b = 0;
                 }
-            } else {
-                for b in &mut ind_slice[ind_start..ind_start + ind_len] {
-                    *b = 0;
-                }
-            }
-            ind_cursor += ind_len;
+                ind_cursor += len;
+                ind_dirty = true;
+                (start, len)
+            };
 
             let eff_max_threads = loaded.cfg.max_threads.min(self.hw_max_threads);
             let pipe_key = (
@@ -1922,8 +1920,23 @@ impl CcsRuntime {
                 loaded.cfg.large_grf,
                 eff_max_threads,
             );
-            let need_pipe = cur_pipe != Some(pipe_key);
-            let needed_dw = (if need_pipe { 33 } else { 0 }) + 40 + 6 + 2;
+            let (need_full_pipe, need_grf_only) = match cur_pipe {
+                None => (true, false),
+                Some((prev_l1, prev_grf, prev_mt))
+                    if prev_l1 == loaded.cfg.l1_uncached && prev_mt == eff_max_threads =>
+                {
+                    (false, prev_grf != loaded.cfg.large_grf)
+                }
+                Some(_) => (true, false),
+            };
+            let state_dw = if need_full_pipe {
+                33
+            } else if need_grf_only {
+                3
+            } else {
+                0
+            };
+            let needed_dw = state_dw + 40 + 6 + 2;
             if n + needed_dw > batch_cap {
                 return Err(CcsError::BatchFull);
             }
@@ -1953,10 +1966,21 @@ impl CcsRuntime {
                 fence_magic,
             };
 
-            if need_pipe {
+            if need_full_pipe {
                 push_pipeline_state(batch_slice, &mut n, &desc);
+                if cur_pipe.is_none() {
+                    icache_dirty = true;
+                }
                 cur_pipe = Some(pipe_key);
-                icache_dirty = true;
+            } else if need_grf_only {
+                // Fast 3-dword STATE_COMPUTE_MODE update: avoids 33-dword SBA/CFE re-emit
+                // and avoids LLC flush + I-cache invalidation on 128-GRF <-> 256-GRF switches!
+                batch_slice[n] = STATE_COMPUTE_MODE_DW0;
+                batch_slice[n + 1] =
+                    (1u32 << 31) | if desc.large_grf { 1u32 << 15 } else { 0u32 };
+                batch_slice[n + 2] = 0;
+                n += 3;
+                cur_pipe = Some(pipe_key);
             }
             push_compute_walker(batch_slice, &mut n, &desc, ind_start as u32);
             let is_last = idx + 1 == steps.len();
@@ -1979,7 +2003,7 @@ impl CcsRuntime {
         batch_slice[n + 1] = MI_NOOP;
         n += 2;
 
-        if ind_cursor > 0 {
+        if ind_dirty {
             clflush_range(self.indirect_buf.ptr(), ind_cursor);
         }
         clflush_range(self.batch_buf.ptr(), n * 4);
