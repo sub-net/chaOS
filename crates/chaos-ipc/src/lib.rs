@@ -32,6 +32,7 @@ pub enum GuestState {
 }
 
 impl GuestState {
+    #[inline(always)]
     pub fn from_u32(v: u32) -> Self {
         match v {
             1 => Self::Booting,
@@ -50,6 +51,7 @@ pub enum HostState {
 }
 
 impl HostState {
+    #[inline(always)]
     pub fn from_u32(v: u32) -> Self {
         match v {
             1 => Self::Ready,
@@ -68,6 +70,7 @@ pub enum GspState {
 }
 
 impl GspState {
+    #[inline(always)]
     pub fn from_u32(v: u32) -> Self {
         match v {
             1 => Self::Booting,
@@ -100,25 +103,26 @@ pub enum MsgType {
 }
 
 impl MsgType {
+    #[inline(always)]
     pub fn from_u32(v: u32) -> Self {
-        match v {
-            1 => Self::Ping,
-            2 => Self::Pong,
-            3 => Self::InfoRequest,
-            4 => Self::InfoResponse,
-            10 => Self::PromptToken,
-            11 => Self::OutputToken,
-            12 => Self::EndOfStream,
-            20 => Self::ModelInit,
-            21 => Self::ModelAck,
-            22 => Self::ModelChunk,
-            23 => Self::ModelFinalize,
-            24 => Self::SessionReset,
-            25 => Self::TokenStep,
-            26 => Self::ErrorResponse,
-            0xFF => Self::Shutdown,
-            _ => Self::Invalid,
-        }
+        const VALID_MASK: u32 = (1 << 1)
+            | (1 << 2)
+            | (1 << 3)
+            | (1 << 4)
+            | (1 << 10)
+            | (1 << 11)
+            | (1 << 12)
+            | (1 << 20)
+            | (1 << 21)
+            | (1 << 22)
+            | (1 << 23)
+            | (1 << 24)
+            | (1 << 25)
+            | (1 << 26);
+        let valid = (v <= 26 && ((VALID_MASK >> v) & 1) != 0) || v == 0xFF;
+        let disc = if valid { v } else { 0 };
+        // SAFETY: `disc` is either 0 (`Invalid`) or a valid `#[repr(u32)]` `MsgType` discriminant.
+        unsafe { core::mem::transmute::<u32, Self>(disc) }
     }
 }
 
@@ -132,6 +136,24 @@ pub struct Message {
     pub payload: [u8; 48],
 }
 
+#[inline(always)]
+fn pack_u128(lo: u64, hi: u64) -> u128 {
+    (lo as u128) | ((hi as u128) << 64)
+}
+
+/// Load bytes `[base .. min(base + 8, len)]` from `src[0..len]`, zero-padded in high bytes.
+/// Requires `len >= 8` and `base <= 40`.
+#[inline(always)]
+unsafe fn load_chunk8(src: *const u8, len: usize, base: usize) -> u64 {
+    let max_off = len - 8;
+    let off = base.min(max_off);
+    // SAFETY: `off <= len - 8`, so `src[off .. off + 8]` is in bounds.
+    let raw = unsafe { (src.add(off) as *const u64).read_unaligned() };
+    let shift = ((base.wrapping_sub(off) & 7) * 8) as u32;
+    let mask = 0u64.wrapping_sub((len > base) as u64);
+    (raw >> shift) & mask
+}
+
 impl Message {
     pub const ZERO: Self = Self {
         msg_type: 0,
@@ -140,23 +162,61 @@ impl Message {
         payload: [0; 48],
     };
 
+    #[inline(always)]
     pub fn new(msg_type: MsgType, seq: u64, payload: &[u8]) -> Self {
-        let mut msg = Self::ZERO;
-        msg.msg_type = msg_type as u32;
-        msg.seq = seq;
-        let len = payload.len().min(msg.payload.len());
-        msg.flags = len as u32;
-        msg.payload[..len].copy_from_slice(&payload[..len]);
-        msg
+        let len = payload.len().min(48);
+        let p = payload.as_ptr();
+        let hdr_lo = (msg_type as u32 as u64) | ((len as u64) << 32);
+        let v0 = pack_u128(hdr_lo, seq);
+
+        // SAFETY: Every branch only reads within `p[0..len]` and zero-pads `[len..48]`.
+        let (v1, v2, v3) = unsafe {
+            if len >= 32 {
+                let a = (p as *const u128).read_unaligned();
+                let b = (p.add(16) as *const u128).read_unaligned();
+                let lo = load_chunk8(p, len, 32);
+                let hi = load_chunk8(p, len, 40);
+                (a, b, pack_u128(lo, hi))
+            } else if len >= 8 {
+                let q0 = (p as *const u64).read_unaligned();
+                let q1 = load_chunk8(p, len, 8);
+                let q2 = load_chunk8(p, len, 16);
+                let q3 = load_chunk8(p, len, 24);
+                (pack_u128(q0, q1), pack_u128(q2, q3), 0u128)
+            } else if len >= 4 {
+                let lo = (p as *const u32).read_unaligned() as u64;
+                let hi = (p.add(len - 4) as *const u32).read_unaligned() as u64;
+                let w = lo | (hi << (((len - 4) * 8) as u32));
+                (w as u128, 0u128, 0u128)
+            } else {
+                let w = match len {
+                    0 => 0u64,
+                    1 => *p as u64,
+                    2 => (p as *const u16).read_unaligned() as u64,
+                    _ => {
+                        ((p as *const u16).read_unaligned() as u64)
+                            | ((*p.add(2) as u64) << 16)
+                    }
+                };
+                (w as u128, 0u128, 0u128)
+            }
+        };
+
+        // SAFETY: `Message` is `#[repr(C, align(64))]` with exact 64-byte layout
+        // `(u32, u32, u64, [u8; 48])` matching `[u128; 4]` on little-endian x86_64.
+        unsafe { core::mem::transmute::<[u128; 4], Self>([v0, v1, v2, v3]) }
     }
 
+    #[inline(always)]
     pub fn kind(&self) -> MsgType {
         MsgType::from_u32(self.msg_type)
     }
 
+    #[inline(always)]
     pub fn payload_slice(&self) -> &[u8] {
         let len = (self.flags as usize).min(self.payload.len());
-        &self.payload[..len]
+        // SAFETY: `len <= self.payload.len()`.
+        unsafe { self.payload.get_unchecked(..len) }
     }
 }
 
@@ -226,12 +286,14 @@ pub struct SpscRing {
 }
 
 impl SpscRing {
+    #[inline]
     pub fn reset(&self) {
         self.head.val.store(0, Ordering::Relaxed);
         self.tail.val.store(0, Ordering::Release);
     }
 
     /// Push one message into the ring. Returns `Err(msg)` if full.
+    #[inline(always)]
     pub fn try_push(&self, msg: Message) -> Result<(), Message> {
         let head = self.head.val.load(Ordering::Relaxed);
         let tail = self.tail.val.load(Ordering::Acquire);
@@ -240,14 +302,21 @@ impl SpscRing {
         }
         let idx = (head & RING_MASK) as usize;
         // SAFETY: Producer exclusively owns slots in `[head, tail + RING_CAPACITY)`.
+        // Release store on `head` publishes the slot write to the consumer's Acquire load.
         unsafe {
-            core::ptr::write_volatile(self.slots[idx].get(), msg);
+            let [w0, w1, w2, w3] = core::mem::transmute::<Message, [u128; 4]>(msg);
+            let p = self.slots.get_unchecked(idx).get() as *mut u128;
+            p.write(w0);
+            p.add(1).write(w1);
+            p.add(2).write(w2);
+            p.add(3).write(w3);
         }
         self.head.val.store(head.wrapping_add(1), Ordering::Release);
         Ok(())
     }
 
     /// Pop one message from the ring. Returns `None` if empty.
+    #[inline(always)]
     pub fn try_pop(&self) -> Option<Message> {
         let tail = self.tail.val.load(Ordering::Relaxed);
         let head = self.head.val.load(Ordering::Acquire);
@@ -256,12 +325,22 @@ impl SpscRing {
         }
         let idx = (tail & RING_MASK) as usize;
         // SAFETY: Consumer exclusively reads slots in `[tail, head)`.
-        let msg = unsafe { core::ptr::read_volatile(self.slots[idx].get()) };
-        self.tail.val.store(tail.wrapping_add(1), Ordering::Release);
+        // Acquire load on `head` observes the producer's write; Release store on `tail`
+        // prevents slot reads from sinking past slot reclamation.
+        let msg = unsafe {
+            let p = self.slots.get_unchecked(idx).get() as *const u128;
+            let w0 = p.read();
+            let w1 = p.add(1).read();
+            let w2 = p.add(2).read();
+            let w3 = p.add(3).read();
+            self.tail.val.store(tail.wrapping_add(1), Ordering::Release);
+            core::mem::transmute::<[u128; 4], Message>([w0, w1, w2, w3])
+        };
         Some(msg)
     }
 
     /// Approximate number of queued messages (clamped if `tail` overtakes a stale `head`).
+    #[inline(always)]
     pub fn len(&self) -> u32 {
         let head = self.head.val.load(Ordering::Acquire);
         let tail = self.tail.val.load(Ordering::Acquire);
@@ -273,6 +352,7 @@ impl SpscRing {
         }
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -314,6 +394,7 @@ pub enum ShmError {
 /// Caller must ensure `base..base+len` does not wrap, points to initialized,
 /// Write-Back coherent shared memory mapped for `'a`, and has no conflicting
 /// `&mut` aliases.
+#[inline]
 pub unsafe fn map_layout<'a>(base: *mut u8, len: usize) -> Result<&'a ShmLayout, ShmError> {
     if base.is_null() {
         return Err(ShmError::NullPointer);
@@ -376,27 +457,32 @@ impl ShmLayout {
         self.header.magic.store(SHM_MAGIC, Ordering::Release);
     }
 
+    #[inline(always)]
     pub fn is_initialized(&self) -> bool {
         self.header.magic.load(Ordering::Acquire) == SHM_MAGIC
             && self.header.version.load(Ordering::Relaxed) == SHM_VERSION
     }
 
+    #[inline(always)]
     pub fn set_guest_state(&self, state: GuestState) {
         self.header
             .guest_state
             .store(state as u32, Ordering::Release);
     }
 
+    #[inline(always)]
     pub fn guest_state(&self) -> GuestState {
         GuestState::from_u32(self.header.guest_state.load(Ordering::Acquire))
     }
 
+    #[inline(always)]
     pub fn set_host_state(&self, state: HostState) {
         self.header
             .host_state
             .store(state as u32, Ordering::Release);
     }
 
+    #[inline(always)]
     pub fn host_state(&self) -> HostState {
         HostState::from_u32(self.header.host_state.load(Ordering::Acquire))
     }
@@ -604,5 +690,22 @@ mod tests {
         assert_eq!(shm.gsp_state(), GspState::Skipped);
 
         unsafe { dealloc(ptr, layout) };
+    }
+
+    #[test]
+    fn message_new_all_lengths_and_zero_padding() {
+        let mut src = [0u8; 64];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        for len in 0..=64 {
+            let msg = Message::new(MsgType::TokenStep, len as u64, &src[..len]);
+            let expected_len = len.min(48);
+            assert_eq!(msg.kind(), MsgType::TokenStep);
+            assert_eq!(msg.seq, len as u64);
+            assert_eq!(msg.flags as usize, expected_len);
+            assert_eq!(msg.payload_slice(), &src[..expected_len]);
+            assert!(msg.payload[expected_len..].iter().all(|&b| b == 0));
+        }
     }
 }
