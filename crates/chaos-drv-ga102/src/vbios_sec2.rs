@@ -948,14 +948,19 @@ pub fn run_fwsec_frts(
     Ok(())
 }
 
-/// Stage and run SEC2 `booter_load` (`wpr_meta_dma` split across `MAILBOX0`/`MAILBOX1`).
-pub fn run_sec2_booter(
+/// Stage the booter image (stock signature for the fuse version patched in at
+/// `sig_base_img`) and run one Heavy-Secure launch with `wpr_meta_dma` in
+/// `MAILBOX0`/`MAILBOX1`. Returns `(mailbox0, mailbox1)` after the Falcon halts.
+///
+/// No mailbox-value check: the Tensor-Core unlock payload exits through the HS
+/// clean-exit path, whose mailbox contents are not part of its completion predicate.
+pub fn launch_sec2_booter(
     bar0: &MmioRegion,
     dma: &mut DmaAllocator,
     blob: &[u8],
     booter: &BooterUcode,
     wpr_meta_dma: u64,
-) -> Result<(), Sec2BootError> {
+) -> Result<(u32, u32), Sec2BootError> {
     let mut buf: DmaBuf = dma
         .alloc_zeroed(booter.ucode.image_len as usize, PAGE_SIZE)
         .map_err(|_| Sec2BootError::DmaOutOfMemory)?;
@@ -971,14 +976,25 @@ pub fn run_sec2_booter(
     img[sig_dst..sig_dst + booter.ucode.sig_size as usize]
         .copy_from_slice(&blob[sig_src..sig_src + booter.ucode.sig_size as usize]);
 
-    let (m0, m1) = execute_hs_falcon(
+    execute_hs_falcon(
         bar0,
         NV_PSEC_BASE,
         &booter.ucode,
         buf.phys(),
         wpr_meta_dma as u32,
         Some((wpr_meta_dma >> 32) as u32),
-    )?;
+    )
+}
+
+/// Stage and run SEC2 `booter_load` (`wpr_meta_dma` split across `MAILBOX0`/`MAILBOX1`).
+pub fn run_sec2_booter(
+    bar0: &MmioRegion,
+    dma: &mut DmaAllocator,
+    blob: &[u8],
+    booter: &BooterUcode,
+    wpr_meta_dma: u64,
+) -> Result<(), Sec2BootError> {
+    let (m0, m1) = launch_sec2_booter(bar0, dma, blob, booter, wpr_meta_dma)?;
     if m0 != 0 {
         return Err(Sec2BootError::BooterFailed { mbox0: m0, mbox1: m1 });
     }

@@ -25,6 +25,7 @@ pub mod runtime;
 pub mod sequencer;
 pub mod speed_select;
 pub mod telemetry;
+pub mod tensor_unlock;
 pub mod vaspace;
 pub mod vbios_sec2;
 pub mod vram;
