@@ -83,6 +83,8 @@ const BCS_MAX_CHUNK_BYTES: usize = BCS_STAGING_BYTES - 32;
 
 /// Default wall-clock timeout for a single CCS0 dispatch/chain submission (`30 s`).
 pub const DEFAULT_DISPATCH_TIMEOUT_US: u64 = 30_000_000;
+/// Default wall-clock timeout for a single BCS0 DMA chunk (`15 s`, when `set_clock_us` is configured).
+pub const DEFAULT_BCS_TIMEOUT_US: u64 = 15_000_000;
 
 /// Completion fence magic written by CCS0 `PIPE_CONTROL` after `COMPUTE_WALKER` finishes.
 pub const CCS_VECADD_FENCE_MAGIC: u64 = 0xB70C_CC50_C0DE_0001;
@@ -812,6 +814,9 @@ pub struct CcsRuntime {
     bcs_fence_buf: Option<DmaBuf>,
     bcs_fence_seq: u64,
     bcs_max_polls: u32,
+    bcs_timeout_us: u64,
+    bcs_in_flight_fence: Option<u64>,
+    clock_us: Option<fn() -> u64>,
     bcs_dma_bytes: u64,
     bcs_dma_ops: u64,
     batch_buf: DmaBuf,
@@ -985,6 +990,9 @@ impl CcsRuntime {
             bcs_fence_buf,
             bcs_fence_seq: 1,
             bcs_max_polls: max_polls.max(100_000_000),
+            bcs_timeout_us: DEFAULT_BCS_TIMEOUT_US,
+            bcs_in_flight_fence: None,
+            clock_us: None,
             bcs_dma_bytes: 0,
             bcs_dma_ops: 0,
             batch_buf,
@@ -1034,6 +1042,30 @@ impl CcsRuntime {
     /// Current wall-clock timeout (in microseconds) for CCS0 dispatches.
     pub const fn dispatch_timeout_us(&self) -> u64 {
         self.dispatch_timeout_us
+    }
+
+    /// Register a monotonic microsecond clock so BCS0 DMA transfers also use CPU-speed-independent
+    /// wall-clock timeouts (`bcs_timeout_us`) instead of spin-count polls.
+    pub fn set_clock_us(&mut self, clock_us: fn() -> u64) {
+        self.clock_us = Some(clock_us);
+    }
+
+    /// Set the wall-clock timeout (in microseconds) for BCS0 DMA fences (active once `set_clock_us` is set).
+    pub fn set_bcs_timeout_us(&mut self, timeout_us: u64) {
+        self.bcs_timeout_us = timeout_us.max(1_000);
+    }
+
+    /// Returns `true` if a previously timed-out BCS0 DMA fence has not yet completed.
+    pub const fn has_bcs_in_flight_fence(&self) -> bool {
+        self.bcs_in_flight_fence.is_some()
+    }
+
+    /// Drain any previously timed-out BCS0 DMA fence before reusing the shared `bcs_staging_bufs`.
+    pub fn drain_bcs_in_flight(&mut self) -> Result<(), CcsError> {
+        let Some(prev_fence) = self.bcs_in_flight_fence else {
+            return Ok(());
+        };
+        self.bcs_wait_fence(prev_fence)
     }
 
     /// Returns `true` if a previously timed-out CCS0 batch has not yet completed its fence.
@@ -1322,6 +1354,7 @@ impl CcsRuntime {
         emit_mi_flush_dw_qw(bcs, GPU_VA_BCS_FENCE, fence_val, false).map_err(CcsError::Lrc)?;
         schedule_context(&self.bar0, &mut self.ctb, bcs, self.bcs_max_polls)
             .map_err(CcsError::Submit)?;
+        self.bcs_in_flight_fence = Some(fence_val);
 
         self.bcs_dma_ops = self.bcs_dma_ops.saturating_add(1);
         self.bcs_dma_bytes = self.bcs_dma_bytes.saturating_add(byte_len as u64);
@@ -1329,21 +1362,32 @@ impl CcsRuntime {
     }
 
     /// Wait for a previously enqueued BCS0 completion fence.
-    fn bcs_wait_fence(&self, fence_val: u64) -> Result<(), CcsError> {
+    fn bcs_wait_fence(&mut self, fence_val: u64) -> Result<(), CcsError> {
         let Some(bcs) = self.bcs_lrc.as_ref() else {
             return Err(CcsError::BcsNotConfigured);
         };
         let Some(fence_buf) = self.bcs_fence_buf.as_ref() else {
             return Err(CcsError::BcsNotConfigured);
         };
-        wait_fence_eq(
-            &self.bar0,
-            bcs.engine.mmio_base(),
-            fence_buf.ptr() as *const u64,
-            fence_val,
-            self.bcs_max_polls,
-        )
-        .map_err(CcsError::Submit)
+        let mmio_base = bcs.engine.mmio_base();
+        let fence_ptr = fence_buf.ptr() as *const u64;
+        let res = if let Some(now_us) = self.clock_us {
+            wait_fence_eq_timeout_us(
+                &self.bar0,
+                mmio_base,
+                fence_ptr,
+                fence_val,
+                self.bcs_timeout_us,
+                now_us,
+            )
+        } else {
+            wait_fence_eq(&self.bar0, mmio_base, fence_ptr, fence_val, self.bcs_max_polls)
+        };
+        res.map_err(CcsError::Submit)?;
+        if self.bcs_in_flight_fence == Some(fence_val) {
+            self.bcs_in_flight_fence = None;
+        }
+        Ok(())
     }
 
     /// Execute a single synchronous 16-byte-aligned BCS0 `XY_FAST_COPY_BLT` transfer
@@ -1375,6 +1419,7 @@ impl CcsRuntime {
         if self.bcs_lrc.is_none() || self.bcs_staging_bufs.is_none() {
             return Err(CcsError::BcsNotConfigured);
         }
+        self.drain_bcs_in_flight()?;
 
         let mut pos = 0usize;
         let mut slot = 0usize;
@@ -1459,6 +1504,7 @@ impl CcsRuntime {
         if self.bcs_lrc.is_none() || self.bcs_staging_bufs.is_none() {
             return Err(CcsError::BcsNotConfigured);
         }
+        self.drain_bcs_in_flight()?;
 
         let mut pos = 0usize;
         let mut cur_slot = 0usize;
@@ -1536,6 +1582,7 @@ impl CcsRuntime {
         if byte_len == 0 {
             return Ok(());
         }
+        self.drain_bcs_in_flight()?;
         let mut pos = 0usize;
         while pos < byte_len {
             let chunk = (byte_len - pos).min(BCS_STAGING_BYTES);
@@ -1573,6 +1620,7 @@ impl CcsRuntime {
         if byte_len == 0 {
             return Ok(());
         }
+        self.drain_bcs_in_flight()?;
         let mut pos = 0usize;
         while pos < byte_len {
             let chunk = (byte_len - pos).min(BCS_STAGING_BYTES);
