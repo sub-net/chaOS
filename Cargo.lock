@@ -58,11 +58,21 @@ name = "chaos-drv-ga102"
 version = "0.1.0"
 dependencies = [
  "chaos-dma",
+ "chaos-drv-nvgsp",
  "chaos-pci",
 ]
 
 [[package]]
 name = "chaos-drv-gb202"
+version = "0.1.0"
+dependencies = [
+ "chaos-dma",
+ "chaos-drv-nvgsp",
+ "chaos-pci",
+]
+
+[[package]]
+name = "chaos-drv-nvgsp"
 version = "0.1.0"
 dependencies = [
  "chaos-dma",

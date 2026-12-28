@@ -19,10 +19,12 @@ use crate::channel::{
     COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE, COMPUTE_SEND_PCAS_A,
     COMPUTE_SEND_SIGNALING_PCAS2_B, COMPUTE_WAIT_FOR_IDLE, PushBuffer, SUBCH_COMPUTE,
     encode_gp_entry, method_immd, method_inc, read_gpu_time_ns, ring_doorbell,
+    work_submit_token_gb202,
 };
 use crate::gpu::classes;
 use crate::gr_ctx::{
-    GrCaptureEnv, GrGlobals, PromoteGrCtxParams, capture_gr_golden_context, map_and_promote_gr_ctx,
+    Gb202VasOps, GrCaptureEnv, GrGlobals, PromoteGrCtxParams, capture_gr_golden_context,
+    map_and_promote_gr_ctx,
 };
 use crate::gsp::GspSession;
 use crate::mmu_v3::{self, PAGE_2M, PAGE_512M};
@@ -34,17 +36,17 @@ use crate::rm_client::{
     schedule_channel_and_get_token, userd_sysmem_reachable,
 };
 use crate::telemetry::{
-    ClkOffsetResult, RusdRegion, apply_clock_offsets, boost_p0_clocks, query_telemetry,
-    set_tgp_power_limit, set_tgp_power_limit_mw,
+    ClkOffsetResult, RusdRegion, apply_clock_offsets, apply_gpc_clk_max, boost_p0_clocks,
+    query_telemetry, set_tgp_power_limit, set_tgp_power_limit_mw,
 };
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
     map_bar1_doorbell_at_zero, map_range_2m, map_range_4k, map_range_512m,
 };
-use crate::vram::{Bar0Vram, VramBumpAlloc, align_up};
+use crate::vram::{Bar0Vram, Bar0Window, VramBumpAlloc, align_up};
 
 pub use crate::ce_channel::CE_BOUNCE_BYTES;
-pub use crate::telemetry::{DEFAULT_POWER_LIMIT_MW, GpuTelemetry};
+pub use crate::telemetry::{DEFAULT_POWER_LIMIT_MW, GpuTelemetry, LARGE_RM_CTRL_SCRATCH_BYTES};
 
 /// Base physical VRAM offset for persistent runtime allocations (96 MiB into VRAM).
 pub const RUNTIME_VRAM_BASE: u64 = 0x0600_0000;
@@ -170,7 +172,7 @@ impl BlackwellRuntime {
         if usable_end <= RUNTIME_VRAM_BASE + 256 * 1024 * 1024 {
             return Err(ExecError::DmaOutOfMemory);
         }
-        let vram = Bar0Vram::new(bar0);
+        let vram = Bar0Vram::xal_ep(bar0);
         let mut valloc = VramBumpAlloc::new(RUNTIME_VRAM_BASE, usable_end - RUNTIME_VRAM_BASE);
 
         // 1. Discover GR0 + async Copy Engine runlists and fault method buffer size.
@@ -195,6 +197,11 @@ impl BlackwellRuntime {
                 valloc: &mut valloc,
                 session,
                 dma,
+                vas_ops: &Gb202VasOps,
+                channel_class: classes::BLACKWELL_CHANNEL_GPFIFO_B,
+                gr_class_3d: classes::BLACKWELL_B,
+                gr_class_label: "BLACKWELL_B",
+                pd_label: "pd4",
                 fmb_size,
                 max_polls: MAX_POLLS,
                 log_sink,
@@ -289,12 +296,16 @@ impl BlackwellRuntime {
         let gr_inst_vram = valloc.alloc_zeroed_4k(&vram)?;
         let gr_userd = match dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE) {
             Ok(buf) if userd_sysmem_reachable(buf.phys()) => UserdBacking::Sysmem(buf),
-            _ => UserdBacking::Vram(valloc.alloc_zeroed_4k(&vram)?),
+            _ => UserdBacking::Vram {
+                pa: valloc.alloc_zeroed_4k(&vram)?,
+                window: Bar0Window::XalEp,
+            },
         };
         let gr_ch_params = ChannelAllocParams {
             client: HANDLES.client,
             parent: H_TSG_GR,
             chan: H_CHAN_GR,
+            channel_class: classes::BLACKWELL_CHANNEL_GPFIFO_B,
             vas_handle: 0,
             phys_channel_group: 0,
             engine_type: rm::ENGINE_GR0,
@@ -317,7 +328,8 @@ impl BlackwellRuntime {
                 valloc: &mut valloc,
                 session: guard.session(),
                 globals: &globals,
-                pd4,
+                vas_ops: &Gb202VasOps,
+                root_pd: pd4,
                 client: HANDLES.client,
                 subdev: HANDLES.subdev,
                 chan: H_CHAN_GR,
@@ -350,8 +362,7 @@ impl BlackwellRuntime {
             HANDLES.client,
             H_TSG_GR,
             H_CHAN_GR,
-            gr_runlist,
-            gr_cid,
+            work_submit_token_gb202(gr_runlist, gr_cid),
             MAX_POLLS,
         )?;
 
@@ -370,12 +381,16 @@ impl BlackwellRuntime {
         let ce_inst_vram = valloc.alloc_zeroed_4k(&vram)?;
         let ce_userd = match dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE) {
             Ok(buf) if userd_sysmem_reachable(buf.phys()) => UserdBacking::Sysmem(buf),
-            _ => UserdBacking::Vram(valloc.alloc_zeroed_4k(&vram)?),
+            _ => UserdBacking::Vram {
+                pa: valloc.alloc_zeroed_4k(&vram)?,
+                window: Bar0Window::XalEp,
+            },
         };
         let ce_ch_params = ChannelAllocParams {
             client: HANDLES.client,
             parent: H_TSG_CE,
             chan: H_CHAN_CE,
+            channel_class: classes::BLACKWELL_CHANNEL_GPFIFO_B,
             vas_handle: 0,
             phys_channel_group: 0,
             engine_type: ce_engine,
@@ -415,8 +430,7 @@ impl BlackwellRuntime {
             HANDLES.client,
             H_TSG_CE,
             H_CHAN_CE,
-            ce_runlist,
-            ce_cid,
+            work_submit_token_gb202(ce_runlist, ce_cid),
             MAX_POLLS,
         )?;
 
@@ -534,7 +548,7 @@ impl BlackwellRuntime {
         bar1: Option<&MmioRegion>,
     ) -> Result<(), ExecError> {
         // Bind `BLACKWELL_DMA_COPY_B` on CE channel.
-        self.ce.bind_object(bar0, bar1)?;
+        self.ce.bind_object(bar0, bar1, classes::BLACKWELL_DMA_COPY_B)?;
 
         // Bind `BLACKWELL_COMPUTE_B` + SMEM/LMEM windows on GR0 compute channel.
         self.begin_compute_batch();
@@ -591,7 +605,7 @@ impl BlackwellRuntime {
             .checked_add(aligned_size)
             .ok_or(ExecError::DmaOutOfMemory)?;
 
-        let vram = Bar0Vram::new(bar0);
+        let vram = Bar0Vram::xal_ep(bar0);
         if use_2m {
             if aligned_size >= PAGE_512M {
                 let head_end = align_up(gpu_va, PAGE_512M).min(next_va);
@@ -673,7 +687,7 @@ impl BlackwellRuntime {
 
     /// Flush BAR0 VRAM page-table writes and invalidate the GPU MMU TLB for `pd4`.
     pub fn flush_mmu(&self, bar0: &MmioRegion) -> Result<(), ExecError> {
-        let vram = Bar0Vram::new(bar0);
+        let vram = Bar0Vram::xal_ep(bar0);
         vram.fb_flush()?;
         if !mmu_v3::invalidate_tlb(bar0, self.pd4, false, 200_000) {
             return Err(ExecError::TlbInvalidateTimeout);
@@ -809,6 +823,25 @@ impl BlackwellRuntime {
             gpc_offset_mhz,
             mem_eff_offset_mhz,
             probe_only,
+            2_000_000,
+        )
+    }
+
+    /// Apply or clear a live GPCCLK boost ceiling via `0x2080_E0AF` (`0` = unlock / clear).
+    pub fn apply_gpc_clk_max(
+        &self,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        max_mhz: u32,
+        scratch: &mut [u8],
+    ) -> (u32, u32) {
+        apply_gpc_clk_max(
+            bar0,
+            session,
+            HANDLES.client,
+            HANDLES.subdev,
+            max_mhz,
+            scratch,
             2_000_000,
         )
     }

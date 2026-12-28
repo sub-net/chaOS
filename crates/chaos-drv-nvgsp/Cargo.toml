@@ -1,0 +1,10 @@
+[package]
+name = "chaos-drv-nvgsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room MIT no_std shared NVIDIA GSP-RM and GPU channel runtime core for chaOS"
+
+[dependencies]
+chaos-dma.workspace = true
+chaos-pci.workspace = true

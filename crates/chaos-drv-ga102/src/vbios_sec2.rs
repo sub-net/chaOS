@@ -59,23 +59,7 @@ const FWSEC_FRTS_REGION_SIZE_4K: u32 = 0x100; // 1 MiB in 4 KiB pages
 const ROM_SIG: u16 = 0xAA55;
 const NPDE_SIG: u32 = 0x4544_504E;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sec2BootError {
-    Truncated,
-    BadMagic,
-    NotFound,
-    BadLayout,
-    Unsupported,
-    Wpr2AlreadyActive,
-    DmaOutOfMemory,
-    FalconResetTimeout,
-    FalconDmaTimeout,
-    FalconHaltTimeout,
-    FwsecFailed { mbox0: u32, frts_err: u32 },
-    FwsecWpr2 { lo: u32, hi: u32, mbox0: u32, frts_err: u32 },
-    BooterFailed { mbox0: u32, mbox1: u32 },
-    Wpr2NotCleared,
-}
+pub use chaos_drv_nvgsp::gsp_abi::Sec2BootError;
 
 #[inline]
 const fn align_up(v: u64, a: u64) -> u64 {

@@ -7,4 +7,5 @@ description = "Clean-room MIT no_std NVIDIA Blackwell (GB202) driver module for 
 
 [dependencies]
 chaos-dma.workspace = true
+chaos-drv-nvgsp.workspace = true
 chaos-pci.workspace = true

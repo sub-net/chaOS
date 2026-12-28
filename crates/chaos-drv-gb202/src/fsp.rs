@@ -28,34 +28,11 @@ pub const NV_PFSP_MSGQ_TAIL_0: usize = 0x008F_2C84;
 const EMEMC_AINCW: u32 = 1 << 24;
 const EMEMC_AINCR: u32 = 1 << 25;
 
-/// MCTP / NVDM protocol constants (`mctp_format.h`, `nvdm_format.h`).
-pub const MCTP_VERSION_1_0: u32 = 0x1;
-pub const MCTP_MSG_TYPE_VENDOR_PCI: u32 = 0x7E;
-pub const MCTP_VENDOR_ID_NVIDIA: u32 = 0x10DE;
-
-pub const NVDM_TYPE_COT: u8 = 0x14;
-pub const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
-pub const NVDM_TYPE_RM_RPC: u8 = 0x25;
-pub const NVDM_TYPE_GMCAPI: u8 = 0x26;
-
-/// Construct MCTP transport header (DWORD 0).
-#[inline]
-pub const fn mctp_transport_header(som: bool, eom: bool, seid: u8, deid: u8, seq: u8) -> u32 {
-    (MCTP_VERSION_1_0 & 0xF)
-        | ((deid as u32) << 8)
-        | ((seid as u32) << 16)
-        | (((seq as u32) & 0x3) << 28)
-        | ((eom as u32) << 30)
-        | ((som as u32) << 31)
-}
-
-/// Construct NVDM over MCTP message header (DWORD 1).
-#[inline]
-pub const fn mctp_nvdm_header(nvdm_type: u8) -> u32 {
-    (MCTP_MSG_TYPE_VENDOR_PCI & 0x7F)
-        | (MCTP_VENDOR_ID_NVIDIA << 8)
-        | ((nvdm_type as u32) << 24)
-}
+pub use chaos_drv_nvgsp::gsp_abi::{
+    FspDiagnostics, FspError, MCTP_MSG_TYPE_VENDOR_PCI, MCTP_VENDOR_ID_NVIDIA, MCTP_VERSION_1_0,
+    NVDM_TYPE_COT, NVDM_TYPE_FSP_RESPONSE, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC, mctp_nvdm_header,
+    mctp_transport_header,
+};
 
 /// Exact packed `NVDM_PAYLOAD_COT` structure sent over FSP EMEM to authenticate
 /// and boot GSP-FMC (`kern_fsp_cot_payload.h`).
@@ -119,29 +96,6 @@ pub struct FspCmdResponse {
     pub task_id: u32,
     pub command_nvdm_type: u32,
     pub error_code: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FspDiagnostics {
-    pub boot_status: u32,
-    pub ucode_major: u8,
-    pub ucode_minor: u8,
-    pub scratch2: [u32; 4],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FspError {
-    BootTimeout(FspDiagnostics),
-    QueueBusy,
-    ResponseTimeout,
-    PacketTooLarge,
-    BadEmemOffset { expected: u32, got: u32 },
-    InvalidResponseLength(usize),
-    BadResponseHeader { mctp: u32, nvdm: u32 },
-    BadResponseType(u8),
-    UnexpectedCommandType { expected: u32, got: u32 },
-    CommandFailed { task_id: u32, nvdm_type: u32, error_code: u32 },
-    BusLost,
 }
 
 pub fn read_diagnostics(bar0: &MmioRegion) -> FspDiagnostics {

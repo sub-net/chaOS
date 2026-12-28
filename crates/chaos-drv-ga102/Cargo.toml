@@ -7,4 +7,5 @@ description = "Clean-room MIT no_std NVIDIA Ampere (GA102) driver module for cha
 
 [dependencies]
 chaos-dma.workspace = true
+chaos-drv-nvgsp.workspace = true
 chaos-pci.workspace = true

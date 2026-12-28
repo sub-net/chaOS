@@ -29,6 +29,7 @@ jobs:
         run: |
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-gb202"
+          cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-ga102"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,idt,pci,dma,esp-fs,ivshmem,gpu-bmg"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,virtio-pmem,ipv6,udp,nfsv3"
           cargo check -p chaos --locked --target x86_64-unknown-uefi --all-features

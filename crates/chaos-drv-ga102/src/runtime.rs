@@ -18,11 +18,12 @@ use crate::ce_channel::{CeChannel, CeChannelConfig};
 use crate::channel::{
     COMPUTE_PCAS_ACTION_INVALIDATE_COPY_SCHEDULE, COMPUTE_SEND_PCAS_A,
     COMPUTE_SEND_SIGNALING_PCAS2_B, COMPUTE_WAIT_FOR_IDLE, PushBuffer, SUBCH_COMPUTE,
-    encode_gp_entry, method_immd, method_inc, read_gpu_time_ns, ring_doorbell,
+    encode_gp_entry, method_immd, method_inc, read_gpu_time_ns, ring_doorbell, work_submit_token,
 };
 use crate::gpu::classes;
 use crate::gr_ctx::{
-    GrCaptureEnv, GrGlobals, PromoteGrCtxParams, capture_gr_golden_context, map_and_promote_gr_ctx,
+    Ga102VasOps, GrCaptureEnv, GrGlobals, PromoteGrCtxParams, capture_gr_golden_context,
+    map_and_promote_gr_ctx,
 };
 use crate::gsp::GspSession;
 use crate::mmu_v2::{self, PAGE_2M};
@@ -41,7 +42,7 @@ use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
     map_range_2m, map_range_4k,
 };
-use crate::vram::{Bar0Vram, VramBumpAlloc, align_up};
+use crate::vram::{Bar0Vram, Bar0Window, VramBumpAlloc, align_up};
 
 pub use crate::ce_channel::CE_BOUNCE_BYTES;
 pub use crate::telemetry::{
@@ -170,7 +171,7 @@ impl AmpereRuntime {
         if usable_end <= RUNTIME_VRAM_BASE + 256 * 1024 * 1024 {
             return Err(ExecError::DmaOutOfMemory);
         }
-        let vram = Bar0Vram::new(bar0);
+        let vram = Bar0Vram::pbus(bar0);
         let mut valloc = VramBumpAlloc::new(RUNTIME_VRAM_BASE, usable_end - RUNTIME_VRAM_BASE);
 
         // 1. Discover GR0 + async Copy Engine runlists and fault method buffer size.
@@ -191,6 +192,11 @@ impl AmpereRuntime {
                 valloc: &mut valloc,
                 session,
                 dma,
+                vas_ops: &Ga102VasOps,
+                channel_class: classes::AMPERE_CHANNEL_GPFIFO_A,
+                gr_class_3d: classes::AMPERE_B,
+                gr_class_label: "AMPERE_B",
+                pd_label: "pd3",
                 fmb_size,
                 max_polls: MAX_POLLS,
                 log_sink,
@@ -288,12 +294,16 @@ impl AmpereRuntime {
         let gr_inst_vram = valloc.alloc_zeroed_4k(&vram)?;
         let gr_userd = match dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE) {
             Ok(buf) if userd_sysmem_reachable(buf.phys()) => UserdBacking::Sysmem(buf),
-            _ => UserdBacking::Vram(valloc.alloc_zeroed_4k(&vram)?),
+            _ => UserdBacking::Vram {
+                pa: valloc.alloc_zeroed_4k(&vram)?,
+                window: Bar0Window::Pbus,
+            },
         };
         let gr_ch_params = ChannelAllocParams {
             client: HANDLES.client,
             parent: H_TSG_GR,
             chan: H_CHAN_GR,
+            channel_class: classes::AMPERE_CHANNEL_GPFIFO_A,
             vas_handle: 0,
             phys_channel_group: 0,
             engine_type: rm::ENGINE_GR0,
@@ -316,7 +326,8 @@ impl AmpereRuntime {
                 valloc: &mut valloc,
                 session: guard.session(),
                 globals: &globals,
-                pd3,
+                vas_ops: &Ga102VasOps,
+                root_pd: pd3,
                 client: HANDLES.client,
                 subdev: HANDLES.subdev,
                 chan: H_CHAN_GR,
@@ -349,8 +360,7 @@ impl AmpereRuntime {
             HANDLES.client,
             H_TSG_GR,
             H_CHAN_GR,
-            gr_runlist,
-            gr_cid,
+            work_submit_token(gr_runlist, gr_cid),
             MAX_POLLS,
         )?;
 
@@ -369,12 +379,16 @@ impl AmpereRuntime {
         let ce_inst_vram = valloc.alloc_zeroed_4k(&vram)?;
         let ce_userd = match dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE) {
             Ok(buf) if userd_sysmem_reachable(buf.phys()) => UserdBacking::Sysmem(buf),
-            _ => UserdBacking::Vram(valloc.alloc_zeroed_4k(&vram)?),
+            _ => UserdBacking::Vram {
+                pa: valloc.alloc_zeroed_4k(&vram)?,
+                window: Bar0Window::Pbus,
+            },
         };
         let ce_ch_params = ChannelAllocParams {
             client: HANDLES.client,
             parent: H_TSG_CE,
             chan: H_CHAN_CE,
+            channel_class: classes::AMPERE_CHANNEL_GPFIFO_A,
             vas_handle: 0,
             phys_channel_group: 0,
             engine_type: ce_engine,
@@ -414,8 +428,7 @@ impl AmpereRuntime {
             HANDLES.client,
             H_TSG_CE,
             H_CHAN_CE,
-            ce_runlist,
-            ce_cid,
+            work_submit_token(ce_runlist, ce_cid),
             MAX_POLLS,
         )?;
 
@@ -508,10 +521,10 @@ impl AmpereRuntime {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        session: &mut GspSession,
+        session: &mut chaos_drv_nvgsp::gsp_session::GspSession,
         log_sink: &mut impl Write,
     ) -> Result<(), ExecError> {
-        if let Err(e) = self.ce.bind_object(bar0, bar1) {
+        if let Err(e) = self.ce.bind_object(bar0, bar1, classes::AMPERE_DMA_COPY_B) {
             let (gp_get, gp_put) = self.ce.read_gp_get_put(bar0);
             let _ = writeln!(
                 log_sink,
@@ -583,7 +596,7 @@ impl AmpereRuntime {
             .checked_add(aligned_size)
             .ok_or(ExecError::DmaOutOfMemory)?;
 
-        let vram = Bar0Vram::new(bar0);
+        let vram = Bar0Vram::pbus(bar0);
         if use_2m {
             map_range_2m(
                 &vram,
@@ -615,7 +628,7 @@ impl AmpereRuntime {
 
     /// Flush BAR0 VRAM page-table writes and invalidate the GPU MMU TLB for `pd3`.
     pub fn flush_mmu(&self, bar0: &MmioRegion) -> Result<(), ExecError> {
-        let vram = Bar0Vram::new(bar0);
+        let vram = Bar0Vram::pbus(bar0);
         vram.fb_flush()?;
         if !mmu_v2::invalidate_tlb(bar0, self.pd3, false, 200_000) {
             return Err(ExecError::TlbInvalidateTimeout);

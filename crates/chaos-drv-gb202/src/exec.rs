@@ -12,10 +12,12 @@ use chaos_pci::MmioRegion;
 
 use crate::channel::{
     PushBuffer, SUBCH_COMPUTE, SUBCH_COPY_ENGINE, encode_gp_entry, read_gpu_time_ns, ring_doorbell,
+    work_submit_token_gb202,
 };
 use crate::gpu::classes;
 use crate::gr_ctx::{
-    GrCaptureEnv, PromoteGrCtxParams, capture_gr_golden_context, map_and_promote_gr_ctx,
+    Gb202VasOps, GrCaptureEnv, PromoteGrCtxParams, capture_gr_golden_context,
+    map_and_promote_gr_ctx,
 };
 use crate::gsp::GspSession;
 use crate::mmu_v3;
@@ -96,7 +98,7 @@ pub fn run_ce_dma_smoke_test(
         alloc_client_device_subdev_vas(bar0, session, HANDLES, 1u32 << 3, MAX_POLLS)?;
 
     // 2. Build 6-level MMU V3 tables in VRAM and bind PD4 via `SET_PAGE_DIRECTORY`.
-    let vram = Bar0Vram::new(bar0);
+    let vram = Bar0Vram::xal_ep(bar0);
     let mut valloc = VramBumpAlloc::new(KERNEL_VRAM_BASE, SMOKE_VRAM_SIZE);
     let bar1_doorbell_mapped = if bar1.is_some() && info.bar1_pde != 0 {
         map_bar1_doorbell_at_zero(bar0, &vram, &mut valloc, info.bar1_pde)?;
@@ -199,6 +201,7 @@ pub fn run_ce_dma_smoke_test(
         client: HANDLES.client,
         parent: H_TSG,
         chan: H_CHAN,
+        channel_class: classes::BLACKWELL_CHANNEL_GPFIFO_B,
         vas_handle: 0,
         phys_channel_group: 0,
         engine_type: ce_engine,
@@ -252,8 +255,7 @@ pub fn run_ce_dma_smoke_test(
         HANDLES.client,
         H_TSG,
         H_CHAN,
-        runlist_id,
-        assigned_cid,
+        work_submit_token_gb202(runlist_id, assigned_cid),
         MAX_POLLS,
     )?;
     let _ = writeln!(
@@ -290,6 +292,7 @@ pub fn run_ce_dma_smoke_test(
 
     fence(Ordering::Release);
     vram.wr32(userd_vram + rm::USERD_GP_PUT_OFFSET, 1);
+    let _ = vram.rd32(userd_vram + rm::USERD_GP_PUT_OFFSET);
     vram.fb_flush()?;
 
     let t0 = read_gpu_time_ns(bar0);
@@ -437,7 +440,7 @@ pub fn run_compute_smoke_test(
         shader_bytes.len(),
     );
 
-    let vram = Bar0Vram::new(bar0);
+    let vram = Bar0Vram::xal_ep(bar0);
     // Disjoint 16 MiB smoke pool `[80 MiB .. 96 MiB)`, never overlapping `RUNTIME_VRAM_BASE` (96 MiB).
     let mut valloc = VramBumpAlloc::new(COMPUTE_VRAM_BASE, SMOKE_VRAM_SIZE);
     let bar1_doorbell_mapped = if bar1.is_some() && info.bar1_pde != 0 {
@@ -454,6 +457,11 @@ pub fn run_compute_smoke_test(
             valloc: &mut valloc,
             session,
             dma,
+            vas_ops: &Gb202VasOps,
+            channel_class: classes::BLACKWELL_CHANNEL_GPFIFO_B,
+            gr_class_3d: classes::BLACKWELL_B,
+            gr_class_label: "BLACKWELL_B",
+            pd_label: "pd4",
             fmb_size,
             max_polls: MAX_POLLS,
             log_sink,
@@ -549,6 +557,7 @@ pub fn run_compute_smoke_test(
         client: HANDLES.client,
         parent: H_TSG,
         chan: H_CHAN,
+        channel_class: classes::BLACKWELL_CHANNEL_GPFIFO_B,
         vas_handle: 0,
         phys_channel_group: 0,
         engine_type: rm::ENGINE_GR0,
@@ -572,7 +581,8 @@ pub fn run_compute_smoke_test(
             valloc: &mut valloc,
             session: guard.session(),
             globals: &globals,
-            pd4: comp_pd4,
+            vas_ops: &Gb202VasOps,
+            root_pd: comp_pd4,
             client: HANDLES.client,
             subdev: HANDLES.subdev,
             chan: H_CHAN,
@@ -615,8 +625,7 @@ pub fn run_compute_smoke_test(
         HANDLES.client,
         H_TSG,
         H_CHAN,
-        gr_runlist,
-        assigned_cid,
+        work_submit_token_gb202(gr_runlist, assigned_cid),
         MAX_POLLS,
     )?;
     let _ = writeln!(
@@ -676,6 +685,7 @@ pub fn run_compute_smoke_test(
 
     fence(Ordering::Release);
     vram.wr32(userd_vram + rm::USERD_GP_PUT_OFFSET, 1);
+    let _ = vram.rd32(userd_vram + rm::USERD_GP_PUT_OFFSET);
     vram.fb_flush()?;
 
     // 8. Ring doorbell once and poll QMD + Host 64-bit semaphores.
