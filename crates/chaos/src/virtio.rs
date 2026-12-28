@@ -403,6 +403,30 @@ pub struct SplitVirtqueue {
 
 #[cfg(feature = "dma")]
 impl SplitVirtqueue {
+    #[cfg(test)]
+    pub(crate) unsafe fn new_for_test(
+        queue_idx: u16,
+        size: u16,
+        desc_ptr: *mut VirtqDesc,
+        avail_ptr: *mut u8,
+        used_ptr: *mut u8,
+        notify_addr: usize,
+    ) -> Self {
+        assert!(size.is_power_of_two() && size > 0);
+        Self {
+            queue_idx,
+            size,
+            mask: size - 1,
+            desc_ptr,
+            avail_ptr,
+            used_ptr,
+            notify_addr,
+            avail_idx: 0,
+            last_used_idx: 0,
+            irq_capable: false,
+        }
+    }
+
     pub fn size(&self) -> u16 {
         self.size
     }

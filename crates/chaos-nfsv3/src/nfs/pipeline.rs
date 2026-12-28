@@ -1,399 +1,28 @@
-//! RFC 1813 NFSv3 (`program = 100003`, `version = 3`) client with pipelined streaming reads.
+//! Pipelined `NFSPROC3_READ` and streaming file-read paths for [`NfsClient`].
 
 use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
 use crate::rpc::{
-    MAX_RPC_FRAGMENTS, MAX_RPC_RECORD_BYTES, RM_LAST_FRAG, RM_LEN_MASK, ReadFrameTemplate, RpcAuth,
-    RpcClient, RpcTransport, ensure_zeroed_step, parse_rpc_reply_header,
+    MAX_RPC_FRAGMENTS, MAX_RPC_RECORD_BYTES, ReadFrameTemplate, RpcTransport,
+    parse_rpc_reply_header,
 };
-use crate::xdr::{MAX_XDR_OPAQUE_LEN, NFS3_FHSIZE, XdrDecoder, fast_copy_nonoverlapping};
+use crate::xdr::{MAX_XDR_OPAQUE_LEN, XdrDecoder, fast_copy_nonoverlapping};
 use crate::{FileHandle, NfsError};
 
-pub const NFS_PROG: u32 = 100_003;
-pub const NFS_VERS_3: u32 = 3;
-pub const NFS_PORT: u16 = 2049;
-
-pub const NFSPROC3_NULL: u32 = 0;
-pub const NFSPROC3_GETATTR: u32 = 1;
-pub const NFSPROC3_LOOKUP: u32 = 3;
-pub const NFSPROC3_READLINK: u32 = 5;
-pub const NFSPROC3_READ: u32 = 6;
-pub const NFSPROC3_READDIR: u32 = 16;
-pub const NFSPROC3_READDIRPLUS: u32 = 17;
-pub const NFSPROC3_FSINFO: u32 = 19;
-
-const MAX_SYMLINK_DEPTH: usize = 8;
-const MAX_READDIR_PAGES: usize = 16_384;
-const DEFAULT_READDIR_COUNT: u32 = 32 * 1024;
-const DEFAULT_READDIRPLUS_DIRCOUNT: u32 = 8 * 1024;
-const DEFAULT_READDIRPLUS_MAXCOUNT: u32 = 64 * 1024;
-const FATTR3_BYTES: usize = 84;
+use super::NfsClient;
+use super::types::{
+    FATTR3_BYTES, NFS_PROG, NFS_VERS_3, NFSPROC3_READ, ReadResult, decode_fattr3_bytes,
+    decode_read_reply, decode_read_reply_no_attr, decode_read_reply_range_no_attr,
+    discard_tail_bytes, is_complete_record_rpc_error, parse_fast_read_prefix, read_be_u32,
+    read_rm_header, recv_heap_reply_record, recv_stack_reply_record,
+};
 
 /// On-stack full-reply staging capacity for `stream_file_pipelined` (fits an 8 KiB READ chunk +
 /// 128B attr + verifier in a single `recv_exact` call with zero heap allocation in-order).
 const STREAM_STACK_CAP: usize = 8704;
-
-/// On-stack RX staging capacity for `paginate_dir`.
-const DIR_STACK_CAP: usize = 4096;
-
-/// Big-endian `(RPC_MSG_REPLY = 1, REPLY_ACCEPTED = 0)` packed as native `u64`.
-const REPLY_ACCEPTED_W12_NE: u64 = u64::from_ne_bytes([0, 0, 0, 1, 0, 0, 0, 0]);
-
-/// RFC 1813 `nfsstat3` status codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NfsStatus {
-    Ok,
-    Perm,
-    NoEnt,
-    Io,
-    NxIo,
-    Acces,
-    Exist,
-    XDev,
-    NoDev,
-    NotDir,
-    IsDir,
-    Inval,
-    FBig,
-    NoSpc,
-    ROfs,
-    MLink,
-    NameTooLong,
-    NotEmpty,
-    DQuot,
-    Stale,
-    Remote,
-    BadHandle,
-    NotSync,
-    BadCookie,
-    NotSupp,
-    TooSmall,
-    ServerFault,
-    BadType,
-    Jukebox,
-    Other(u32),
-}
-
-impl From<u32> for NfsStatus {
-    #[inline]
-    fn from(code: u32) -> Self {
-        match code {
-            0 => Self::Ok,
-            1 => Self::Perm,
-            2 => Self::NoEnt,
-            5 => Self::Io,
-            6 => Self::NxIo,
-            13 => Self::Acces,
-            17 => Self::Exist,
-            18 => Self::XDev,
-            19 => Self::NoDev,
-            20 => Self::NotDir,
-            21 => Self::IsDir,
-            22 => Self::Inval,
-            27 => Self::FBig,
-            28 => Self::NoSpc,
-            30 => Self::ROfs,
-            31 => Self::MLink,
-            63 => Self::NameTooLong,
-            66 => Self::NotEmpty,
-            69 => Self::DQuot,
-            70 => Self::Stale,
-            71 => Self::Remote,
-            10_001 => Self::BadHandle,
-            10_002 => Self::NotSync,
-            10_003 => Self::BadCookie,
-            10_004 => Self::NotSupp,
-            10_005 => Self::TooSmall,
-            10_006 => Self::ServerFault,
-            10_007 => Self::BadType,
-            10_008 => Self::Jukebox,
-            other => Self::Other(other),
-        }
-    }
-}
-
-/// RFC 1813 `ftype3`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileType {
-    Reg,
-    Dir,
-    Blk,
-    Chr,
-    Lnk,
-    Sock,
-    Fifo,
-    Unknown(u32),
-}
-
-impl From<u32> for FileType {
-    #[inline]
-    fn from(v: u32) -> Self {
-        match v {
-            1 => Self::Reg,
-            2 => Self::Dir,
-            3 => Self::Blk,
-            4 => Self::Chr,
-            5 => Self::Lnk,
-            6 => Self::Sock,
-            7 => Self::Fifo,
-            other => Self::Unknown(other),
-        }
-    }
-}
-
-/// RFC 1813 `nfstime3`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NfsTime {
-    pub seconds: u32,
-    pub nseconds: u32,
-}
-
-/// RFC 1813 `fattr3`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileAttr {
-    pub ftype: FileType,
-    pub mode: u32,
-    pub nlink: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub size: u64,
-    pub used: u64,
-    pub rdev_major: u32,
-    pub rdev_minor: u32,
-    pub fsid: u64,
-    pub fileid: u64,
-    pub atime: NfsTime,
-    pub mtime: NfsTime,
-    pub ctime: NfsTime,
-}
-
-/// Result of `NFSPROC3_LOOKUP`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LookupResult {
-    pub fh: FileHandle,
-    pub attr: Option<FileAttr>,
-    pub dir_attr: Option<FileAttr>,
-}
-
-/// Result of a single `NFSPROC3_READ` RPC.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadResult {
-    pub attr: Option<FileAttr>,
-    pub eof: bool,
-    pub data: Vec<u8>,
-}
-
-/// One entry returned by `NFSPROC3_READDIR`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntry {
-    pub fileid: u64,
-    pub name: String,
-    pub cookie: u64,
-}
-
-/// One entry returned by `NFSPROC3_READDIRPLUS`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntryPlus {
-    pub fileid: u64,
-    pub name: String,
-    pub cookie: u64,
-    pub attr: Option<FileAttr>,
-    pub fh: Option<FileHandle>,
-}
-
-/// Result of `NFSPROC3_FSINFO`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FsInfo {
-    pub rtmax: u32,
-    pub rtpref: u32,
-    pub rtmult: u32,
-    pub wtmax: u32,
-    pub wtpref: u32,
-    pub wtmult: u32,
-    pub dtpref: u32,
-    pub maxfilesize: u64,
-    pub time_delta: NfsTime,
-    pub properties: u32,
-}
-
-#[inline(always)]
-unsafe fn read_be_u32(p: *const u8, off: usize) -> u32 {
-    unsafe { u32::from_be((p.add(off) as *const u32).read_unaligned()) }
-}
-
-#[inline(always)]
-unsafe fn read_be_u64(p: *const u8, off: usize) -> u64 {
-    unsafe { u64::from_be((p.add(off) as *const u64).read_unaligned()) }
-}
-
-#[inline]
-fn decode_fattr3_bytes(raw: &[u8]) -> FileAttr {
-    debug_assert!(raw.len() >= FATTR3_BYTES);
-    let p = raw.as_ptr();
-    // SAFETY: `raw.len() >= 84`.
-    unsafe {
-        FileAttr {
-            ftype: FileType::from(read_be_u32(p, 0)),
-            mode: read_be_u32(p, 4),
-            nlink: read_be_u32(p, 8),
-            uid: read_be_u32(p, 12),
-            gid: read_be_u32(p, 16),
-            size: read_be_u64(p, 20),
-            used: read_be_u64(p, 28),
-            rdev_major: read_be_u32(p, 36),
-            rdev_minor: read_be_u32(p, 40),
-            fsid: read_be_u64(p, 44),
-            fileid: read_be_u64(p, 52),
-            atime: NfsTime {
-                seconds: read_be_u32(p, 60),
-                nseconds: read_be_u32(p, 64),
-            },
-            mtime: NfsTime {
-                seconds: read_be_u32(p, 68),
-                nseconds: read_be_u32(p, 72),
-            },
-            ctime: NfsTime {
-                seconds: read_be_u32(p, 76),
-                nseconds: read_be_u32(p, 80),
-            },
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn decode_fattr3(dec: &mut XdrDecoder<'_>) -> Result<FileAttr, NfsError> {
-    let raw = dec.take_raw(FATTR3_BYTES)?;
-    Ok(decode_fattr3_bytes(raw))
-}
-
-#[inline]
-fn decode_post_op_attr(dec: &mut XdrDecoder<'_>) -> Result<Option<FileAttr>, NfsError> {
-    if dec.get_bool()? {
-        Ok(Some(decode_fattr3(dec)?))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Validate and skip `post_op_attr` without byte-swapping or constructing `FileAttr`.
-#[inline]
-fn skip_post_op_attr(dec: &mut XdrDecoder<'_>) -> Result<(), NfsError> {
-    if dec.get_bool()? {
-        dec.skip_raw(FATTR3_BYTES)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn decode_post_op_fh(dec: &mut XdrDecoder<'_>) -> Result<Option<FileHandle>, NfsError> {
-    if dec.get_bool()? {
-        let bytes = dec.get_opaque_slice(NFS3_FHSIZE)?;
-        Ok(Some(FileHandle::from_slice(bytes)?))
-    } else {
-        Ok(None)
-    }
-}
-
-#[inline]
-fn decode_read_reply<'a>(
-    dec: &mut XdrDecoder<'a>,
-) -> Result<(Option<FileAttr>, bool, &'a [u8]), NfsError> {
-    let status_raw = dec.get_u32()?;
-    let attr = decode_post_op_attr(dec)?;
-    if status_raw != 0 {
-        return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-    }
-    let count = dec.get_u32()? as usize;
-    let eof = dec.get_bool()?;
-    let opaque = dec.get_opaque_slice(MAX_XDR_OPAQUE_LEN)?;
-    let actual_len = opaque.len().min(count);
-    Ok((attr, eof, &opaque[..actual_len]))
-}
-
-#[inline]
-fn decode_read_reply_no_attr<'a>(dec: &mut XdrDecoder<'a>) -> Result<(bool, &'a [u8]), NfsError> {
-    let status_raw = dec.get_u32()?;
-    skip_post_op_attr(dec)?;
-    if status_raw != 0 {
-        return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-    }
-    let count = dec.get_u32()? as usize;
-    let eof = dec.get_bool()?;
-    let opaque = dec.get_opaque_slice(MAX_XDR_OPAQUE_LEN)?;
-    let actual_len = opaque.len().min(count);
-    Ok((eof, &opaque[..actual_len]))
-}
-
-#[inline(always)]
-fn decode_read_reply_range_no_attr(
-    buf: &[u8],
-    body_off: usize,
-) -> Result<(bool, usize, usize), NfsError> {
-    let rem = buf.len() - body_off;
-    if rem >= 20 {
-        let p = unsafe { buf.as_ptr().add(body_off) };
-        let (status_be, has_attr_be) = unsafe {
-            let wp = p as *const u32;
-            (wp.read_unaligned(), wp.add(1).read_unaligned())
-        };
-        if status_be == 0 && (has_attr_be == 0 || (has_attr_be == 1u32.to_be() && rem >= 104)) {
-            let hdr_len = if has_attr_be == 0 { 20 } else { 104 };
-            let (count, eof_u32, opaque_len) = unsafe {
-                (
-                    read_be_u32(p, hdr_len - 12) as usize,
-                    read_be_u32(p, hdr_len - 8),
-                    read_be_u32(p, hdr_len - 4) as usize,
-                )
-            };
-            if eof_u32 <= 1 && opaque_len <= MAX_XDR_OPAQUE_LEN {
-                let padded = (opaque_len + 3) & !3;
-                if hdr_len + padded <= rem {
-                    return Ok((eof_u32 != 0, body_off + hdr_len, opaque_len.min(count)));
-                }
-            }
-        }
-    }
-    decode_read_reply_range_no_attr_slow(buf, body_off)
-}
-
-#[cold]
-#[inline(never)]
-fn decode_read_reply_range_no_attr_slow(
-    buf: &[u8],
-    body_off: usize,
-) -> Result<(bool, usize, usize), NfsError> {
-    let mut dec = XdrDecoder::new(&buf[body_off..]);
-    let status_raw = dec.get_u32()?;
-    skip_post_op_attr(&mut dec)?;
-    if status_raw != 0 {
-        return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-    }
-    let count = dec.get_u32()? as usize;
-    let eof = dec.get_bool()?;
-    let opaque_len = dec.get_u32()? as usize;
-    if opaque_len > MAX_XDR_OPAQUE_LEN {
-        return Err(NfsError::MalformedXdr);
-    }
-    let data_start = body_off + dec.position();
-    let _ = dec.get_fixed_opaque(opaque_len)?;
-    let actual_len = opaque_len.min(count);
-    Ok((eof, data_start, actual_len))
-}
-
-#[inline]
-fn is_complete_record_rpc_error(err: &NfsError) -> bool {
-    matches!(
-        err,
-        NfsError::RpcAcceptedError(_)
-            | NfsError::RpcProgMismatch { .. }
-            | NfsError::RpcVersionMismatch { .. }
-            | NfsError::RpcAuthError(_)
-    )
-}
 
 /// Compact 4-slot inline stack for short-read retries (64B on stack, zero entry zeroing,
 /// cold `Vec` spill only if > 4 concurrent retries).
@@ -445,69 +74,6 @@ impl<T: Copy> SmallRetryStack<T> {
             return Some(unsafe { self.inline[self.inline_len].assume_init() });
         }
         None
-    }
-}
-
-/// Inline small stack for `lookup_path` parent directory handles (up to 8 entries on stack).
-struct SmallFhStack {
-    inline: [MaybeUninit<FileHandle>; 8],
-    inline_len: usize,
-    spill: Vec<FileHandle>,
-}
-
-impl SmallFhStack {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            inline: [const { MaybeUninit::uninit() }; 8],
-            inline_len: 0,
-            spill: Vec::new(),
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, fh: FileHandle) {
-        if self.inline_len < 8 {
-            self.inline[self.inline_len].write(fh);
-            self.inline_len += 1;
-        } else {
-            self.spill.push(fh);
-        }
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) -> Option<FileHandle> {
-        if !self.spill.is_empty() {
-            return self.spill.pop();
-        }
-        if self.inline_len > 0 {
-            self.inline_len -= 1;
-            // SAFETY: `0..inline_len` elements are initialized.
-            return Some(unsafe { self.inline[self.inline_len].assume_init_read() });
-        }
-        None
-    }
-
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.spill.clear();
-        while self.inline_len > 0 {
-            self.inline_len -= 1;
-            unsafe {
-                self.inline[self.inline_len].assume_init_drop();
-            }
-        }
-    }
-}
-
-impl Drop for SmallFhStack {
-    fn drop(&mut self) {
-        while self.inline_len > 0 {
-            self.inline_len -= 1;
-            unsafe {
-                self.inline[self.inline_len].assume_init_drop();
-            }
-        }
     }
 }
 
@@ -673,214 +239,7 @@ impl Drop for FreeBufPool {
     }
 }
 
-/// Stateful RFC 1813 NFSv3 client running over a single ONC-RPC TCP connection.
-pub struct NfsClient<T: RpcTransport> {
-    rpc: RpcClient<T>,
-}
-
 impl<T: RpcTransport> NfsClient<T> {
-    #[inline(always)]
-    pub fn new(transport: T, initial_xid: u32, auth: RpcAuth) -> Self {
-        Self {
-            rpc: RpcClient::new(transport, initial_xid, auth),
-        }
-    }
-
-    #[inline(always)]
-    pub fn into_transport(self) -> T {
-        self.rpc.into_transport()
-    }
-
-    #[inline(always)]
-    pub fn transport_mut(&mut self) -> &mut T {
-        self.rpc.transport_mut()
-    }
-
-    /// `NFSPROC3_NULL (0)` — round-trip connectivity check.
-    pub fn null(&mut self) -> Result<(), NfsError> {
-        let xid = self
-            .rpc
-            .send_call(NFS_PROG, NFS_VERS_3, NFSPROC3_NULL, &[])?;
-        self.rpc.recv_reply_small(xid, |_| Ok(()))
-    }
-
-    /// `NFSPROC3_GETATTR (1)` — retrieve attributes (size, type, timestamps) for `fh`.
-    pub fn getattr(&mut self, fh: &FileHandle) -> Result<FileAttr, NfsError> {
-        let xid = self
-            .rpc
-            .send_call_fh(NFS_PROG, NFS_VERS_3, NFSPROC3_GETATTR, fh.as_slice())?;
-        self.rpc.recv_reply_small(xid, |body| {
-            let mut dec = XdrDecoder::new(body);
-            let status_raw = dec.get_u32()?;
-            if status_raw != 0 {
-                return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-            }
-            decode_fattr3(&mut dec)
-        })
-    }
-
-    /// `NFSPROC3_FSINFO (19)` — retrieve server transfer limits (`rtmax`, `rtpref`, `maxfilesize`).
-    pub fn fsinfo(&mut self, root_fh: &FileHandle) -> Result<FsInfo, NfsError> {
-        let xid =
-            self.rpc
-                .send_call_fh(NFS_PROG, NFS_VERS_3, NFSPROC3_FSINFO, root_fh.as_slice())?;
-        self.rpc.recv_reply_small(xid, |body| {
-            let mut dec = XdrDecoder::new(body);
-            let status_raw = dec.get_u32()?;
-            skip_post_op_attr(&mut dec)?;
-            if status_raw != 0 {
-                return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-            }
-            let raw = dec.take_raw(48)?;
-            let p = raw.as_ptr();
-            // SAFETY: `raw.len() == 48`.
-            Ok(unsafe {
-                FsInfo {
-                    rtmax: read_be_u32(p, 0),
-                    rtpref: read_be_u32(p, 4),
-                    rtmult: read_be_u32(p, 8),
-                    wtmax: read_be_u32(p, 12),
-                    wtpref: read_be_u32(p, 16),
-                    wtmult: read_be_u32(p, 20),
-                    dtpref: read_be_u32(p, 24),
-                    maxfilesize: read_be_u64(p, 28),
-                    time_delta: NfsTime {
-                        seconds: read_be_u32(p, 36),
-                        nseconds: read_be_u32(p, 40),
-                    },
-                    properties: read_be_u32(p, 44),
-                }
-            })
-        })
-    }
-
-    /// `NFSPROC3_LOOKUP (3)` — look up a single child name inside `dir_fh`.
-    pub fn lookup(&mut self, dir_fh: &FileHandle, name: &str) -> Result<LookupResult, NfsError> {
-        let xid = self.rpc.send_call_lookup(
-            NFS_PROG,
-            NFS_VERS_3,
-            NFSPROC3_LOOKUP,
-            dir_fh.as_slice(),
-            name,
-        )?;
-        self.rpc.recv_reply_small(xid, |body| {
-            let mut dec = XdrDecoder::new(body);
-            let status_raw = dec.get_u32()?;
-            if status_raw != 0 {
-                return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-            }
-            let fh_bytes = dec.get_opaque_slice(NFS3_FHSIZE)?;
-            let fh = FileHandle::from_slice(fh_bytes)?;
-            let attr = decode_post_op_attr(&mut dec)?;
-            let dir_attr = decode_post_op_attr(&mut dec)?;
-            Ok(LookupResult { fh, attr, dir_attr })
-        })
-    }
-
-    /// `NFSPROC3_READLINK (5)` — read symlink target path.
-    pub fn readlink(&mut self, symlink_fh: &FileHandle) -> Result<String, NfsError> {
-        let xid = self.rpc.send_call_fh(
-            NFS_PROG,
-            NFS_VERS_3,
-            NFSPROC3_READLINK,
-            symlink_fh.as_slice(),
-        )?;
-        self.rpc.recv_reply_small(xid, |body| {
-            let mut dec = XdrDecoder::new(body);
-            let status_raw = dec.get_u32()?;
-            skip_post_op_attr(&mut dec)?;
-            if status_raw != 0 {
-                return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-            }
-            dec.get_string(4096)
-        })
-    }
-
-    /// Walk a relative path (e.g. `"qwen3/model-00001-of-00004.safetensors"`) starting from
-    /// `root_fh`, resolving any intermediate or final symlinks (common in HuggingFace model dirs).
-    pub fn lookup_path(
-        &mut self,
-        root_fh: &FileHandle,
-        rel_path: &str,
-    ) -> Result<LookupResult, NfsError> {
-        let mut cur_fh = root_fh.clone();
-        let mut dir_stack = SmallFhStack::new();
-        let (attr, dir_attr) =
-            self.lookup_path_inner(root_fh, &mut cur_fh, &mut dir_stack, rel_path, 0)?;
-        Ok(LookupResult {
-            fh: cur_fh,
-            attr,
-            dir_attr,
-        })
-    }
-
-    fn lookup_path_inner(
-        &mut self,
-        export_root: &FileHandle,
-        cur_fh: &mut FileHandle,
-        dir_stack: &mut SmallFhStack,
-        path: &str,
-        symlink_depth: usize,
-    ) -> Result<(Option<FileAttr>, Option<FileAttr>), NfsError> {
-        if symlink_depth > MAX_SYMLINK_DEPTH {
-            return Err(NfsError::TooManySymlinks);
-        }
-
-        if path.starts_with('/') {
-            *cur_fh = export_root.clone();
-            dir_stack.clear();
-        }
-        let mut cur_attr: Option<FileAttr> = None;
-        let mut last_dir_attr: Option<FileAttr> = None;
-        let mut saw_part = false;
-
-        for part in path.split('/').filter(|s| !s.is_empty()) {
-            saw_part = true;
-            if part == "." {
-                continue;
-            }
-            if part == ".." {
-                if let Some(parent) = dir_stack.pop() {
-                    *cur_fh = parent;
-                    cur_attr = None;
-                    last_dir_attr = None;
-                }
-                continue;
-            }
-
-            let res = self.lookup(cur_fh, part)?;
-            let ftype = match res.attr {
-                Some(a) => a.ftype,
-                None => self.getattr(&res.fh)?.ftype,
-            };
-
-            if ftype == FileType::Lnk {
-                let target = self.readlink(&res.fh)?;
-                let (resolved_attr, resolved_dir_attr) = self.lookup_path_inner(
-                    export_root,
-                    cur_fh,
-                    dir_stack,
-                    &target,
-                    symlink_depth + 1,
-                )?;
-                cur_attr = resolved_attr;
-                last_dir_attr = resolved_dir_attr;
-            } else {
-                let prev = core::mem::replace(cur_fh, res.fh);
-                dir_stack.push(prev);
-                cur_attr = res.attr;
-                last_dir_attr = res.dir_attr;
-            }
-        }
-
-        if !saw_part {
-            let attr = self.getattr(cur_fh)?;
-            return Ok((Some(attr), None));
-        }
-
-        Ok((cur_attr, last_dir_attr))
-    }
-
     #[cold]
     #[inline(never)]
     fn drain_in_flight(&mut self, count: usize) {
@@ -903,11 +262,7 @@ impl<T: RpcTransport> NfsClient<T> {
             count,
         )?;
 
-        let mut rm_bytes = [0u8; 4];
-        self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-        let rm = u32::from_be_bytes(rm_bytes);
-        let last = (rm & RM_LAST_FRAG) != 0;
-        let frag_len = (rm & RM_LEN_MASK) as usize;
+        let (last, frag_len) = read_rm_header(&mut self.rpc)?;
 
         if last && (44..=MAX_RPC_RECORD_BYTES).contains(&frag_len) {
             let mut hdr = [0u8; 128];
@@ -919,24 +274,10 @@ impl<T: RpcTransport> NfsClient<T> {
             let mut hdr_take = initial_take;
             let mut remaining = frag_len - hdr_take;
 
-            let (xid_be, w12, w45, status_be, has_attr_be) = unsafe {
-                let p = hdr_ptr;
-                (
-                    (p as *const u32).read_unaligned(),
-                    (p.add(4) as *const u64).read_unaligned(),
-                    (p.add(16) as *const u64).read_unaligned(),
-                    (p.add(24) as *const u32).read_unaligned(),
-                    (p.add(28) as *const u32).read_unaligned(),
-                )
-            };
-
-            let got_xid = u32::from_be(xid_be);
-            if ((w12 ^ REPLY_ACCEPTED_W12_NE) | w45) == 0
-                && status_be == 0
+            if let Some((got_xid, has_attr)) =
+                unsafe { parse_fast_read_prefix(hdr_ptr, Some(frag_len)) }
                 && got_xid == expected_xid
-                && (has_attr_be == 0 || (has_attr_be == 1u32.to_be() && frag_len >= 128))
             {
-                let has_attr = has_attr_be != 0;
                 if has_attr && hdr_take < 128 {
                     self.rpc.transport_mut().recv_exact(&mut hdr[44..128])?;
                     hdr_take = 128;
@@ -985,14 +326,7 @@ impl<T: RpcTransport> NfsClient<T> {
                         remaining -= direct;
                         v
                     };
-                    if remaining > 0 {
-                        if remaining <= 4 {
-                            let mut pad = [0u8; 4];
-                            self.rpc.transport_mut().recv_exact(&mut pad[..remaining])?;
-                        } else {
-                            self.rpc.discard_exact(remaining)?;
-                        }
-                    }
+                    discard_tail_bytes(&mut self.rpc, remaining)?;
                     return Ok(ReadResult {
                         attr,
                         eof: eof_u32 != 0,
@@ -1048,19 +382,7 @@ impl<T: RpcTransport> NfsClient<T> {
         frag_len: usize,
     ) -> Result<ReadResult, NfsError> {
         let mut buf = Vec::new();
-        let (rxid, off, rec_len) = if !last {
-            self.rpc.finish_multi_into_buf(&mut buf, frag_len)?
-        } else {
-            if frag_len > MAX_RPC_RECORD_BYTES {
-                return Err(NfsError::FrameTooLarge);
-            }
-            buf.resize(frag_len, 0);
-            if frag_len > 0 {
-                self.rpc.transport_mut().recv_exact(&mut buf[..frag_len])?;
-            }
-            let (rxid, off) = parse_rpc_reply_header(&buf[..frag_len])?;
-            (rxid, off, frag_len)
-        };
+        let (rxid, off, rec_len) = recv_heap_reply_record(&mut self.rpc, &mut buf, last, frag_len)?;
         if rxid != expected_xid {
             return Err(NfsError::XidMismatch {
                 expected: expected_xid,
@@ -1096,7 +418,17 @@ impl<T: RpcTransport> NfsClient<T> {
                 .transport_mut()
                 .recv_exact(&mut fallback_buf[prefix.len()..frag_len])?;
         }
-        let (xid, body_off) = match parse_rpc_reply_header(&fallback_buf[..frag_len]) {
+        self.decode_read_into_record(in_flight, &fallback_buf[..frag_len], dst)
+    }
+
+    #[inline]
+    fn decode_read_into_record(
+        &mut self,
+        in_flight: &mut InFlightMap<(usize, usize)>,
+        record: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(usize, usize, usize, bool), NfsError> {
+        let (xid, body_off) = match parse_rpc_reply_header(record) {
             Ok(r) => r,
             Err(e) => {
                 if is_complete_record_rpc_error(&e) {
@@ -1112,7 +444,7 @@ impl<T: RpcTransport> NfsClient<T> {
                 got: xid,
             });
         };
-        let mut dec = XdrDecoder::new(&fallback_buf[body_off..frag_len]);
+        let mut dec = XdrDecoder::new(&record[body_off..]);
         let (eof, data) = match decode_read_reply_no_attr(&mut dec) {
             Ok(r) => r,
             Err(e) => {
@@ -1125,6 +457,27 @@ impl<T: RpcTransport> NfsClient<T> {
             dst[rel_off..rel_off + got].copy_from_slice(&data[..got]);
         }
         Ok((rel_off, req_len, got, eof))
+    }
+
+    #[inline]
+    fn next_rm_fragment(
+        &mut self,
+        fragments: &mut usize,
+        total_len: &mut usize,
+    ) -> Result<(bool, usize), NfsError> {
+        *fragments += 1;
+        if *fragments > MAX_RPC_FRAGMENTS {
+            return Err(NfsError::FrameTooLarge);
+        }
+        let (cur_last, fl) = read_rm_header(&mut self.rpc)?;
+        if fl == 0 && !cur_last {
+            return Err(NfsError::MalformedXdr);
+        }
+        *total_len = total_len.checked_add(fl).ok_or(NfsError::FrameTooLarge)?;
+        if *total_len > MAX_RPC_RECORD_BYTES {
+            return Err(NfsError::FrameTooLarge);
+        }
+        Ok((cur_last, fl))
     }
 
     /// Direct-into-`dst` multi-fragment READ reply handler for `read_into_pipelined`.
@@ -1148,35 +501,7 @@ impl<T: RpcTransport> NfsClient<T> {
                     .transport_mut()
                     .recv_exact(&mut tiny[..first_len])?;
             }
-            let (xid, body_off) = match parse_rpc_reply_header(&tiny[..first_len]) {
-                Ok(r) => r,
-                Err(e) => {
-                    if is_complete_record_rpc_error(&e) {
-                        self.drain_in_flight(in_flight.len().saturating_sub(1));
-                    }
-                    return Err(e);
-                }
-            };
-            let Some((rel_off, req_len)) = in_flight.remove(xid) else {
-                self.drain_in_flight(in_flight.len().saturating_sub(1));
-                return Err(NfsError::XidMismatch {
-                    expected: 0,
-                    got: xid,
-                });
-            };
-            let mut dec = XdrDecoder::new(&tiny[body_off..first_len]);
-            let (eof, data) = match decode_read_reply_no_attr(&mut dec) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.drain_in_flight(in_flight.len());
-                    return Err(e);
-                }
-            };
-            let got = data.len().min(req_len);
-            if got > 0 {
-                dst[rel_off..rel_off + got].copy_from_slice(&data[..got]);
-            }
-            return Ok((rel_off, req_len, got, eof));
+            return self.decode_read_into_record(in_flight, &tiny[..first_len], dst);
         }
 
         if first_len == 0 {
@@ -1208,41 +533,12 @@ impl<T: RpcTransport> NfsClient<T> {
             if cur_last {
                 break;
             }
-            fragments += 1;
-            if fragments > MAX_RPC_FRAGMENTS {
-                return Err(NfsError::FrameTooLarge);
-            }
-            let mut rm_bytes = [0u8; 4];
-            self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-            let rm = u32::from_be_bytes(rm_bytes);
-            cur_last = (rm & RM_LAST_FRAG) != 0;
-            let fl = (rm & RM_LEN_MASK) as usize;
-            if fl == 0 && !cur_last {
-                return Err(NfsError::MalformedXdr);
-            }
-            total_len = total_len.checked_add(fl).ok_or(NfsError::FrameTooLarge)?;
-            if total_len > MAX_RPC_RECORD_BYTES {
-                return Err(NfsError::FrameTooLarge);
-            }
-            frag_rem = fl;
+            (cur_last, frag_rem) = self.next_rm_fragment(&mut fragments, &mut total_len)?;
         }
 
         if hdr_len == 44 {
             let p = hdr.as_ptr();
-            let (xid_be, w12, w45, status_be, has_attr_be) = unsafe {
-                (
-                    (p as *const u32).read_unaligned(),
-                    (p.add(4) as *const u64).read_unaligned(),
-                    (p.add(16) as *const u64).read_unaligned(),
-                    (p.add(24) as *const u32).read_unaligned(),
-                    (p.add(28) as *const u32).read_unaligned(),
-                )
-            };
-            if ((w12 ^ REPLY_ACCEPTED_W12_NE) | w45) == 0
-                && status_be == 0
-                && (has_attr_be == 0 || has_attr_be == 1u32.to_be())
-            {
-                let has_attr = has_attr_be != 0;
+            if let Some((xid, has_attr)) = unsafe { parse_fast_read_prefix(p, None) } {
                 *expect_attr = has_attr;
                 let data_off = if has_attr { 128 } else { 44 };
                 if has_attr {
@@ -1261,23 +557,8 @@ impl<T: RpcTransport> NfsClient<T> {
                         if cur_last {
                             break;
                         }
-                        fragments += 1;
-                        if fragments > MAX_RPC_FRAGMENTS {
-                            return Err(NfsError::FrameTooLarge);
-                        }
-                        let mut rm_bytes = [0u8; 4];
-                        self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-                        let rm = u32::from_be_bytes(rm_bytes);
-                        cur_last = (rm & RM_LAST_FRAG) != 0;
-                        let fl = (rm & RM_LEN_MASK) as usize;
-                        if fl == 0 && !cur_last {
-                            return Err(NfsError::MalformedXdr);
-                        }
-                        total_len = total_len.checked_add(fl).ok_or(NfsError::FrameTooLarge)?;
-                        if total_len > MAX_RPC_RECORD_BYTES {
-                            return Err(NfsError::FrameTooLarge);
-                        }
-                        frag_rem = fl;
+                        (cur_last, frag_rem) =
+                            self.next_rm_fragment(&mut fragments, &mut total_len)?;
                     }
                 }
 
@@ -1290,7 +571,6 @@ impl<T: RpcTransport> NfsClient<T> {
                         )
                     };
                     if eof_u32 <= 1 && opaque_len <= MAX_XDR_OPAQUE_LEN {
-                        let xid = u32::from_be(xid_be);
                         let Some((rel_off, req_len)) = in_flight.remove(xid) else {
                             loop {
                                 if frag_rem > 0 {
@@ -1299,24 +579,8 @@ impl<T: RpcTransport> NfsClient<T> {
                                 if cur_last {
                                     break;
                                 }
-                                fragments += 1;
-                                if fragments > MAX_RPC_FRAGMENTS {
-                                    return Err(NfsError::FrameTooLarge);
-                                }
-                                let mut rm_bytes = [0u8; 4];
-                                self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-                                let rm = u32::from_be_bytes(rm_bytes);
-                                cur_last = (rm & RM_LAST_FRAG) != 0;
-                                let fl = (rm & RM_LEN_MASK) as usize;
-                                if fl == 0 && !cur_last {
-                                    return Err(NfsError::MalformedXdr);
-                                }
-                                total_len =
-                                    total_len.checked_add(fl).ok_or(NfsError::FrameTooLarge)?;
-                                if total_len > MAX_RPC_RECORD_BYTES {
-                                    return Err(NfsError::FrameTooLarge);
-                                }
-                                frag_rem = fl;
+                                (cur_last, frag_rem) =
+                                    self.next_rm_fragment(&mut fragments, &mut total_len)?;
                             }
                             self.drain_in_flight(in_flight.len().saturating_sub(1));
                             return Err(NfsError::XidMismatch {
@@ -1344,37 +608,13 @@ impl<T: RpcTransport> NfsClient<T> {
                                     written += take;
                                     frag_rem -= take;
                                 }
-                                if frag_rem > 0 {
-                                    if frag_rem <= 4 {
-                                        let mut pad = [0u8; 4];
-                                        self.rpc
-                                            .transport_mut()
-                                            .recv_exact(&mut pad[..frag_rem])?;
-                                    } else {
-                                        self.rpc.discard_exact(frag_rem)?;
-                                    }
-                                }
+                                discard_tail_bytes(&mut self.rpc, frag_rem)?;
                             }
                             if cur_last {
                                 break;
                             }
-                            fragments += 1;
-                            if fragments > MAX_RPC_FRAGMENTS {
-                                return Err(NfsError::FrameTooLarge);
-                            }
-                            let mut rm_bytes = [0u8; 4];
-                            self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-                            let rm = u32::from_be_bytes(rm_bytes);
-                            cur_last = (rm & RM_LAST_FRAG) != 0;
-                            let fl = (rm & RM_LEN_MASK) as usize;
-                            if fl == 0 && !cur_last {
-                                return Err(NfsError::MalformedXdr);
-                            }
-                            total_len = total_len.checked_add(fl).ok_or(NfsError::FrameTooLarge)?;
-                            if total_len > MAX_RPC_RECORD_BYTES {
-                                return Err(NfsError::FrameTooLarge);
-                            }
-                            frag_rem = fl;
+                            (cur_last, frag_rem) =
+                                self.next_rm_fragment(&mut fragments, &mut total_len)?;
                         }
 
                         if total_len < padded_end {
@@ -1399,18 +639,8 @@ impl<T: RpcTransport> NfsClient<T> {
             rec_len += frag_rem;
         }
         while !cur_last {
-            fragments += 1;
-            if fragments > MAX_RPC_FRAGMENTS {
-                return Err(NfsError::FrameTooLarge);
-            }
-            let mut rm_bytes = [0u8; 4];
-            self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-            let rm = u32::from_be_bytes(rm_bytes);
-            cur_last = (rm & RM_LAST_FRAG) != 0;
-            let fl = (rm & RM_LEN_MASK) as usize;
-            if fl == 0 && !cur_last {
-                return Err(NfsError::MalformedXdr);
-            }
+            let fl;
+            (cur_last, fl) = self.next_rm_fragment(&mut fragments, &mut total_len)?;
             let new_len = rec_len.checked_add(fl).ok_or(NfsError::FrameTooLarge)?;
             if new_len > MAX_RPC_RECORD_BYTES {
                 return Err(NfsError::FrameTooLarge);
@@ -1432,35 +662,7 @@ impl<T: RpcTransport> NfsClient<T> {
             }
             rec_len = new_len;
         }
-        let (xid, body_off) = match parse_rpc_reply_header(&fallback_buf[..rec_len]) {
-            Ok(r) => r,
-            Err(e) => {
-                if is_complete_record_rpc_error(&e) {
-                    self.drain_in_flight(in_flight.len().saturating_sub(1));
-                }
-                return Err(e);
-            }
-        };
-        let Some((rel_off, req_len)) = in_flight.remove(xid) else {
-            self.drain_in_flight(in_flight.len().saturating_sub(1));
-            return Err(NfsError::XidMismatch {
-                expected: 0,
-                got: xid,
-            });
-        };
-        let mut dec = XdrDecoder::new(&fallback_buf[body_off..rec_len]);
-        let (eof, data) = match decode_read_reply_no_attr(&mut dec) {
-            Ok(r) => r,
-            Err(e) => {
-                self.drain_in_flight(in_flight.len());
-                return Err(e);
-            }
-        };
-        let got = data.len().min(req_len);
-        if got > 0 {
-            dst[rel_off..rel_off + got].copy_from_slice(&data[..got]);
-        }
-        Ok((rel_off, req_len, got, eof))
+        self.decode_read_into_record(in_flight, &fallback_buf[..rec_len], dst)
     }
 
     /// Read up to `dst.len()` bytes starting at `offset` directly into `dst`, pipelining up to
@@ -1564,11 +766,7 @@ impl<T: RpcTransport> NfsClient<T> {
                 break;
             }
 
-            let mut rm_bytes = [0u8; 4];
-            self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-            let rm = u32::from_be_bytes(rm_bytes);
-            let last = (rm & RM_LAST_FRAG) != 0;
-            let frag_len = (rm & RM_LEN_MASK) as usize;
+            let (last, frag_len) = read_rm_header(&mut self.rpc)?;
 
             let (rel_off, req_len, got, eof) = 'chunk: {
                 if last && (44..=MAX_RPC_RECORD_BYTES).contains(&frag_len) {
@@ -1591,21 +789,9 @@ impl<T: RpcTransport> NfsClient<T> {
                     let mut hdr_take = initial_take;
                     let mut remaining = frag_len - hdr_take;
 
-                    let (xid_be, w12, w45, status_be, has_attr_be) = unsafe {
-                        (
-                            (hdr_ptr as *const u32).read_unaligned(),
-                            (hdr_ptr.add(4) as *const u64).read_unaligned(),
-                            (hdr_ptr.add(16) as *const u64).read_unaligned(),
-                            (hdr_ptr.add(24) as *const u32).read_unaligned(),
-                            (hdr_ptr.add(28) as *const u32).read_unaligned(),
-                        )
-                    };
-
-                    if ((w12 ^ REPLY_ACCEPTED_W12_NE) | w45) == 0
-                        && status_be == 0
-                        && (has_attr_be == 0 || (has_attr_be == 1u32.to_be() && frag_len >= 128))
+                    if let Some((xid, has_attr)) =
+                        unsafe { parse_fast_read_prefix(hdr_ptr, Some(frag_len)) }
                     {
-                        let has_attr = has_attr_be != 0;
                         expect_attr = has_attr;
                         if has_attr && hdr_take < 128 {
                             if !hdr_full_init {
@@ -1632,7 +818,6 @@ impl<T: RpcTransport> NfsClient<T> {
                             && opaque_len <= MAX_XDR_OPAQUE_LEN
                             && data_off + ((opaque_len + 3) & !3) <= frag_len
                         {
-                            let xid = u32::from_be(xid_be);
                             let Some((rel_off, req_len)) = in_flight.remove(xid) else {
                                 if remaining > 0 {
                                     self.rpc.discard_exact(remaining)?;
@@ -1677,16 +862,7 @@ impl<T: RpcTransport> NfsClient<T> {
                                     remaining -= direct;
                                 }
                             }
-                            if remaining > 0 {
-                                if remaining <= 4 {
-                                    let mut pad = [0u8; 4];
-                                    self.rpc.transport_mut().recv_exact(unsafe {
-                                        pad.get_unchecked_mut(..remaining)
-                                    })?;
-                                } else {
-                                    self.rpc.discard_exact(remaining)?;
-                                }
-                            }
+                            discard_tail_bytes(&mut self.rpc, remaining)?;
                             break 'chunk (rel_off, req_len, got, eof_u32 != 0);
                         }
                     }
@@ -1838,27 +1014,18 @@ impl<T: RpcTransport> NfsClient<T> {
 
             let next_ready = completed.front().is_some_and(|c| c.off == next_deliver);
             if !in_flight.is_empty() && !next_ready {
-                let mut rm_bytes = [0u8; 4];
-                self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-                let rm = u32::from_be_bytes(rm_bytes);
-                let last = (rm & RM_LAST_FRAG) != 0;
-                let frag_len = (rm & RM_LEN_MASK) as usize;
+                let (last, frag_len) = read_rm_header(&mut self.rpc)?;
 
                 if last && frag_len <= STREAM_STACK_CAP {
-                    let rec_slice = unsafe {
-                        if frag_len > 0 {
-                            ensure_zeroed_step(
-                                stack_rx_ptr,
-                                &mut stack_rx_init,
-                                frag_len,
-                                STREAM_STACK_CAP,
-                            );
-                            let dst = core::slice::from_raw_parts_mut(stack_rx_ptr, frag_len);
-                            self.rpc.transport_mut().recv_exact(dst)?;
-                        }
-                        core::slice::from_raw_parts(stack_rx_ptr, frag_len)
-                    };
-                    let (xid, body_off) = match parse_rpc_reply_header(rec_slice) {
+                    let (xid, body_off, rec_slice) = match unsafe {
+                        recv_stack_reply_record(
+                            &mut self.rpc,
+                            stack_rx_ptr,
+                            &mut stack_rx_init,
+                            STREAM_STACK_CAP,
+                            frag_len,
+                        )
+                    } {
                         Ok(r) => r,
                         Err(e) => {
                             if is_complete_record_rpc_error(&e) {
@@ -1942,8 +1109,8 @@ impl<T: RpcTransport> NfsClient<T> {
                         );
                     }
                 } else {
-                    let (xid, body_off, rec_len) = if !last {
-                        match self.rpc.finish_multi_into_buf(&mut rx_buf, frag_len) {
+                    let (xid, body_off, rec_len) =
+                        match recv_heap_reply_record(&mut self.rpc, &mut rx_buf, last, frag_len) {
                             Ok(r) => r,
                             Err(e) => {
                                 if is_complete_record_rpc_error(&e) {
@@ -1951,31 +1118,7 @@ impl<T: RpcTransport> NfsClient<T> {
                                 }
                                 return Err(e);
                             }
-                        }
-                    } else {
-                        if frag_len > MAX_RPC_RECORD_BYTES {
-                            return Err(NfsError::FrameTooLarge);
-                        }
-                        if frag_len > rx_buf.len() {
-                            if rx_buf.is_empty() && rx_buf.capacity() < frag_len {
-                                rx_buf = vec![0u8; frag_len];
-                            } else {
-                                rx_buf.resize(frag_len, 0);
-                            }
-                        }
-                        self.rpc
-                            .transport_mut()
-                            .recv_exact(&mut rx_buf[..frag_len])?;
-                        match parse_rpc_reply_header(&rx_buf[..frag_len]) {
-                            Ok((xid, body_off)) => (xid, body_off, frag_len),
-                            Err(e) => {
-                                if is_complete_record_rpc_error(&e) {
-                                    self.drain_in_flight(in_flight.len().saturating_sub(1));
-                                }
-                                return Err(e);
-                            }
-                        }
-                    };
+                        };
                     let Some((off, req_len)) = in_flight.remove(xid) else {
                         self.drain_in_flight(in_flight.len().saturating_sub(1));
                         return Err(NfsError::XidMismatch {
@@ -2068,172 +1211,5 @@ impl<T: RpcTransport> NfsClient<T> {
         }
 
         Ok(delivered)
-    }
-
-    fn paginate_dir<E, FDecode>(
-        &mut self,
-        dir_fh: &FileHandle,
-        proc_num: u32,
-        dircount: u32,
-        maxcount: Option<u32>,
-        mut decode_entry: FDecode,
-    ) -> Result<Vec<E>, NfsError>
-    where
-        FDecode: FnMut(&mut XdrDecoder<'_>) -> Result<(E, u64), NfsError>,
-    {
-        let mut entries = Vec::new();
-        let mut cookie = 0u64;
-        let mut cookieverf = [0u8; 8];
-        let mut stack_rx = MaybeUninit::<[u8; DIR_STACK_CAP]>::uninit();
-        let stack_rx_ptr = stack_rx.as_mut_ptr() as *mut u8;
-        let mut stack_rx_init = 0usize;
-        let mut rx_buf = Vec::new();
-        let fh_slice = dir_fh.as_slice();
-
-        for _ in 0..MAX_READDIR_PAGES {
-            let expected_xid = self.rpc.send_call_readdir(
-                NFS_PROG,
-                NFS_VERS_3,
-                proc_num,
-                fh_slice,
-                cookie,
-                &cookieverf,
-                dircount,
-                maxcount,
-            )?;
-
-            let mut rm_bytes = [0u8; 4];
-            self.rpc.transport_mut().recv_exact(&mut rm_bytes)?;
-            let rm = u32::from_be_bytes(rm_bytes);
-            let last = (rm & RM_LAST_FRAG) != 0;
-            let frag_len = (rm & RM_LEN_MASK) as usize;
-
-            let body: &[u8] = if last && frag_len <= DIR_STACK_CAP {
-                let rec_slice = unsafe {
-                    if frag_len > 0 {
-                        ensure_zeroed_step(
-                            stack_rx_ptr,
-                            &mut stack_rx_init,
-                            frag_len,
-                            DIR_STACK_CAP,
-                        );
-                        let dst = core::slice::from_raw_parts_mut(stack_rx_ptr, frag_len);
-                        self.rpc.transport_mut().recv_exact(dst)?;
-                    }
-                    core::slice::from_raw_parts(stack_rx_ptr, frag_len)
-                };
-                let (got_xid, off) = parse_rpc_reply_header(rec_slice)?;
-                if got_xid != expected_xid {
-                    return Err(NfsError::XidMismatch {
-                        expected: expected_xid,
-                        got: got_xid,
-                    });
-                }
-                &rec_slice[off..]
-            } else {
-                let (got_xid, off, rec_len) = if !last {
-                    self.rpc.finish_multi_into_buf(&mut rx_buf, frag_len)?
-                } else {
-                    if frag_len > MAX_RPC_RECORD_BYTES {
-                        return Err(NfsError::FrameTooLarge);
-                    }
-                    if frag_len > rx_buf.len() {
-                        if rx_buf.is_empty() && rx_buf.capacity() < frag_len {
-                            rx_buf = vec![0u8; frag_len];
-                        } else {
-                            rx_buf.resize(frag_len, 0);
-                        }
-                    }
-                    self.rpc
-                        .transport_mut()
-                        .recv_exact(&mut rx_buf[..frag_len])?;
-                    let (got_xid, off) = parse_rpc_reply_header(&rx_buf[..frag_len])?;
-                    (got_xid, off, frag_len)
-                };
-                if got_xid != expected_xid {
-                    return Err(NfsError::XidMismatch {
-                        expected: expected_xid,
-                        got: got_xid,
-                    });
-                }
-                &rx_buf[off..rec_len]
-            };
-
-            let mut dec = XdrDecoder::new(body);
-            let status_raw = dec.get_u32()?;
-            skip_post_op_attr(&mut dec)?;
-            if status_raw != 0 {
-                return Err(NfsError::Nfs(NfsStatus::from(status_raw)));
-            }
-            let verf = dec.get_fixed_opaque(8)?;
-            cookieverf.copy_from_slice(verf);
-
-            let prev_cookie = cookie;
-            let mut page_count = 0usize;
-            while dec.get_bool()? {
-                let (entry, entry_cookie) = decode_entry(&mut dec)?;
-                cookie = entry_cookie;
-                page_count += 1;
-                entries.push(entry);
-            }
-            let eof = dec.get_bool()?;
-            if eof || page_count == 0 {
-                return Ok(entries);
-            }
-            if cookie == prev_cookie {
-                return Err(NfsError::MalformedXdr);
-            }
-        }
-        Err(NfsError::MalformedXdr)
-    }
-
-    /// `NFSPROC3_READDIR (16)` — paginate through all entries in `dir_fh`.
-    pub fn readdir(&mut self, dir_fh: &FileHandle) -> Result<Vec<DirEntry>, NfsError> {
-        self.paginate_dir(
-            dir_fh,
-            NFSPROC3_READDIR,
-            DEFAULT_READDIR_COUNT,
-            None,
-            |dec| {
-                let fileid = dec.get_u64()?;
-                let name = dec.get_string(1024)?;
-                let cookie = dec.get_u64()?;
-                Ok((
-                    DirEntry {
-                        fileid,
-                        name,
-                        cookie,
-                    },
-                    cookie,
-                ))
-            },
-        )
-    }
-
-    /// `NFSPROC3_READDIRPLUS (17)` — paginate through all entries with attributes and file handles.
-    pub fn readdirplus(&mut self, dir_fh: &FileHandle) -> Result<Vec<DirEntryPlus>, NfsError> {
-        self.paginate_dir(
-            dir_fh,
-            NFSPROC3_READDIRPLUS,
-            DEFAULT_READDIRPLUS_DIRCOUNT,
-            Some(DEFAULT_READDIRPLUS_MAXCOUNT),
-            |dec| {
-                let fileid = dec.get_u64()?;
-                let name = dec.get_string(1024)?;
-                let cookie = dec.get_u64()?;
-                let attr = decode_post_op_attr(dec)?;
-                let fh = decode_post_op_fh(dec)?;
-                Ok((
-                    DirEntryPlus {
-                        fileid,
-                        name,
-                        cookie,
-                        attr,
-                        fh,
-                    },
-                    cookie,
-                ))
-            },
-        )
     }
 }

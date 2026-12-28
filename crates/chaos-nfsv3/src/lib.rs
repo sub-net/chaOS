@@ -433,4 +433,188 @@ mod tests {
         let mut rpc = RpcClient::new(tr, 1, RpcAuth::None);
         assert_eq!(rpc.recv_reply(), Err(NfsError::MalformedXdr));
     }
+
+    #[test]
+    fn lookup_path_parent_on_empty_stack_issues_dotdot_lookup() {
+        use crate::xdr::XdrDecoder;
+
+        const FH_SUBDIR: &[u8] = b"SUBD";
+        const FH_PARENT: &[u8] = b"PRNT";
+        const FH_SIBLING: &[u8] = b"SIB!";
+
+        fn put_fattr(enc: &mut XdrEncoder, ftype: u32) {
+            enc.put_u32(ftype);
+            enc.put_u32(0o644);
+            enc.put_u32(1);
+            enc.put_u32(0);
+            enc.put_u32(0);
+            enc.put_u64(0);
+            enc.put_u64(0);
+            enc.put_u32(0);
+            enc.put_u32(0);
+            enc.put_u64(1);
+            enc.put_u64(1);
+            for _ in 0..3 {
+                enc.put_u32(0);
+                enc.put_u32(0);
+            }
+        }
+
+        struct DotDotTransport {
+            rx_queue: VecDeque<u8>,
+            saw_dotdot: bool,
+        }
+
+        impl RpcTransport for DotDotTransport {
+            fn send_all(&mut self, buf: &[u8]) -> Result<(), NfsError> {
+                let mut dec = XdrDecoder::new(&buf[4..]);
+                let xid = dec.get_u32()?;
+                for _ in 0..4 {
+                    let _ = dec.get_u32()?;
+                }
+                let proc_num = dec.get_u32()?;
+                let _ = dec.get_u32()?;
+                let _ = dec.get_opaque_slice(400)?;
+                let _ = dec.get_u32()?;
+                let _ = dec.get_opaque_slice(400)?;
+
+                assert_eq!(proc_num, nfs::NFSPROC3_LOOKUP);
+                let dir_fh = dec.get_opaque_slice(64)?;
+                let name = dec.get_string(255)?;
+                let mut body = XdrEncoder::with_capacity(128);
+                let (fh, ftype) = match (dir_fh, name.as_str()) {
+                    (FH_SUBDIR, "..") => {
+                        self.saw_dotdot = true;
+                        (FH_PARENT, 2)
+                    }
+                    (FH_PARENT, "sibling.bin") => (FH_SIBLING, 1),
+                    _ => panic!("unexpected lookup ({dir_fh:?}, {name})"),
+                };
+                body.put_u32(0);
+                body.put_opaque(fh);
+                body.put_bool(true);
+                put_fattr(&mut body, ftype);
+                body.put_bool(false);
+                self.rx_queue
+                    .extend(build_rpc_accepted_reply(xid, body.as_slice()));
+                Ok(())
+            }
+
+            fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), NfsError> {
+                if self.rx_queue.len() < buf.len() {
+                    return Err(NfsError::Transport);
+                }
+                for b in buf.iter_mut() {
+                    *b = self.rx_queue.pop_front().unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let subdir = FileHandle::from_slice(FH_SUBDIR).unwrap();
+        let mut client = NfsClient::new(
+            DotDotTransport {
+                rx_queue: VecDeque::new(),
+                saw_dotdot: false,
+            },
+            1,
+            RpcAuth::None,
+        );
+        let res = client.lookup_path(&subdir, "../sibling.bin").unwrap();
+        assert_eq!(res.fh.as_slice(), FH_SIBLING);
+        assert!(client.into_transport().saw_dotdot);
+    }
+
+    #[test]
+    fn lookup_path_rejects_empty_symlink_target() {
+        use crate::xdr::XdrDecoder;
+
+        const FH_ROOT: &[u8] = b"ROOT";
+        const FH_LINK: &[u8] = b"LINK";
+
+        fn put_fattr(enc: &mut XdrEncoder, ftype: u32) {
+            enc.put_u32(ftype);
+            enc.put_u32(0o777);
+            enc.put_u32(1);
+            enc.put_u32(0);
+            enc.put_u32(0);
+            enc.put_u64(0);
+            enc.put_u64(0);
+            enc.put_u32(0);
+            enc.put_u32(0);
+            enc.put_u64(1);
+            enc.put_u64(1);
+            for _ in 0..3 {
+                enc.put_u32(0);
+                enc.put_u32(0);
+            }
+        }
+
+        struct EmptyLinkTransport {
+            rx_queue: VecDeque<u8>,
+        }
+
+        impl RpcTransport for EmptyLinkTransport {
+            fn send_all(&mut self, buf: &[u8]) -> Result<(), NfsError> {
+                let mut dec = XdrDecoder::new(&buf[4..]);
+                let xid = dec.get_u32()?;
+                for _ in 0..4 {
+                    let _ = dec.get_u32()?;
+                }
+                let proc_num = dec.get_u32()?;
+                let _ = dec.get_u32()?;
+                let _ = dec.get_opaque_slice(400)?;
+                let _ = dec.get_u32()?;
+                let _ = dec.get_opaque_slice(400)?;
+
+                let mut body = XdrEncoder::with_capacity(128);
+                match proc_num {
+                    nfs::NFSPROC3_LOOKUP => {
+                        let _dir_fh = dec.get_opaque_slice(64)?;
+                        let name = dec.get_string(255)?;
+                        assert_eq!(name, "badlink");
+                        body.put_u32(0);
+                        body.put_opaque(FH_LINK);
+                        body.put_bool(true);
+                        put_fattr(&mut body, 5); // FileType::Lnk
+                        body.put_bool(false);
+                    }
+                    nfs::NFSPROC3_READLINK => {
+                        let fh = dec.get_opaque_slice(64)?;
+                        assert_eq!(fh, FH_LINK);
+                        body.put_u32(0);
+                        body.put_bool(false);
+                        body.put_string("");
+                    }
+                    other => panic!("unexpected proc {other} (must not fall through to GETATTR)"),
+                }
+                self.rx_queue
+                    .extend(build_rpc_accepted_reply(xid, body.as_slice()));
+                Ok(())
+            }
+
+            fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), NfsError> {
+                if self.rx_queue.len() < buf.len() {
+                    return Err(NfsError::Transport);
+                }
+                for b in buf.iter_mut() {
+                    *b = self.rx_queue.pop_front().unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let root = FileHandle::from_slice(FH_ROOT).unwrap();
+        let mut client = NfsClient::new(
+            EmptyLinkTransport {
+                rx_queue: VecDeque::new(),
+            },
+            1,
+            RpcAuth::None,
+        );
+        assert_eq!(
+            client.lookup_path(&root, "badlink"),
+            Err(NfsError::MalformedXdr)
+        );
+    }
 }
