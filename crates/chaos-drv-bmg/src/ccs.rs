@@ -50,7 +50,7 @@ pub const GPU_VA_CCS_FENCE: u64 = 0x0000_0003_0060_0000;
 /// Fixed PPGTT GPU virtual addresses for the reusable multi-kernel `CcsRuntime`.
 pub const GPU_VA_CCS_RT_BATCH: u64 = 0x0000_0004_0000_0000;
 pub const GPU_VA_CCS_RT_INDIRECT: u64 = 0x0000_0004_0004_0000;
-pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0008_0000;
+pub const GPU_VA_CCS_RT_FENCE: u64 = 0x0000_0004_0010_0000;
 pub const GPU_VA_CCS_RT_ISA_BASE: u64 = 0x0000_0004_0020_0000;
 pub const GPU_VA_CCS_RT_ARENA_BASE: u64 = 0x0000_0004_0100_0000;
 /// Fixed PPGTT VAs for double-buffered BCS0 non-ReBAR DMA staging buffers (2 x 4 MiB coherent
@@ -70,8 +70,8 @@ pub const MAX_KERNEL_SLOTS: usize = 96;
 pub const KERNEL_SLOT_STRIDE: usize = 64 * 1024;
 /// Size of the CCS0 batch buffer (128 KiB = 32,768 dwords, ~700 chained walkers per submission).
 pub const CCS_BATCH_BYTES: usize = 128 * 1024;
-/// Size of the CCS0 indirect payload buffer (64 KiB = 1,024 x 64 B records per chain).
-pub const CCS_INDIRECT_BYTES: usize = 64 * 1024;
+/// Size of the CCS0 indirect payload buffer (`512 KiB`, supports up to ~880 ESIMD `simd=1` walkers per chain).
+pub const CCS_INDIRECT_BYTES: usize = 512 * 1024;
 /// Size of the reusable coherent sysmem compute RPC arena (256 KiB: covers 0x00000..0x40000).
 pub const CCS_ARENA_BYTES: usize = 256 * 1024;
 /// Size of each coherent sysmem BCS0 DMA staging buffer (4 MiB; double-buffered = 8 MiB total).
@@ -119,6 +119,8 @@ pub enum CcsError {
 /// Xe2 execution SIMD width (`xe2.xml` `COMPUTE_WALKER_BODY.SIMD Size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimdWidth {
+    /// Xe2 ESIMD scalar-thread mode (`simd_size: 1`, `SingleProgramFlow = 1`, encoded as SIMD32).
+    Simd1,
     Simd16,
     Simd32,
 }
@@ -127,6 +129,7 @@ impl SimdWidth {
     #[inline]
     pub const fn encode(self) -> u32 {
         match self {
+            Self::Simd1 => 2,
             Self::Simd16 => 1,
             Self::Simd32 => 2,
         }
@@ -135,9 +138,15 @@ impl SimdWidth {
     #[inline]
     pub const fn exec_mask(self) -> u32 {
         match self {
+            Self::Simd1 => 0xFFFF_FFFF,
             Self::Simd16 => 0x0000_FFFF,
             Self::Simd32 => 0xFFFF_FFFF,
         }
+    }
+
+    #[inline]
+    pub const fn is_esimd(self) -> bool {
+        matches!(self, Self::Simd1)
     }
 }
 
@@ -199,6 +208,10 @@ pub struct ZeInfoMeta {
     pub has_dpas: bool,
     pub inline_data_payload_size: u16,
     pub req_wg_size: [u32; 3],
+    /// Cross-thread payload byte offset of `arg_bypointer` (`arg_index == 0`), used for ESIMD indirect packing.
+    pub arg0_offset: u16,
+    /// Total cross-thread payload byte size across all `payload_arguments` (rounded up to 32 B for ESIMD).
+    pub ct_size: u16,
 }
 
 /// Extracted `.text.<kernel>` Xe2 ISA slice and `.ze_info` metadata from an `ocloc` ZEBin ELF64 blob.
@@ -254,6 +267,10 @@ pub fn parse_ze_info(yaml: &[u8]) -> ZeInfoMeta {
     };
     let mut in_ptmb = false;
     let mut ptmb_is_scratch = false;
+    let mut in_payload_args = false;
+    let mut cur_arg_is_ptr = false;
+    let mut cur_arg_off = 0u32;
+    let mut has_arg0 = false;
     for raw_line in yaml.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let mut s = 0usize;
@@ -270,14 +287,47 @@ pub fn parse_ze_info(yaml: &[u8]) -> ZeInfoMeta {
             b"per_thread_memory_buffers" => {
                 in_ptmb = true;
                 ptmb_is_scratch = false;
+                in_payload_args = false;
+                cur_arg_is_ptr = false;
+            }
+            b"payload_arguments" => {
+                in_ptmb = false;
+                ptmb_is_scratch = false;
+                in_payload_args = true;
+                cur_arg_is_ptr = false;
             }
             b"execution_env"
-            | b"payload_arguments"
+            | b"per_thread_payload_arguments"
             | b"user_attributes"
             | b"kernels_misc_info"
             | b"name" => {
                 in_ptmb = false;
                 ptmb_is_scratch = false;
+                in_payload_args = false;
+                cur_arg_is_ptr = false;
+            }
+            b"arg_type" if in_payload_args => {
+                let mut i = 0;
+                while i < val.len() && (val[i] == b' ' || val[i] == b'\t') {
+                    i += 1;
+                }
+                cur_arg_is_ptr = val[i..].starts_with(b"arg_bypointer");
+                cur_arg_off = 0;
+            }
+            b"offset" if in_payload_args => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    cur_arg_off = v;
+                    if cur_arg_is_ptr && !has_arg0 {
+                        meta.arg0_offset = v as u16;
+                        has_arg0 = true;
+                    }
+                }
+            }
+            b"size" if in_payload_args => {
+                if let Some(v) = parse_ascii_u32(val) {
+                    let end = cur_arg_off.saturating_add(v) as u16;
+                    meta.ct_size = meta.ct_size.max(end);
+                }
             }
             b"type" if in_ptmb => {
                 let mut i = 0;
@@ -632,8 +682,9 @@ fn push_compute_walker(
     push(0); // cmd[1] = body.dw0 (reserved)
     push(desc.indirect_data_len & 0x1FFFF); // cmd[2] = body.dw1 (Indirect Data Length)
     push(indirect_start_offset & !0x3F); // cmd[3] = body.dw2 (Indirect Data Start Address, 64B aligned)
-    // cmd[4] = body.dw3: SIMD Size [31:30], Emit Inline=1 [25], Message SIMD [18:17]
-    push((simd_enc << 30) | (1 << 25) | (simd_enc << 17));
+    // cmd[4] = body.dw3: SIMD Size [31:30], Emit Inline [25] (0 for ESIMD indirect), Message SIMD [18:17]
+    let emit_inline = if desc.simd.is_esimd() { 0u32 } else { 1u32 << 25 };
+    push((simd_enc << 30) | emit_inline | (simd_enc << 17));
     push(desc.simd.exec_mask()); // cmd[5] = body.dw4 (Execution Mask)
     push(local_dims); // cmd[6] = body.dw5 (Local X/Y/Z Max)
     push(desc.num_groups_x.max(1)); // cmd[7] = body.dw6 (TG X dim)
@@ -645,7 +696,8 @@ fn push_compute_walker(
     // cmd[19..26] = body.dw18..25: INTERFACE_DESCRIPTOR_DATA (8 dwords)
     push(desc.kernel_start_offset & !0x3F); // idd[0]: Kernel Start Pointer [31:6]
     push(0); // idd[1]
-    push(0); // idd[2]
+    // idd[2] bit 18 (IDD bit 82): SingleProgramFlow = 1 required for Xe2 ESIMD (`simd_size: 1`).
+    push(if desc.simd.is_esimd() { 1u32 << 18 } else { 0 }); // idd[2]
     push(0); // idd[3]
     push(0); // idd[4]
     push(idd_dw5); // idd[5]: Barriers, TG Dispatch Size, SLM Size, Threads/TG
@@ -749,6 +801,47 @@ pub fn encode_compute_batch_ex(
 /// Write a complete Xe2 CCS0 compute dispatch batch into `dst` (full pipeline state + cache/TLB invalidation).
 pub fn encode_compute_batch(dst: &mut [u32], desc: &ComputeDispatchDesc) -> usize {
     encode_compute_batch_ex(dst, desc, BatchFlags::FULL)
+}
+
+/// Pack an Xe2 ESIMD (`simd_size: 1`) indirect data record containing:
+/// - `ct_pad = align_up(ct_size, 32)` cross-thread bytes with `desc` (`inline_data[0..2]`) at `arg0_offset`
+/// - `lx * ly * lz * 64` per-thread `packed_local_ids` (`[tx, ty, tz]` u16)
+/// Returns the 64-byte-aligned total record byte length, or `None` if `dst` is too small.
+fn pack_esimd_indirect(
+    dst: &mut [u8],
+    local_size: [u32; 3],
+    inline_data: &[u32; 8],
+    ze_info: &ZeInfoMeta,
+) -> Option<usize> {
+    let ct_pad = (ze_info.ct_size.max(16) as usize).div_ceil(32) * 32;
+    let lx = local_size[0].max(1) as usize;
+    let ly = local_size[1].max(1) as usize;
+    let lz = local_size[2].max(1) as usize;
+    let items = lx.checked_mul(ly)?.checked_mul(lz)?;
+    let raw_len = ct_pad.checked_add(items.checked_mul(64)?)?;
+    let aligned = raw_len.div_ceil(64) * 64;
+    if aligned > dst.len() {
+        return None;
+    }
+    dst[..aligned].fill(0);
+    let arg_off = ze_info.arg0_offset as usize;
+    if arg_off + 8 <= ct_pad {
+        dst[arg_off..arg_off + 4].copy_from_slice(&inline_data[0].to_le_bytes());
+        dst[arg_off + 4..arg_off + 8].copy_from_slice(&inline_data[1].to_le_bytes());
+    }
+    let mut ti = 0usize;
+    for tz in 0..lz {
+        for ty in 0..ly {
+            for tx in 0..lx {
+                let off = ct_pad + ti * 64;
+                dst[off..off + 2].copy_from_slice(&(tx as u16).to_le_bytes());
+                dst[off + 2..off + 4].copy_from_slice(&(ty as u16).to_le_bytes());
+                dst[off + 4..off + 6].copy_from_slice(&(tz as u16).to_le_bytes());
+                ti += 1;
+            }
+        }
+    }
+    Some(aligned)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1209,6 +1302,15 @@ impl CcsRuntime {
             return Err(CcsError::KernelTooLarge);
         }
         if kernel.ze_info.found {
+            if kernel.ze_info.simd_size == 1 {
+                cfg.simd = SimdWidth::Simd1;
+                if cfg.local_size[0] != cfg.threads_per_tg as u32
+                    && cfg.local_size[1] == 1
+                    && cfg.local_size[2] == 1
+                {
+                    cfg.local_size[0] = cfg.threads_per_tg.max(1) as u32;
+                }
+            }
             cfg.slm_bytes = cfg.slm_bytes.max(kernel.ze_info.slm_size);
             if kernel.ze_info.grf_count > 128 {
                 cfg.large_grf = true;
@@ -1847,8 +1949,19 @@ impl CcsRuntime {
         // still executing on CCS0; drain it cleanly first.
         self.drain_in_flight(self.dispatch_timeout_us, &now_us)?;
 
-        // Populate Indirect Data page (minimum 64 bytes zeroed if empty).
-        let ind_len = if params.indirect_data.is_empty() {
+        // Populate Indirect Data page (auto-pack ESIMD cross-thread + packed_local_ids for `Simd1`).
+        let ind_len = if loaded.cfg.simd.is_esimd() && params.indirect_data.is_empty() {
+            let ind = self.indirect_buf.as_mut_slice();
+            let len = pack_esimd_indirect(
+                ind,
+                loaded.cfg.local_size,
+                &params.inline_data,
+                &loaded.ze_info,
+            )
+            .ok_or(CcsError::IndirectTooLarge)?;
+            clflush_range(self.indirect_buf.ptr(), len);
+            len as u32
+        } else if params.indirect_data.is_empty() {
             0x40u32
         } else {
             let ind = self.indirect_buf.as_mut_slice();
@@ -2013,7 +2126,21 @@ impl CcsRuntime {
             }
             let loaded = self.kernels[step.slot].ok_or(CcsError::KernelNotLoaded)?;
 
-            let (ind_start, ind_len) = if step.indirect_data.is_empty() {
+            let (ind_start, ind_len) = if loaded.cfg.simd.is_esimd()
+                && step.indirect_data.is_empty()
+            {
+                let start = ind_cursor;
+                let len = pack_esimd_indirect(
+                    &mut ind_slice[start..],
+                    loaded.cfg.local_size,
+                    &step.inline_data,
+                    &loaded.ze_info,
+                )
+                .ok_or(CcsError::IndirectTooLarge)?;
+                ind_cursor += len;
+                ind_dirty = true;
+                (start, len)
+            } else if step.indirect_data.is_empty() {
                 (0usize, 64usize)
             } else {
                 let start = ind_cursor;
@@ -2500,5 +2627,58 @@ mod tests {
         assert_eq!(bcs_align_16(0x1000_0003, 73), (0x1000_0000, 3, 80, 4));
         assert_eq!(bcs_align_16(0x1000_000F, 1), (0x1000_0000, 15, 16, 0));
         assert_eq!(bcs_align_16(0x1000_000F, 2), (0x1000_0000, 15, 32, 15));
+    }
+
+    #[test]
+    fn esimd_simd1_sets_single_program_flow_and_packs_indirect() {
+        let esimd_ze = b"version: '1.73'\nkernels:\n  - name: _ZTS10ProbeEsimd\n    execution_env:\n      grf_count: 128\n      simd_size: 1\n    payload_arguments:\n      - arg_type: arg_bypointer\n        offset: 8\n        size: 8\n      - arg_type: private_base_stateless\n        offset: 0\n        size: 8\n";
+        let meta = parse_ze_info(esimd_ze);
+        assert_eq!(meta.simd_size, 1);
+        assert_eq!(meta.arg0_offset, 8);
+        assert_eq!(meta.ct_size, 16);
+
+        let mut ind = [0u8; 1024];
+        let va: u64 = 0x0000_0006_0000_1280;
+        let inl = [va as u32, (va >> 32) as u32, 0, 0, 0, 0, 0, 0];
+        let len = pack_esimd_indirect(&mut ind, [8, 1, 1], &inl, &meta).unwrap();
+        assert_eq!(len, 576); // align64(32 + 8*64)
+        assert_eq!(u64::from_le_bytes(ind[8..16].try_into().unwrap()), va);
+        assert_eq!(u16::from_le_bytes(ind[32 + 7 * 64..32 + 7 * 64 + 2].try_into().unwrap()), 7);
+
+        let mut buf = [0u32; 64];
+        let n = encode_compute_batch_ex(
+            &mut buf,
+            &ComputeDispatchDesc {
+                instruction_base_va: GPU_VA_CCS_ISA,
+                indirect_base_va: GPU_VA_CCS_INDIRECT,
+                kernel_start_offset: 0x2_0000,
+                indirect_data_len: len as u32,
+                simd: SimdWidth::Simd1,
+                large_grf: false,
+                systolic: true,
+                l1_uncached: false,
+                slm_size_enc: 0,
+                pref_slm_size_enc: 0,
+                num_barriers_enc: 0,
+                threads_per_tg: 8,
+                max_threads: 511,
+                num_groups_x: 16,
+                num_groups_y: 1,
+                num_groups_z: 1,
+                local_x_size: 8,
+                local_y_size: 1,
+                local_z_size: 1,
+                inline_data: inl,
+                fence_va: GPU_VA_CCS_FENCE,
+                fence_magic: CCS_VECADD_FENCE_MAGIC,
+            },
+            BatchFlags::SLIM,
+        );
+        assert_eq!(n, 48);
+        // Emit Inline [25] must be 0, SIMD Size [31:30] = 2, Message SIMD [18:17] = 2
+        assert_eq!(buf[4], (2 << 30) | (2 << 17));
+        assert_eq!(buf[5], 0xFFFF_FFFF);
+        // idd[2] bit 18 = SingleProgramFlow = 1
+        assert_eq!(buf[19 + 2], 1 << 18);
     }
 }
