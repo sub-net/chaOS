@@ -23,6 +23,7 @@ use crate::submit::{
     PIPE_CONTROL_TLB_INVALIDATE, PIPE_CONTROL_UNTYPED_DATAPORT_FLUSH, SubmitError,
     emit_mi_batch_buffer_start, emit_mi_flush_dw_qw, emit_xy_fast_copy_blt_linear,
     read_engine_ring_regs, register_context, schedule_context, wait_fence_eq,
+    wait_fence_eq_timeout_us,
 };
 
 /// Intel Graphics ZEBin ELF `e_machine` identifier (`0xCD` = 205).
@@ -79,6 +80,9 @@ pub const BCS_STAGING_BYTES: usize = 4 * 1024 * 1024;
 const BCS_BLT_ROW_BYTES: usize = 16 * 1024;
 /// Maximum payload bytes per single BCS0 staging pass (reserves 32 B for 16-byte head/tail RMW).
 const BCS_MAX_CHUNK_BYTES: usize = BCS_STAGING_BYTES - 32;
+
+/// Default wall-clock timeout for a single CCS0 dispatch/chain submission (`30 s`).
+pub const DEFAULT_DISPATCH_TIMEOUT_US: u64 = 30_000_000;
 
 /// Completion fence magic written by CCS0 `PIPE_CONTROL` after `COMPUTE_WALKER` finishes.
 pub const CCS_VECADD_FENCE_MAGIC: u64 = 0xB70C_CC50_C0DE_0001;
@@ -815,6 +819,8 @@ pub struct CcsRuntime {
     fence_buf: DmaBuf,
     arena_buf: DmaBuf,
     fence_seq: u64,
+    dispatch_timeout_us: u64,
+    in_flight_fence: Option<u64>,
     kernels: [Option<LoadedKernel>; MAX_KERNEL_SLOTS],
     cached_pipeline: Option<(bool, bool, u16)>,
     icache_dirty: bool,
@@ -978,7 +984,7 @@ impl CcsRuntime {
             bcs_staging_bufs,
             bcs_fence_buf,
             bcs_fence_seq: 1,
-            bcs_max_polls: max_polls.max(20_000_000),
+            bcs_max_polls: max_polls.max(100_000_000),
             bcs_dma_bytes: 0,
             bcs_dma_ops: 0,
             batch_buf,
@@ -986,6 +992,8 @@ impl CcsRuntime {
             fence_buf,
             arena_buf,
             fence_seq: 1,
+            dispatch_timeout_us: DEFAULT_DISPATCH_TIMEOUT_US,
+            in_flight_fence: None,
             kernels: [None; MAX_KERNEL_SLOTS],
             cached_pipeline: None,
             icache_dirty: true,
@@ -1016,6 +1024,53 @@ impl CcsRuntime {
 
     pub const fn xe_cores(&self) -> u32 {
         self.hw_xe_cores
+    }
+
+    /// Set the wall-clock timeout (in microseconds) for CCS0 `dispatch` / `dispatch_chain` fences.
+    pub fn set_dispatch_timeout_us(&mut self, timeout_us: u64) {
+        self.dispatch_timeout_us = timeout_us.max(1_000);
+    }
+
+    /// Current wall-clock timeout (in microseconds) for CCS0 dispatches.
+    pub const fn dispatch_timeout_us(&self) -> u64 {
+        self.dispatch_timeout_us
+    }
+
+    /// Returns `true` if a previously timed-out CCS0 batch has not yet completed its fence.
+    pub const fn has_in_flight_fence(&self) -> bool {
+        self.in_flight_fence.is_some()
+    }
+
+    /// Wait for any previously timed-out CCS0 batch to finish before reusing the shared
+    /// `batch_buf` / `indirect_buf`.
+    ///
+    /// If the late batch has since landed, clears `in_flight_fence` and marks pipeline/cache state
+    /// dirty so the next submission cleanly re-emits full state; if it still has not landed,
+    /// returns `Err(CcsError::Submit(SubmitError::FenceTimeout { .. }))` without touching
+    /// `batch_buf`, preventing live command-stream corruption.
+    pub fn drain_in_flight(
+        &mut self,
+        timeout_us: u64,
+        now_us: impl Fn() -> u64,
+    ) -> Result<(), CcsError> {
+        let Some(prev_fence) = self.in_flight_fence else {
+            return Ok(());
+        };
+        wait_fence_eq_timeout_us(
+            &self.bar0,
+            self.ccs_lrc.engine.mmio_base(),
+            self.fence_buf.ptr() as *const u64,
+            prev_fence,
+            timeout_us,
+            now_us,
+        )
+        .map_err(CcsError::Submit)?;
+        self.in_flight_fence = None;
+        self.cached_pipeline = None;
+        self.icache_dirty = true;
+        self.tlb_dirty = true;
+        self.vram_cache_dirty = true;
+        Ok(())
     }
 
     pub const fn hw_max_threads(&self) -> u16 {
@@ -1740,6 +1795,10 @@ impl CcsRuntime {
             return Err(CcsError::IndirectTooLarge);
         }
 
+        // Never overwrite `batch_buf` / `indirect_buf` while a previously timed-out batch is
+        // still executing on CCS0; drain it cleanly first.
+        self.drain_in_flight(self.dispatch_timeout_us, &now_us)?;
+
         // Populate Indirect Data page (minimum 64 bytes zeroed if empty).
         let ind_len = if params.indirect_data.is_empty() {
             0x40u32
@@ -1814,15 +1873,18 @@ impl CcsRuntime {
             .map_err(CcsError::Lrc)?;
         schedule_context(&self.bar0, &mut self.ctb, &mut self.ccs_lrc, params.max_polls)
             .map_err(CcsError::Submit)?;
+        self.in_flight_fence = Some(fence_magic);
 
-        wait_fence_eq(
+        wait_fence_eq_timeout_us(
             &self.bar0,
             self.ccs_lrc.engine.mmio_base(),
             self.fence_buf.ptr() as *const u64,
             fence_magic,
-            params.max_polls,
+            self.dispatch_timeout_us,
+            &now_us,
         )
         .map_err(CcsError::Submit)?;
+        self.in_flight_fence = None;
         let gpu_us = now_us().saturating_sub(t0) as u32;
 
         self.cached_pipeline = Some(pipe_key);
@@ -1860,6 +1922,10 @@ impl CcsRuntime {
                 dispatch_count: self.dispatch_count,
             });
         }
+
+        // Never overwrite `batch_buf` / `indirect_buf` while a previously timed-out batch is
+        // still executing on CCS0; drain it cleanly first.
+        self.drain_in_flight(self.dispatch_timeout_us, &now_us)?;
 
         let batch_cap = CCS_BATCH_BYTES / 4;
         let batch_slice = unsafe {
@@ -2039,14 +2105,17 @@ impl CcsRuntime {
             .map_err(CcsError::Lrc)?;
         schedule_context(&self.bar0, &mut self.ctb, &mut self.ccs_lrc, max_polls)
             .map_err(CcsError::Submit)?;
-        wait_fence_eq(
+        self.in_flight_fence = Some(fence_magic);
+        wait_fence_eq_timeout_us(
             &self.bar0,
             self.ccs_lrc.engine.mmio_base(),
             self.fence_buf.ptr() as *const u64,
             fence_magic,
-            max_polls,
+            self.dispatch_timeout_us,
+            &now_us,
         )
         .map_err(CcsError::Submit)?;
+        self.in_flight_fence = None;
         let gpu_us = now_us().saturating_sub(t0) as u32;
 
         self.cached_pipeline = cur_pipe;

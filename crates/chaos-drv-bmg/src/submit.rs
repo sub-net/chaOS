@@ -283,6 +283,55 @@ pub fn read_engine_ring_regs(bar0: &MmioRegion, mmio_base: usize) -> (u32, u32, 
     (head, tail, acthd)
 }
 
+/// Poll a coherent sysmem 64-bit fence pointer until it equals `expected`, or fail with engine
+/// diagnostics after `timeout_us` elapsed microseconds (measured by `now_us`).
+///
+/// Unlike [`wait_fence_eq`], this timeout is CPU-speed independent (immune to Haswell/Broadwell
+/// ~10-cycle `PAUSE` vs Skylake+/Zen ~140-cycle `PAUSE` variance). Checks `now_us` every 1,024
+/// spins so hot-path latency stays minimal.
+pub fn wait_fence_eq_timeout_us(
+    bar0: &MmioRegion,
+    mmio_base: usize,
+    fence_ptr: *const u64,
+    expected: u64,
+    timeout_us: u64,
+    now_us: impl Fn() -> u64,
+) -> Result<(), SubmitError> {
+    let t0 = now_us();
+    let mut poll: u32 = 0;
+    loop {
+        let observed = unsafe { core::ptr::read_volatile(fence_ptr) };
+        if observed == expected {
+            return Ok(());
+        }
+        if timeout_us == 0 {
+            break;
+        }
+        // Fence page uses `PAT_IDX_SYSMEM_UC_COH1` (hardware-coherent snoop); issue a
+        // defensive `clflush` only every 64 spins instead of every loop iteration.
+        if (poll & 0x3F) == 0x3F {
+            clflush_range(fence_ptr as *const u8, 8);
+        }
+        if (poll & 0x3FF) == 0x3FF && now_us().saturating_sub(t0) >= timeout_us {
+            break;
+        }
+        poll = poll.wrapping_add(1);
+        core::hint::spin_loop();
+    }
+    clflush_range(fence_ptr as *const u8, 8);
+    let observed = unsafe { core::ptr::read_volatile(fence_ptr) };
+    if observed == expected {
+        return Ok(());
+    }
+    let (ring_head, ring_tail, ring_acthd) = read_engine_ring_regs(bar0, mmio_base);
+    Err(SubmitError::FenceTimeout {
+        observed,
+        ring_head,
+        ring_tail,
+        ring_acthd,
+    })
+}
+
 /// Poll a coherent sysmem 64-bit fence pointer until it equals `expected`, or fail with engine diagnostics.
 pub fn wait_fence_eq(
     bar0: &MmioRegion,
@@ -466,6 +515,10 @@ pub unsafe fn selftest_bcs_gpu_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    extern crate alloc;
+    use alloc::vec;
 
     #[test]
     fn verify_mi_and_blt_command_opcodes() {
@@ -474,5 +527,41 @@ mod tests {
         assert_eq!(XY_FAST_COPY_BLT_CMD, 0x5080_0008);
         assert_eq!(PIPE_CONTROL_DW0, 0x7A00_0004);
         assert_eq!(MI_BATCH_BUFFER_START_PPGTT, 0x1880_0101);
+    }
+
+    #[test]
+    fn wait_fence_eq_timeout_us_succeeds_and_times_out_by_clock() {
+        let mut regs = vec![0u32; 0x20000 / 4];
+        // Pre-ack Forcewake domains so timeout diagnostic read returns immediately.
+        regs[crate::forcewake::FORCEWAKE_ACK_GT_MTL / 4] = 1;
+        regs[crate::forcewake::FORCEWAKE_ACK_RENDER / 4] = 1;
+        let mmio_base = 0x1A000usize;
+        regs[(mmio_base + RING_HEAD_OFF) / 4] = 188;
+        regs[(mmio_base + RING_TAIL_OFF) / 4] = 192;
+        regs[(mmio_base + RING_ACTHD_OFF) / 4] = 114_608;
+        let bar0 = unsafe { MmioRegion::new(regs.as_mut_ptr() as usize, regs.len() * 4) };
+
+        let mut fence = 0xB70C_CC51_0000_090Au64;
+        let expected = 0xB70C_CC51_0000_090Bu64;
+
+        // Clock advances by 500 us per check -> expires once >= 1_000 us elapsed.
+        let fake_us = AtomicU64::new(10_000);
+        let err = wait_fence_eq_timeout_us(&bar0, mmio_base, &fence, expected, 1_000, || {
+            fake_us.fetch_add(500, Ordering::Relaxed)
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            SubmitError::FenceTimeout {
+                observed: 0xB70C_CC51_0000_090A,
+                ring_head: 188,
+                ring_tail: 192,
+                ring_acthd: 114_608,
+            }
+        );
+
+        // Once fence matches, returns Ok immediately even with timeout_us == 0.
+        fence = expected;
+        wait_fence_eq_timeout_us(&bar0, mmio_base, &fence, expected, 0, || 0).unwrap();
     }
 }

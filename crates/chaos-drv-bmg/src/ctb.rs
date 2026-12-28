@@ -392,80 +392,89 @@ impl GucCtb {
 
     /// Pop one G2H message if available in the G2H ring buffer.
     pub fn poll_g2h(&mut self) -> Result<Option<G2hMessage>, CtbError> {
-        clflush_range(self.g2h_desc_ptr() as *const u8, CTB_DESC_BYTES);
-        let (tail, status) = unsafe {
-            let g = self.g2h_desc_ptr();
-            (
-                core::ptr::read_volatile(&(*g).tail),
-                core::ptr::read_volatile(&(*g).status),
-            )
-        };
-        if status != 0 {
-            return Err(CtbError::ChannelError {
-                h2g_status: 0,
-                g2h_status: status,
-            });
-        }
-        if tail >= CTB_G2H_DWORDS {
-            return Err(CtbError::MalformedG2h(tail));
-        }
-        if tail == self.g2h_head {
-            return Ok(None);
-        }
+        // Iteratively skip CTB NOP padding dwords so a long NOP run can never recurse and
+        // overflow the bare-metal kernel stack.
+        let mut nop_skips = 0u32;
+        loop {
+            clflush_range(self.g2h_desc_ptr() as *const u8, CTB_DESC_BYTES);
+            let (tail, status) = unsafe {
+                let g = self.g2h_desc_ptr();
+                (
+                    core::ptr::read_volatile(&(*g).tail),
+                    core::ptr::read_volatile(&(*g).status),
+                )
+            };
+            if status != 0 {
+                return Err(CtbError::ChannelError {
+                    h2g_status: 0,
+                    g2h_status: status,
+                });
+            }
+            if tail >= CTB_G2H_DWORDS {
+                return Err(CtbError::MalformedG2h(tail));
+            }
+            if tail == self.g2h_head {
+                return Ok(None);
+            }
 
-        let avail = if tail >= self.g2h_head {
-            tail - self.g2h_head
-        } else {
-            (CTB_G2H_DWORDS - self.g2h_head) + tail
-        };
+            let avail = if tail >= self.g2h_head {
+                tail - self.g2h_head
+            } else {
+                (CTB_G2H_DWORDS - self.g2h_head) + tail
+            };
 
-        // Flush cache line covering current G2H header dword.
-        let hdr_ptr = unsafe { self.g2h_ring_ptr().add(self.g2h_head as usize) };
-        clflush_range(hdr_ptr as *const u8, 4);
-        let ct_hdr = unsafe { core::ptr::read_volatile(hdr_ptr) };
+            // Flush cache line covering current G2H header dword.
+            let hdr_ptr = unsafe { self.g2h_ring_ptr().add(self.g2h_head as usize) };
+            clflush_range(hdr_ptr as *const u8, 4);
+            let ct_hdr = unsafe { core::ptr::read_volatile(hdr_ptr) };
 
-        let num_dwords = ct_hdr & 0xFF;
-        let fence = ((ct_hdr >> 16) & 0xFFFF) as u16;
-        let full_len = num_dwords + 1;
+            let num_dwords = ct_hdr & 0xFF;
+            let fence = ((ct_hdr >> 16) & 0xFFFF) as u16;
+            let full_len = num_dwords + 1;
 
-        if num_dwords == 0 {
-            // NOP padding dword — advance head by 1 and keep reading.
-            self.g2h_head = (self.g2h_head + 1) % CTB_G2H_DWORDS;
+            if num_dwords == 0 {
+                // NOP padding dword — advance head by 1 and keep reading.
+                self.g2h_head = (self.g2h_head + 1) % CTB_G2H_DWORDS;
+                unsafe {
+                    core::ptr::write_volatile(&mut (*self.g2h_desc_ptr()).head, self.g2h_head);
+                }
+                clflush_range(self.g2h_desc_ptr() as *const u8, CTB_DESC_BYTES);
+                nop_skips += 1;
+                if nop_skips >= CTB_G2H_DWORDS {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if full_len > avail {
+                return Err(CtbError::MalformedG2h(ct_hdr));
+            }
+
+            let mut dwords = [0u32; 16];
+            let copy_len = (num_dwords as usize).min(dwords.len());
+            for i in 0..num_dwords {
+                let idx = ((self.g2h_head + 1 + i) % CTB_G2H_DWORDS) as usize;
+                let p = unsafe { self.g2h_ring_ptr().add(idx) };
+                clflush_range(p as *const u8, 4);
+                let w = unsafe { core::ptr::read_volatile(p) };
+                if (i as usize) < copy_len {
+                    dwords[i as usize] = w;
+                }
+            }
+
+            self.g2h_head = (self.g2h_head + full_len) % CTB_G2H_DWORDS;
             unsafe {
                 core::ptr::write_volatile(&mut (*self.g2h_desc_ptr()).head, self.g2h_head);
             }
             clflush_range(self.g2h_desc_ptr() as *const u8, CTB_DESC_BYTES);
-            return self.poll_g2h();
-        }
-        if full_len > avail {
-            return Err(CtbError::MalformedG2h(ct_hdr));
-        }
 
-        let mut dwords = [0u32; 16];
-        let copy_len = (num_dwords as usize).min(dwords.len());
-        for i in 0..num_dwords {
-            let idx = ((self.g2h_head + 1 + i) % CTB_G2H_DWORDS) as usize;
-            let p = unsafe { self.g2h_ring_ptr().add(idx) };
-            clflush_range(p as *const u8, 4);
-            let w = unsafe { core::ptr::read_volatile(p) };
-            if (i as usize) < copy_len {
-                dwords[i as usize] = w;
-            }
+            let msg_type = (dwords[0] & GUC_HXG_TYPE_MASK) >> GUC_HXG_TYPE_SHIFT;
+            return Ok(Some(G2hMessage {
+                fence,
+                msg_type,
+                len: copy_len,
+                dwords,
+            }));
         }
-
-        self.g2h_head = (self.g2h_head + full_len) % CTB_G2H_DWORDS;
-        unsafe {
-            core::ptr::write_volatile(&mut (*self.g2h_desc_ptr()).head, self.g2h_head);
-        }
-        clflush_range(self.g2h_desc_ptr() as *const u8, CTB_DESC_BYTES);
-
-        let msg_type = (dwords[0] & GUC_HXG_TYPE_MASK) >> GUC_HXG_TYPE_SHIFT;
-        Ok(Some(G2hMessage {
-            fence,
-            msg_type,
-            len: copy_len,
-            dwords,
-        }))
     }
 
     /// Send a synchronous `REQUEST` over H2G CTB and wait for the matching G2H `RESPONSE_SUCCESS`.
