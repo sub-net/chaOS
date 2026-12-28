@@ -80,6 +80,9 @@ pub struct StagedFirmware<'a> {
     /// Major version of the staged GSP-RM ELF (`615` for `615.78.08`); `0` when unknown.
     /// Selects the `GSP_ARGUMENTS_CACHED` wire size via [`GspArgumentsCached::wire_size`].
     pub fw_version_major: u16,
+    /// `.fwversion` string of the staged GSP-RM ELF (e.g. `"615.78.08"`), sent to GSP-RM as
+    /// `NVGMC_SI_KERNEL_DRIVER_VERSION_STRING` so the reported driver version matches the firmware.
+    pub fw_version: &'a str,
 }
 
 pub use chaos_drv_nvgsp::gsp_diag::{
@@ -435,7 +438,12 @@ pub fn boot_gsp_rm(
         let mut kv_req = [0u8; 4096];
         let kv_len = fw
             .sys_info
-            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, b"620.85.02", &default_reg, &mut kv_req)
+            .encode_nvkv_for_chip(
+                PCI_CONFIG_MIRROR_GA102,
+                fw.fw_version.as_bytes(),
+                &default_reg,
+                &mut kv_req,
+            )
             .ok_or(GspBootError::PayloadTooLarge)?;
         let init_seq = msgq.send_gmcapi(
             bar0,
@@ -443,6 +451,13 @@ pub fn boot_gsp_rm(
             &kv_req[..kv_len],
             rpc_resp_buf.len() as u32,
         )?;
+        let _ = writeln!(
+            log_sink,
+            "[gsp]  sent GMCAPI_CMD_GSP_INIT seq={} drv_ver={} ({} B NVKV)",
+            init_seq,
+            fw.fw_version,
+            kv_len
+        );
 
         let resp_slice = rpc_resp_buf.as_mut_slice();
         // `try_recv_msg` performs a BAR0 MMIO read per poll (~0.8 us on Xeon), so cap the

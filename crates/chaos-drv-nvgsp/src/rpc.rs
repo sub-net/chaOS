@@ -810,4 +810,26 @@ mod tests {
         ];
         assert!(buf[..n].windows(ga_mirror.len()).any(|w| w == ga_mirror));
     }
+
+    /// The GSP-RM `GMCAPI_CMD_GSP_INIT` system info must carry the *staged firmware's*
+    /// version string (`NVGMC_SI_KERNEL_DRIVER_VERSION_STRING`), not a hard-coded one:
+    /// GSP-RM validates its own version against it and stalls when they disagree.
+    #[test]
+    fn nvkv_embeds_caller_driver_version() {
+        let info =
+            GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2216, true);
+        let mut buf = [0u8; 2048];
+        let n = info
+            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, b"615.78.08", &[], &mut buf)
+            .unwrap();
+        let hdr = 0x1101u64 | (3u64 << 28) | (10u64 << 32);
+        assert!(
+            buf[..n]
+                .windows(8)
+                .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == hdr),
+            "missing NVGMC_SI_KERNEL_DRIVER_VERSION_STRING header"
+        );
+        assert!(buf[..n].windows(10).any(|w| w == b"615.78.08\0"));
+        assert!(!buf[..n].windows(10).any(|w| w == b"620.85.02\0"));
+    }
 }
