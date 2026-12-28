@@ -225,7 +225,9 @@ pub const fn payload_completed(halted: bool, reset_plm: u32) -> bool {
 // WPR2, one `booter_load` Heavy-Secure launch per write batch performs the two
 // privileged writes, then the host writes `SS0`/`SS1` and verifies the readback.
 // The published signature descriptor always points back at the stock GSP signature
-// before returning, including on error paths.
+// before returning, including on error paths. A PCIe FLR then resets the function so
+// the following `boot_gsp_rm()` starts from the cold-boot state (WPR2 down, GPU ROM
+// GFW done) while `SS0`/`SS1` and `FEAT_OVR_PLM` persist until power-off.
 
 use core::fmt::Write;
 use core::sync::atomic::{fence, Ordering};
@@ -234,9 +236,9 @@ use chaos_dma::{DmaAllocator, DmaBuf, PAGE_SIZE};
 use chaos_pci::MmioRegion;
 use chaos_pci::pci::{Ecam, PciAddr};
 
-use crate::gpu::{NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO};
+use crate::gpu::{NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO, NV_PMC_BOOT_0};
 use crate::gsp::StagedFirmware;
-use crate::gsp_abi::GspFwWprMeta;
+use crate::gsp_abi::{GspFwWprMeta, NV_PGSP_FALCON_CPUCTL};
 use crate::speed_select::{self, SpeedSelectStatus};
 use crate::vbios_sec2::{self, BooterUcode, Ga102FbLayout, Sec2BootError};
 
@@ -268,6 +270,23 @@ pub enum UnlockFailure {
     },
     /// The host `SS0`/`SS1` write did not leave the card at full rate.
     SpeedSelect(SpeedSelectStatus),
+    /// The function has no PCIe capability or does not advertise FLR
+    /// (`cap` is the capability offset, `0` when the walk found none).
+    FlrUnsupported { cap: u8, devcap: u32 },
+    /// `SS0`/`SS1` were not at their exact full-rate values around the FLR.
+    FlrSelectors { ss0: u32, ss1: u32 },
+    /// The PCI vendor/device identity changed across the FLR.
+    FlrIdentity { want: u32, got: u32 },
+    /// `BAR0` did not read back as programmed after the FLR.
+    FlrBar { want: u32, got: u32 },
+    /// `NV_PMC_BOOT_0` never answered with the pre-FLR chip id after the FLR.
+    FlrBarDead { boot0: u32 },
+    /// The GPU ROM GFW never reached its completion state after the FLR.
+    FlrGfw { cpuctl: u32, plm: u32, boot: u32 },
+    /// The dispatch engine still reports pending transactions after the FLR.
+    FlrPending { devsta: u16 },
+    /// `WPR2_ADDR_HI` still reports an active carve after the FLR.
+    FlrWpr2 { lo: u32, hi: u32 },
 }
 
 impl From<Sec2BootError> for UnlockFailure {
@@ -344,6 +363,254 @@ fn check_readback(
     Ok(())
 }
 
+// ## Post-unlock PCIe FLR
+//
+// The unlock leaves the FRTS WPR2 carve armed, and the stock GSP boot
+// (`kgspIsWpr2Up_TU102` upstream, `run_fwsec_frts` here) rejects a preexisting
+// `WPR2_ADDR_HI.VAL != 0`. Upstream `gpu-unlock` resets the function with a PCIe FLR
+// after the `SS0`/`SS1` writes: the carve and the old GSP execution go away, the GPU
+// ROM GFW reruns and parks the GSP falcon, and `SS0`/`SS1` plus the `FEAT_OVR_PLM`
+// override survive the reset until power-off.
+
+/// Monotonic host clock in microseconds (`chaos::time::now_us`).
+///
+/// Passed in because this crate has no clock of its own: PCIe's post-FLR minimum wait
+/// is real time, not an MMIO-iteration count.
+pub type NowUs = fn() -> u64;
+
+/// PCI configuration-space registers the FLR step touches.
+const PCI_VENDOR_ID: u16 = 0x00;
+const PCI_COMMAND: u16 = 0x04;
+const PCI_STATUS: u16 = 0x06;
+const PCI_BAR0: u16 = 0x10;
+const PCI_CAP_PTR: u16 = 0x34;
+const PCI_COMMAND_MEMORY: u16 = 0x2;
+const PCI_COMMAND_MASTER: u16 = 0x4;
+const PCI_STATUS_CAP_LIST: u16 = 0x10;
+/// Capability ID of the PCI Express capability, and the offset of its `Next` pointer.
+const PCI_CAP_ID_PCIE: u8 = 0x10;
+const PCI_CAP_NEXT: u8 = 0x1;
+/// First config-space offset a capability header can live at (standard header ends 0x3f).
+const PCI_CAP_FIRST: u8 = 0x40;
+/// PCIe capability fields: `DEVCAP`, `DEVCTL`, `DEVSTA`.
+const PCI_EXP_DEVCAP: u16 = 0x04;
+const PCI_EXP_DEVCTL: u16 = 0x08;
+const PCI_EXP_DEVSTA: u16 = 0x0A;
+const PCI_EXP_DEVCAP_FLR: u32 = 1 << 28;
+const PCI_EXP_DEVCTL_BCR_FLR: u16 = 1 << 15;
+const PCI_EXP_DEVSTA_TRPND: u16 = 1 << 5;
+
+/// Post-reset GPU ROM GFW state, from the pinned 610.43.03 GA102 headers via
+/// `gpu-unlock`'s `gfw_eval.c`: the GSP falcon is halted, PLM scratch is level 0, and
+/// the boot status byte is `0xff`.
+const NV_GFW_CPUCTL: usize = NV_PGSP_FALCON_CPUCTL;
+const NV_GFW_PLM: usize = 0x0011_8128;
+const NV_GFW_BOOT: usize = 0x0011_8234;
+const GFW_CPUCTL_HALTED: u32 = 0x10;
+const GFW_PLM_LEVEL0: u32 = 0x1;
+const GFW_BOOT_COMPLETED: u32 = 0xFF;
+
+/// PCIe r4 6.6.2: software must wait at least 100 ms after initiating FLR before
+/// touching the function again. Rounded up so timer slack cannot undercut it.
+const FLR_SETTLE_US: u64 = 120_000;
+/// Post-FLR BAR ready budget (upstream `wait_post_flr_bar`: 1 s).
+const FLR_BAR_TIMEOUT_US: u64 = 1_000_000;
+/// Post-FLR GPU ROM GFW completion budget (upstream `GU_GFW_TIMEOUT_US`).
+const FLR_GFW_TIMEOUT_US: u64 = 2_050_000;
+/// Post-FLR poll interval, matching upstream `usleep_range(1000, 2000)`.
+const FLR_POLL_US: u64 = 1_000;
+
+/// Busy-wait until the monotonic clock reaches `deadline_us`.
+fn wait_until(now_us: NowUs, deadline_us: u64) {
+    while now_us() < deadline_us {
+        core::hint::spin_loop();
+    }
+}
+
+/// Walk a PCI capability list for the entry with `want_id`; returns its config offset.
+///
+/// `cap_ptr` is the header's `Capabilities Pointer` byte. A `0` pointer (or anything
+/// below [`PCI_CAP_FIRST`]) ends the list; the low two bits of a `Next` pointer are
+/// reserved and masked. Bounded to 32 links so a looped list terminates.
+fn walk_cap_list(
+    cap_ptr: u8,
+    want_id: u8,
+    mut id_at: impl FnMut(u8) -> u8,
+    mut next_at: impl FnMut(u8) -> u8,
+) -> Option<u8> {
+    let mut ptr = cap_ptr & !0x3;
+    for _ in 0..32 {
+        if ptr < PCI_CAP_FIRST {
+            return None;
+        }
+        if id_at(ptr) == want_id {
+            return Some(ptr);
+        }
+        ptr = next_at(ptr) & !0x3;
+    }
+    None
+}
+
+/// Find the PCI Express capability offset in the function's config space.
+fn find_pcie_cap(ecam: &Ecam, pci_addr: PciAddr) -> Option<u8> {
+    if ecam.read16(pci_addr, PCI_STATUS) & PCI_STATUS_CAP_LIST == 0 {
+        return None;
+    }
+    walk_cap_list(
+        ecam.read8(pci_addr, PCI_CAP_PTR),
+        PCI_CAP_ID_PCIE,
+        |off| ecam.read8(pci_addr, off as u16),
+        |off| ecam.read8(pci_addr, off as u16 + PCI_CAP_NEXT as u16),
+    )
+}
+
+/// Post-FLR GPU ROM GFW completion, matching upstream `gpu_unlock_gfw_assess`: GSP
+/// falcon halted, PLM scratch at level 0, boot status `0xff`.
+///
+/// An all-ones read is a dead function — it satisfies every bit test — and never
+/// counts as complete.
+pub const fn gfw_completed(cpuctl: u32, plm: u32, boot: u32) -> bool {
+    if cpuctl == u32::MAX || plm == u32::MAX || boot == u32::MAX {
+        return false;
+    }
+    cpuctl & GFW_CPUCTL_HALTED != 0
+        && plm & GFW_PLM_LEVEL0 != 0
+        && boot & 0xFF == GFW_BOOT_COMPLETED
+}
+
+/// Run the post-unlock PCIe FLR and verify the cold-boot hand-off state.
+///
+/// Sequence mirrors upstream `unlock_transaction_reset`:
+/// 1. require the exact `SS0`/`SS1` unlock values, the PCIe capability and FLR support,
+/// 2. clear bus mastering and set `DEVCTL.BCR_FLR`, then wait out the 100 ms minimum,
+/// 3. restore memory-space/bus-master bits from the pre-FLR command, verify identity
+///    and `BAR0`,
+/// 4. wait for `NV_PMC_BOOT_0` to answer with the pre-FLR chip id,
+/// 5. wait for the GPU ROM GFW to complete,
+/// 6. require no pending transactions (`DEVSTA.TRPND`), WPR2 down and `SS0`/`SS1` intact.
+///
+/// Memory decode and bus mastering are left as they were found: this kernel has no
+/// driver re-probe between the unlock and `boot_gsp_rm()`.
+fn pcie_flr(
+    ecam: &Ecam,
+    pci_addr: PciAddr,
+    bar0: &MmioRegion,
+    now_us: NowUs,
+    log_sink: &mut impl Write,
+) -> Result<(), UnlockFailure> {
+    let ss0 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_0);
+    let ss1 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_1);
+    if ss0 != SS0_FULL_RATE || ss1 != SS1_FULL_RATE {
+        return Err(UnlockFailure::FlrSelectors { ss0, ss1 });
+    }
+    let cap = find_pcie_cap(ecam, pci_addr).ok_or(UnlockFailure::FlrUnsupported {
+        cap: 0,
+        devcap: 0,
+    })?;
+    let devcap = ecam.read32(pci_addr, cap as u16 + PCI_EXP_DEVCAP);
+    if devcap & PCI_EXP_DEVCAP_FLR == 0 {
+        return Err(UnlockFailure::FlrUnsupported { cap, devcap });
+    }
+    let identity = ecam.read32(pci_addr, PCI_VENDOR_ID);
+    let bar0_before = ecam.read32(pci_addr, PCI_BAR0);
+    let cmd_before = ecam.read16(pci_addr, PCI_COMMAND);
+    let chip_before = bar0.read32(NV_PMC_BOOT_0);
+
+    ecam.write16(pci_addr, PCI_COMMAND, cmd_before & !PCI_COMMAND_MASTER);
+    let devctl = ecam.read16(pci_addr, cap as u16 + PCI_EXP_DEVCTL);
+    ecam.write16(
+        pci_addr,
+        cap as u16 + PCI_EXP_DEVCTL,
+        devctl | PCI_EXP_DEVCTL_BCR_FLR,
+    );
+    let _ = writeln!(
+        log_sink,
+        "[unlock] pcie flr: cap={:#x} devcap={:#x} chip={:#x} bar0={:#x} cmd={:#x}",
+        cap, devcap, chip_before, bar0_before, cmd_before
+    );
+    wait_until(now_us, now_us().saturating_add(FLR_SETTLE_US));
+
+    // FLR resets the command register; put back only memory + bus-master, as found.
+    let live = ecam.read16(pci_addr, PCI_COMMAND);
+    let mask = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+    ecam.write16(pci_addr, PCI_COMMAND, (live & !mask) | (cmd_before & mask));
+
+    let identity_after = ecam.read32(pci_addr, PCI_VENDOR_ID);
+    if identity_after != identity {
+        return Err(UnlockFailure::FlrIdentity {
+            want: identity,
+            got: identity_after,
+        });
+    }
+    let bar0_after = ecam.read32(pci_addr, PCI_BAR0);
+    if bar0_after != bar0_before {
+        return Err(UnlockFailure::FlrBar {
+            want: bar0_before,
+            got: bar0_after,
+        });
+    }
+
+    // BAR0 has to answer with the chip id again before any further MMIO means anything.
+    let deadline = now_us().saturating_add(FLR_BAR_TIMEOUT_US);
+    loop {
+        let chip = bar0.read32(NV_PMC_BOOT_0);
+        if chip == chip_before {
+            break;
+        }
+        if now_us() >= deadline {
+            return Err(UnlockFailure::FlrBarDead { boot0: chip });
+        }
+        wait_until(now_us, now_us().saturating_add(FLR_POLL_US));
+    }
+
+    // The GPU ROM GFW reruns after the reset and parks the GSP falcon when it is done.
+    let deadline = now_us().saturating_add(FLR_GFW_TIMEOUT_US);
+    let (cpuctl, plm, boot) = loop {
+        let id = ecam.read32(pci_addr, PCI_VENDOR_ID);
+        if id != identity {
+            return Err(UnlockFailure::FlrIdentity { want: identity, got: id });
+        }
+        let cpuctl = bar0.read32(NV_GFW_CPUCTL);
+        let plm = bar0.read32(NV_GFW_PLM);
+        // PLM level 0 gates the protected boot-status scratch, as upstream orders it.
+        let boot = if plm != u32::MAX && plm & GFW_PLM_LEVEL0 != 0 {
+            bar0.read32(NV_GFW_BOOT)
+        } else {
+            0
+        };
+        if gfw_completed(cpuctl, plm, boot) {
+            break (cpuctl, plm, boot);
+        }
+        if now_us() >= deadline {
+            return Err(UnlockFailure::FlrGfw { cpuctl, plm, boot });
+        }
+        wait_until(now_us, now_us().saturating_add(FLR_POLL_US));
+    };
+
+    // `DEVSTA` lives on the PCIe capability: TRPND set means pending transactions.
+    let devsta = ecam.read16(pci_addr, cap as u16 + PCI_EXP_DEVSTA);
+    if devsta == 0xFFFF || devsta & PCI_EXP_DEVSTA_TRPND != 0 {
+        return Err(UnlockFailure::FlrPending { devsta });
+    }
+
+    let wpr2_lo = bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_LO);
+    let wpr2_hi = bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+    if wpr2_hi >> 4 != 0 {
+        return Err(UnlockFailure::FlrWpr2 { lo: wpr2_lo, hi: wpr2_hi });
+    }
+    let ss0 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_0);
+    let ss1 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_1);
+    if ss0 != SS0_FULL_RATE || ss1 != SS1_FULL_RATE {
+        return Err(UnlockFailure::FlrSelectors { ss0, ss1 });
+    }
+    let _ = writeln!(
+        log_sink,
+        "[unlock] pcie flr done: chip={:#x} cpuctl={:#x} plm={:#x} boot={:#x} wpr2={:#x}:{:#x} ss0={:#x} ss1={:#x} devsta={:#x}",
+        chip_before, cpuctl, plm, boot, wpr2_lo, wpr2_hi, ss0, ss1, devsta
+    );
+    Ok(())
+}
+
 /// Open `WPR_CFG_PLM`/`FEAT_PLM` from the SEC2 `booter_load` signature image.
 ///
 /// Fails closed unless the staged booter is the pinned GA102 `610.43.03` image, so a
@@ -354,6 +621,7 @@ pub fn unlock_ga102(
     bar0: &MmioRegion,
     dma: &mut DmaAllocator,
     fw: &StagedFirmware<'_>,
+    now_us: NowUs,
     log_sink: &mut impl Write,
 ) -> Result<(), UnlockFailure> {
     // 1. VBIOS FWSEC-FRTS descriptor and the staged `booter_load`.
@@ -475,15 +743,24 @@ pub fn unlock_ga102(
         sig_buf.len() as u64,
     );
     let frts_restore = restore_frts(bar0, frts_lo, frts_hi);
-    launch_result?;
-    meta_restore?;
-    frts_restore?;
+    let unlock = (|| -> Result<(), UnlockFailure> {
+        launch_result?;
+        meta_restore?;
+        frts_restore?;
 
-    // 8. Host `SS0`/`SS1` override, then verify the card runs at full rate.
-    match speed_select::try_unlock(bar0) {
-        SpeedSelectStatus::Unlocked | SpeedSelectStatus::AlreadyFullRate => Ok(()),
-        other => Err(UnlockFailure::SpeedSelect(other)),
-    }
+        // 8. Host `SS0`/`SS1` override, then verify the card runs at full rate.
+        match speed_select::try_unlock(bar0) {
+            SpeedSelectStatus::Unlocked | SpeedSelectStatus::AlreadyFullRate => Ok(()),
+            other => Err(UnlockFailure::SpeedSelect(other)),
+        }
+    })();
+
+    // 9. PCIe FLR: the GSP boot (`run_fwsec_frts`) rejects the still-armed FRTS WPR2
+    //    carve, so reset the function back to the cold-boot state before handing over.
+    //    Runs whenever the selector write completed, so `SS0`/`SS1` are still checked.
+    let flr = pcie_flr(ecam, pci_addr, bar0, now_us, log_sink);
+    unlock?;
+    flr
 }
 
 #[cfg(test)]
@@ -626,5 +903,49 @@ mod tests {
         assert!(payload_completed(true, 0xABCD_00FF));
         assert!(!payload_completed(true, 0x0000_00FE));
         assert!(!payload_completed(false, 0x0000_00FF));
+    }
+
+    /// Capability list order: PM (0x01) at 0x50, VPD (0x03) at 0x70, PCIe (0x10) at
+    /// 0x90. Only the PCIe capability may be returned, and malformed lists must end
+    /// the walk instead of hanging.
+    #[test]
+    fn pcie_cap_walk_skips_other_capabilities_and_survives_loops() {
+        let ids = |off: u8| match off {
+            0x50 => 0x01,
+            0x70 => 0x03,
+            0x90 => 0x10,
+            0xB0 => 0x07,
+            _ => 0xFF,
+        };
+        let next = |off: u8| match off {
+            0x50 => 0x70,
+            0x70 => 0x90,
+            0x90 => 0xB0,
+            0xB0 => 0x00,
+            _ => 0x00,
+        };
+        assert_eq!(walk_cap_list(0x50, PCI_CAP_ID_PCIE, ids, next), Some(0x90));
+        // Low two bits are reserved in a Next pointer and masked off.
+        assert_eq!(walk_cap_list(0x51, PCI_CAP_ID_PCIE, ids, next), Some(0x90));
+        // A zero or sub-header pointer ends the list.
+        assert_eq!(walk_cap_list(0x00, PCI_CAP_ID_PCIE, ids, next), None);
+        assert_eq!(walk_cap_list(0x34, PCI_CAP_ID_PCIE, ids, next), None);
+        // A self-loop never yields a capability and still terminates.
+        assert_eq!(walk_cap_list(0x50, PCI_CAP_ID_PCIE, ids, |_| 0x50), None);
+        // A trailing non-PCIe capability ends the list.
+        assert_eq!(walk_cap_list(0xB0, PCI_CAP_ID_PCIE, ids, next), None);
+    }
+
+    #[test]
+    fn gfw_completion_needs_halted_plm0_and_boot_ff_on_live_registers() {
+        assert!(gfw_completed(0x10, 0x1, 0xFF));
+        assert!(gfw_completed(0x10, 0x1, 0xABCD_00FF));
+        assert!(!gfw_completed(0x00, 0x1, 0xFF), "falcon not halted");
+        assert!(!gfw_completed(0x10, 0x2, 0xFF), "PLM not at level 0");
+        assert!(!gfw_completed(0x10, 0x1, 0xFE), "GFW still booting");
+        // All-ones passes every bit test but is a dead function, not a completed GFW.
+        assert!(!gfw_completed(u32::MAX, u32::MAX, u32::MAX));
+        assert!(!gfw_completed(u32::MAX, 0x1, 0xFF));
+        assert!(!gfw_completed(0x10, 0x1, u32::MAX));
     }
 }
