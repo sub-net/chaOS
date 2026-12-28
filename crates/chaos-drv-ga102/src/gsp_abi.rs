@@ -214,6 +214,21 @@ pub struct GspArgumentsCached {
     pub ctxsw_dump_args: PaSize,
 }
 
+impl GspArgumentsCached {
+    /// Wire size of `GSP_ARGUMENTS_CACHED` for a GSP firmware major version.
+    ///
+    /// `620.x` appends `ctxswDumpArgs` (16 bytes); `615.x` ends at `vbiosOverrideArgs`.
+    /// The GSP-RM firmware (built from the same headers) validates `size`, so a
+    /// 615 ELF rejects the 620-sized struct during early init.
+    pub const fn wire_size(fw_version_major: u16) -> u16 {
+        if fw_version_major >= 620 {
+            size_of::<Self>() as u16
+        } else {
+            (size_of::<Self>() - size_of::<PaSize>()) as u16
+        }
+    }
+}
+
 const _: () = {
     assert!(size_of::<GspFwWprMeta>() == 256);
     assert!(size_of::<LibosMemoryRegionInitArgument>() == 32);
@@ -263,5 +278,17 @@ mod tests {
         assert_eq!(libos_id8(b"RMARGS"), 0x0000_524D_4152_4753);
         assert_eq!(mctp_transport_header(true, true, 0, 0, 0), 0xC000_0001);
         assert_eq!(mctp_nvdm_header(NVDM_TYPE_RM_RPC), 0x2510_DE7E);
+    }
+
+    #[test]
+    fn cached_args_size_matches_firmware_headers() {
+        // 615.78.08 GSP_ARGUMENTS_CACHED ends at vbiosOverrideArgs: 184 B.
+        assert_eq!(GspArgumentsCached::wire_size(615), 184);
+        // 620.85.02 appends ctxswDumpArgs: 200 B (the full struct).
+        assert_eq!(
+            GspArgumentsCached::wire_size(620),
+            size_of::<GspArgumentsCached>() as u16
+        );
+        assert_eq!(GspArgumentsCached::wire_size(621), 200);
     }
 }

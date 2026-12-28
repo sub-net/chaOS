@@ -14,8 +14,8 @@
 //! [FEAT_OVR_PLM]: speed_select::NV_FUSE_FEAT_OVR_PLM
 
 use crate::speed_select::{
-    NV_FUSE_FEAT_OVR_PLM, NV_FUSE_SM_SPEED_SELECT_0, NV_FUSE_SM_SPEED_SELECT_1, SS0_FULL_RATE,
-    SS1_FULL_RATE,
+    NV_FUSE_FEAT_OVR_PLM, NV_FUSE_FEAT_READOUT_1, NV_FUSE_SM_SPEED_SELECT_0,
+    NV_FUSE_SM_SPEED_SELECT_1, SS0_FULL_RATE, SS1_FULL_RATE, is_full_rate,
 };
 
 /// Payload image size (`ga102-v67.size`).
@@ -273,8 +273,8 @@ pub enum UnlockFailure {
     /// The function has no PCIe capability or does not advertise FLR
     /// (`cap` is the capability offset, `0` when the walk found none).
     FlrUnsupported { cap: u8, devcap: u32 },
-    /// `SS0`/`SS1` were not at their exact full-rate values around the FLR.
-    FlrSelectors { ss0: u32, ss1: u32 },
+    /// The card was not at full rate (`SS0`/`SS1`/readout) around the FLR.
+    FlrSelectors { ss0: u32, ss1: u32, readout: u32 },
     /// The PCI vendor/device identity changed across the FLR.
     FlrIdentity { want: u32, got: u32 },
     /// `BAR0` did not read back as programmed after the FLR.
@@ -478,10 +478,22 @@ pub const fn gfw_completed(cpuctl: u32, plm: u32, boot: u32) -> bool {
         && boot & 0xFF == GFW_BOOT_COMPLETED
 }
 
+/// True when the card's effective speed-select state is full rate.
+///
+/// Accepts either the exact `SS0`/`SS1` unlock pair or a zero
+/// `FEAT_READOUT_1` mask, the same predicate the pre-boot probe uses, so a
+/// card that was already full rate with differently encoded selectors (e.g. a
+/// non-LHR RTX 3090) is not rejected. An all-ones (dead-function) read never
+/// counts.
+pub const fn flr_selectors_ok(ss0: u32, ss1: u32, readout: u32) -> bool {
+    ss0 != u32::MAX && ss1 != u32::MAX && is_full_rate(ss0, ss1, readout)
+}
+
 /// Run the post-unlock PCIe FLR and verify the cold-boot hand-off state.
 ///
 /// Sequence mirrors upstream `unlock_transaction_reset`:
-/// 1. require the exact `SS0`/`SS1` unlock values, the PCIe capability and FLR support,
+/// 1. require a full-rate speed-select state (`SS0`/`SS1` or zero readout), the PCIe
+///    capability and FLR support,
 /// 2. clear bus mastering and set `DEVCTL.BCR_FLR`, then wait out the 100 ms minimum,
 /// 3. restore memory-space/bus-master bits from the pre-FLR command, verify identity
 ///    and `BAR0`,
@@ -500,8 +512,9 @@ fn pcie_flr(
 ) -> Result<(), UnlockFailure> {
     let ss0 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_0);
     let ss1 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_1);
-    if ss0 != SS0_FULL_RATE || ss1 != SS1_FULL_RATE {
-        return Err(UnlockFailure::FlrSelectors { ss0, ss1 });
+    let readout = bar0.read32(NV_FUSE_FEAT_READOUT_1);
+    if !flr_selectors_ok(ss0, ss1, readout) {
+        return Err(UnlockFailure::FlrSelectors { ss0, ss1, readout });
     }
     let cap = find_pcie_cap(ecam, pci_addr).ok_or(UnlockFailure::FlrUnsupported {
         cap: 0,
@@ -600,13 +613,14 @@ fn pcie_flr(
     }
     let ss0 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_0);
     let ss1 = bar0.read32(NV_FUSE_SM_SPEED_SELECT_1);
-    if ss0 != SS0_FULL_RATE || ss1 != SS1_FULL_RATE {
-        return Err(UnlockFailure::FlrSelectors { ss0, ss1 });
+    let readout = bar0.read32(NV_FUSE_FEAT_READOUT_1);
+    if !flr_selectors_ok(ss0, ss1, readout) {
+        return Err(UnlockFailure::FlrSelectors { ss0, ss1, readout });
     }
     let _ = writeln!(
         log_sink,
-        "[unlock] pcie flr done: chip={:#x} cpuctl={:#x} plm={:#x} boot={:#x} wpr2={:#x}:{:#x} ss0={:#x} ss1={:#x} devsta={:#x}",
-        chip_before, cpuctl, plm, boot, wpr2_lo, wpr2_hi, ss0, ss1, devsta
+        "[unlock] pcie flr done: chip={:#x} cpuctl={:#x} plm={:#x} boot={:#x} wpr2={:#x}:{:#x} ss0={:#x} ss1={:#x} readout={:#x} devsta={:#x}",
+        chip_before, cpuctl, plm, boot, wpr2_lo, wpr2_hi, ss0, ss1, readout, devsta
     );
     Ok(())
 }
@@ -934,6 +948,16 @@ mod tests {
         assert_eq!(walk_cap_list(0x50, PCI_CAP_ID_PCIE, ids, |_| 0x50), None);
         // A trailing non-PCIe capability ends the list.
         assert_eq!(walk_cap_list(0xB0, PCI_CAP_ID_PCIE, ids, next), None);
+    }
+
+    #[test]
+    fn flr_selectors_accept_full_rate_pair_or_zero_readout() {
+        assert!(flr_selectors_ok(SS0_FULL_RATE, SS1_FULL_RATE, 0x0000_0000));
+        assert!(flr_selectors_ok(SS0_FULL_RATE, SS1_FULL_RATE, 0x0001_0000));
+        // Stock non-LHR card: zero readout with selectors left at firmware defaults.
+        assert!(flr_selectors_ok(0, 0, 0));
+        assert!(!flr_selectors_ok(0, 0, 0x0001_0000), "half rate");
+        assert!(!flr_selectors_ok(u32::MAX, u32::MAX, 0), "dead function");
     }
 
     #[test]

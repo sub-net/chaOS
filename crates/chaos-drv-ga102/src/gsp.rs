@@ -77,6 +77,9 @@ pub struct StagedFirmware<'a> {
     pub fb_size_bytes: u64,
     pub sys_info: GspSystemInfo,
     pub abi: GspAbiVersion,
+    /// Major version of the staged GSP-RM ELF (`615` for `615.78.08`); `0` when unknown.
+    /// Selects the `GSP_ARGUMENTS_CACHED` wire size via [`GspArgumentsCached::wire_size`].
+    pub fw_version_major: u16,
 }
 
 /// CrashCat packet magic signature (`"CCAT"` in little-endian).
@@ -294,7 +297,7 @@ pub fn boot_gsp_rm(
     let mut gsp_args_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
     let gsp_args = unsafe { gsp_args_buf.as_mut::<GspArgumentsCached>() }.unwrap();
     gsp_args.magic = GSP_ARGUMENTS_MAGIC;
-    gsp_args.size = size_of::<GspArgumentsCached>() as u16;
+    gsp_args.size = GspArgumentsCached::wire_size(fw.fw_version_major);
     gsp_args.flags = 0x02; // GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
     gsp_args.message_queue_init_arguments = msgq_init_args;
     gsp_args.rm_state_monitor_buffer_args = PaSize {
