@@ -99,59 +99,86 @@ impl GspLogRing {
         Self::alloc_for_abi(name, LOG_BUF_SIZE, GspAbiVersion::R620, dma)
     }
 
-    /// Drain newly written log bytes from the coherent DMA ring into `out`.
+    fn rd_qword(&self, qidx: usize) -> u64 {
+        let off = qidx * 8;
+        let mut raw = [0u8; 8];
+        for (k, dst) in raw.iter_mut().enumerate() {
+            *dst = unsafe { core::ptr::read_volatile(self.buf.ptr().add(off + k)) };
+        }
+        u64::from_le_bytes(raw)
+    }
+
+    /// Drain new `LIBOS_LOG` ring records into `out`.
+    ///
+    /// Ring layout (matches nvdriver `LibosLogCursor`, `_nv042398rm`/`_nv042399rm`):
+    /// `+0x00` is a monotonic **qword** write counter; `+0x08..` is a circular qword ring
+    /// (`capacity = len/8 - 1`). Each record ends with `timestamp: u64`, preceded by
+    /// `meta_word` (`[63:56]=task`, `[55:48]=entry_qwords`, `[47:0]=fmt_offset`), preceded
+    /// by `entry_qwords - 2` argument qwords.
     pub fn drain_to(&mut self, out: &mut impl Write) -> usize {
-        if self.buf.len() <= 8 {
+        if self.buf.len() < 24 {
             return 0;
         }
         fence(Ordering::Acquire);
         let put = unsafe { core::ptr::read_volatile(self.buf.ptr() as *const u64) };
-        let Some(delta) = put.checked_sub(self.read_pos) else {
-            return 0;
-        };
-        if delta == 0 {
+        if put <= self.read_pos {
             return 0;
         }
-        let ring_cap_usize = self.buf.len() - 8;
-        let ring_cap = ring_cap_usize as u64;
-        let avail = delta.min(ring_cap) as usize;
-        let start = if delta > ring_cap {
-            put - ring_cap
-        } else {
-            self.read_pos
-        };
-        let start_mod = (start % ring_cap) as usize;
-
-        let _ = writeln!(out, "[gsp-log:{}] +{} bytes (put={:#x})", self.name, avail, put);
-        let qwords = (avail / 8).min(16);
-        let _ = write!(out, "  qwords:");
-        for q in 0..qwords {
-            let mut raw = [0u8; 8];
-            let base = (start_mod + q * 8) % ring_cap_usize;
-            for (k, dst) in raw.iter_mut().enumerate() {
-                let off = 8 + ((base + k) % ring_cap_usize);
-                *dst = unsafe { core::ptr::read_volatile(self.buf.ptr().add(off)) };
-            }
-            let v = u64::from_le_bytes(raw);
-            let _ = write!(out, " {:#018x}", v);
+        let capacity = (self.buf.len() as u64 >> 3) - 1;
+        let mut floor = self.read_pos;
+        if floor + capacity < put {
+            floor = put - capacity;
         }
-        let _ = writeln!(out);
-        let _ = write!(out, "  ascii: ");
-        for i in 0..avail.min(256) {
-            let off = 8 + ((start_mod + i) % ring_cap_usize);
-            let b = unsafe { core::ptr::read_volatile(self.buf.ptr().add(off)) };
-            if b.is_ascii_graphic() || b == b' ' {
-                let _ = out.write_char(b as char);
-            } else if b == b'\n' {
-                let _ = write!(out, "\n  ");
-            } else {
-                let _ = out.write_char('.');
+        let mut recs: [(u64, u64, u64, usize, [u64; 20]); 48] =
+            [(0, 0, 0, 0, [0; 20]); 48];
+        let mut count = 0usize;
+        let mut cursor = put;
+        while cursor >= floor + 2 && count < recs.len() {
+            let ts = self.rd_qword(1 + ((cursor - 1) % capacity) as usize);
+            let meta = self.rd_qword(1 + ((cursor - 2) % capacity) as usize);
+            let entry_qwords = (meta >> 48) & 0xff;
+            if !(2..=22).contains(&entry_qwords) || cursor < floor + entry_qwords {
+                break;
             }
+            let arg_count = (entry_qwords - 2) as usize;
+            let base = cursor - entry_qwords;
+            let mut args = [0u64; 20];
+            for (i, slot) in args.iter_mut().take(arg_count).enumerate() {
+                *slot = self.rd_qword(1 + ((base + i as u64) % capacity) as usize);
+            }
+            recs[count] = (ts, meta, (meta >> 56) & 0xff, arg_count, args);
+            count += 1;
+            cursor = base;
         }
-        let _ = writeln!(out);
-
+        let _ = writeln!(
+            out,
+            "[gsp-log:{}] {} records (put={:#x})",
+            self.name, count, put
+        );
+        if count == 0 {
+            // Unknown/legacy layout: dump a bounded window of the ring for offline analysis.
+            let _ = write!(out, "  raw:");
+            for q in 0..16u64 {
+                let _ = write!(out, " {:#018x}", self.rd_qword(q as usize % (capacity as usize + 1)));
+            }
+            let _ = writeln!(out);
+        }
+        for r in recs[..count].iter().rev() {
+            let (ts, meta, task, argc, args) = *r;
+            let _ = write!(
+                out,
+                "  [{}] task={} fmt={:#x} args=",
+                ts,
+                task,
+                meta & 0x0000_ffff_ffff_ffff
+            );
+            for &a in args.iter().take(argc) {
+                let _ = write!(out, "{:#x} ", a);
+            }
+            let _ = writeln!(out);
+        }
         self.read_pos = put;
-        avail
+        count
     }
 }
 
@@ -834,15 +861,20 @@ mod tests {
         assert_eq!(rpc.length as usize, 32 + GSP_SET_SYSTEM_INFO_BYTES);
 
         let mut log = GspLogRing::alloc("LOGINIT", &mut dma).unwrap();
-        let sample = b"GSP-RM ready\n";
+        // One LIBOS record: arg 0x1234, meta (task=3, entry_qwords=3, fmt=0x100), ts=1000, put=3.
         unsafe {
-            core::ptr::copy_nonoverlapping(sample.as_ptr(), log.buf.ptr().add(8), sample.len());
-            core::ptr::write_volatile(log.buf.ptr() as *mut u64, sample.len() as u64);
+            let p = log.buf.ptr() as *mut u64;
+            core::ptr::write_volatile(p.add(1), 0x1234);
+            core::ptr::write_volatile(p.add(2), (3u64 << 56) | (3u64 << 48) | 0x100);
+            core::ptr::write_volatile(p.add(3), 1000);
+            core::ptr::write_volatile(p, 3);
         }
         let mut sink = String::new();
         let drained = log.drain_to(&mut sink);
-        assert_eq!(drained, sample.len());
-        assert!(sink.contains("GSP-RM ready"));
+        assert_eq!(drained, 1);
+        assert!(sink.contains("fmt=0x100"));
+        assert!(sink.contains("0x1234"));
+        assert!(sink.contains("task=3"));
         assert_eq!(log.drain_to(&mut sink), 0);
 
         let (mut r580, _) = GspMsgq::alloc(&mut dma, GspAbiVersion::R580).unwrap();
