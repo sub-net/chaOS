@@ -555,6 +555,7 @@ pub fn boot_gsp_rm(
                                 last_async_event: None,
                                 async_event_count: 0,
                                 chip: GspChipProfile::Ga102,
+                                fw_version_major: fw.fw_version_major,
                                 gmcapi_handler: Some(handle_ga102_gmcapi),
                             }));
                         }
@@ -648,6 +649,7 @@ pub fn boot_gsp_rm(
                         last_async_event: None,
                         async_event_count: 0,
                         chip: GspChipProfile::Ga102,
+                        fw_version_major: fw.fw_version_major,
                         gmcapi_handler: Some(handle_ga102_gmcapi),
                     });
                     if let Ok(shdr) = session.call_rpc(

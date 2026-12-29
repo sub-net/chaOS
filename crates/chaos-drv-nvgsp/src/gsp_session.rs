@@ -78,6 +78,8 @@ pub struct GspSession {
     pub last_async_event: Option<GspAsyncEvent>,
     pub async_event_count: u32,
     pub chip: GspChipProfile,
+    /// Major version of the running GSP-RM firmware (e.g. `615`, `620`), or `0` when unknown.
+    pub fw_version_major: u16,
     pub gmcapi_handler: Option<GmcApiHandler>,
 }
 

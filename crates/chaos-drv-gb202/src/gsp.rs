@@ -414,6 +414,7 @@ pub fn boot_gsp_rm(
                                 last_async_event: None,
                                 async_event_count: 0,
                                 chip: GspChipProfile::Gb202,
+                                fw_version_major: 0,
                                 gmcapi_handler: None,
                             });
                         }
@@ -505,6 +506,7 @@ pub fn boot_gsp_rm(
                         last_async_event: None,
                         async_event_count: 0,
                         chip: GspChipProfile::Gb202,
+                        fw_version_major: 0,
                         gmcapi_handler: None,
                     };
 

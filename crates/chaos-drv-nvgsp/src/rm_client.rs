@@ -192,6 +192,25 @@ pub fn query_fmb_size(
     Ok(u32::from_le_bytes(fmb_size_bytes) as usize)
 }
 
+/// Byte size of one `NV2080_CTRL_FIFO_DEVICE_ENTRY` in
+/// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (`ctrl2080fifo.h`):
+/// - R580 (`ENGINE_DATA_TYPES = 16`): `100 B`
+/// - R615 (`ENGINE_DATA_TYPES = 17`): `104 B`
+/// - R620+ (`ENGINE_DATA_TYPES = 18`): `108 B`
+#[inline]
+pub const fn fifo_device_info_entry_size(abi: GspAbiVersion, fw_version_major: u16) -> usize {
+    match abi {
+        GspAbiVersion::R580 => 100,
+        GspAbiVersion::R620 => {
+            if fw_version_major != 0 && fw_version_major < 620 {
+                104
+            } else {
+                108
+            }
+        }
+    }
+}
+
 /// Discover the runlist ID of a non-stubbed async Copy Engine (`COPY2+` preferred,
 /// else first valid non-stubbed `COPY*`) via `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE`.
 pub fn discover_copy_engine_runlist(
@@ -203,10 +222,7 @@ pub fn discover_copy_engine_runlist(
     let info = session.static_info.ok_or(ExecError::MissingStaticInfo)?;
     let mut best: Option<(u32, u16)> = None;
     let mut base_index = 0u32;
-    let entry_size: usize = match session.msgq.abi {
-        GspAbiVersion::R620 => 108,
-        GspAbiVersion::R580 => 100,
-    };
+    let entry_size = fifo_device_info_entry_size(session.msgq.abi, session.fw_version_major);
     let table_len = 0xC + 32 * entry_size;
     let mut params = [0u8; 0xC + 32 * 108];
 
@@ -264,10 +280,7 @@ pub fn discover_engine_runlist(
 ) -> Result<u16, ExecError> {
     let info = session.static_info.ok_or(ExecError::MissingStaticInfo)?;
     let mut base_index = 0u32;
-    let entry_size: usize = match session.msgq.abi {
-        GspAbiVersion::R620 => 108,
-        GspAbiVersion::R580 => 100,
-    };
+    let entry_size = fifo_device_info_entry_size(session.msgq.abi, session.fw_version_major);
     let table_len = 0xC + 32 * entry_size;
     let mut params = [0u8; 0xC + 32 * 108];
 
@@ -743,5 +756,14 @@ mod tests {
         assert!(!userd_sysmem_reachable(0x200));
         assert!(!userd_sysmem_reachable(1u64 << 40));
         assert!(!userd_sysmem_reachable(!0xFFFu64));
+    }
+
+    #[test]
+    fn fifo_device_info_entry_size_matches_580_615_620() {
+        assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R580, 580), 100);
+        assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 615), 104);
+        assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 620), 108);
+        assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 621), 108);
+        assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 0), 108);
     }
 }
