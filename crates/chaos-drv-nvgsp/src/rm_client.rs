@@ -425,6 +425,23 @@ pub struct TsgAllocParams {
     pub max_polls: u32,
 }
 
+/// Byte size of `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (`nvos.h`, `KEPLER_CHANNEL_GROUP_A`):
+/// - R580 / R615 (before `NvHandle reserved2` was added in 620): `0x1C` (28 B)
+/// - R620+: `0x20` (32 B)
+#[inline]
+pub const fn tsg_alloc_params_size(abi: GspAbiVersion, fw_version_major: u16) -> usize {
+    match abi {
+        GspAbiVersion::R580 => 0x1C,
+        GspAbiVersion::R620 => {
+            if fw_version_major != 0 && fw_version_major < 620 {
+                0x1C
+            } else {
+                0x20
+            }
+        }
+    }
+}
+
 pub fn alloc_tsg_with_fmb(
     bar0: &MmioRegion,
     session: &mut GspSession,
@@ -432,7 +449,9 @@ pub fn alloc_tsg_with_fmb(
     params: &TsgAllocParams,
     log_sink: Option<&mut dyn Write>,
 ) -> Result<[DmaBuf; 2], ExecError> {
-    let mut tsg_p = [0u8; 0x20];
+    let tsg_len = tsg_alloc_params_size(session.msgq.abi, session.fw_version_major);
+    let mut tsg_buf = [0u8; 0x20];
+    let tsg_p = &mut tsg_buf[..tsg_len];
     tsg_p[0x08..0x0C].copy_from_slice(&params.vas.to_le_bytes());
     tsg_p[0x0C..0x10].copy_from_slice(&params.engine_type.to_le_bytes());
     let res = session.rm_alloc_inout(
@@ -441,7 +460,7 @@ pub fn alloc_tsg_with_fmb(
         params.device,
         params.tsg,
         rm::KEPLER_CHANNEL_GROUP_A,
-        &mut tsg_p,
+        tsg_p,
         params.max_polls,
     );
     let st = match res {
@@ -765,5 +784,14 @@ mod tests {
         assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 620), 108);
         assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 621), 108);
         assert_eq!(fifo_device_info_entry_size(GspAbiVersion::R620, 0), 108);
+    }
+
+    #[test]
+    fn tsg_alloc_params_size_matches_580_615_620() {
+        assert_eq!(tsg_alloc_params_size(GspAbiVersion::R580, 580), 0x1C);
+        assert_eq!(tsg_alloc_params_size(GspAbiVersion::R620, 615), 0x1C);
+        assert_eq!(tsg_alloc_params_size(GspAbiVersion::R620, 620), 0x20);
+        assert_eq!(tsg_alloc_params_size(GspAbiVersion::R620, 621), 0x20);
+        assert_eq!(tsg_alloc_params_size(GspAbiVersion::R620, 0), 0x20);
     }
 }
