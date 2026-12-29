@@ -90,7 +90,7 @@ pub fn boot_gsp_rm(
     );
 
     let flush_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
-    gpu::program_sysmem_flush_page(bar0, flush_buf.phys());
+    gpu::program_fbhub0_sysmem_flush_page(bar0, flush_buf.phys());
 
     let mut log_init = GspLogRing::alloc_for_abi("LOGINIT", LOG_BUF_SIZE, fw.abi, dma)?;
     let mut log_intr = GspLogRing::alloc_for_abi("LOGINTR", LOG_BUF_SIZE, fw.abi, dma)?;

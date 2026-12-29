@@ -12,7 +12,10 @@ pub const NV_PMC_BOOT_0: usize = 0x0000_0000;
 pub const NV_PMC_BOOT_42: usize = 0x0000_0A00;
 /// Ampere/Ada/Hopper/Blackwell usable framebuffer size in MiB (`[19:0] << 20`).
 pub const NV_USABLE_FB_SIZE_IN_MB: usize = 0x0011_83A4;
-/// `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (4 KiB flush page DMA address >> 8).
+/// Ampere/Turing/Ada NISO sysmem flush page registers (`dma >> 8`, `(dma >> 40) & 0xFF_FFFF`).
+pub const NV_PFB_NISO_FLUSH_SYSMEM_ADDR: usize = 0x0010_0C10;
+pub const NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI: usize = 0x0010_0C40;
+/// Blackwell `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (4 KiB flush page DMA address >> 8).
 pub const NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO: usize = 0x008A_1D58;
 pub const NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI: usize = 0x008A_1D5C;
 /// WPR2 hardware range registers (`>> 4` = 128 KiB aligned).
@@ -77,10 +80,24 @@ pub fn read_usable_vram_bytes(bar0: &MmioRegion) -> Option<u64> {
     if mb == 0 { None } else { Some(mb << 20) }
 }
 
-/// Program the 4 KiB sysmem flush page (`NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI`)
-/// required before GSP-RM boot and GPU FB flush operations.
+/// Program the Ampere/GA102 4 KiB sysmem flush page into
+/// `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (`0x10_0C10`) / `_HI` (`0x10_0C40`)
+/// before booting GSP-RM (`kmemsysProgramSysmemFlushBuffer_GA100`).
 #[inline]
-pub fn program_sysmem_flush_page(bar0: &MmioRegion, flush_page_phys: u64) {
+pub fn program_niso_sysmem_flush_page(bar0: &MmioRegion, flush_page_phys: u64) {
+    let shifted = flush_page_phys >> 8;
+    bar0.write32(
+        NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI,
+        ((shifted >> 32) as u32) & 0x00FF_FFFF,
+    );
+    bar0.write32(NV_PFB_NISO_FLUSH_SYSMEM_ADDR, shifted as u32);
+}
+
+/// Program the Blackwell/GB202 4 KiB sysmem flush page into
+/// `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (`0x8A_1D58` / `0x8A_1D5C`)
+/// before GSP-RM boot and GPU FB flush operations.
+#[inline]
+pub fn program_fbhub0_sysmem_flush_page(bar0: &MmioRegion, flush_page_phys: u64) {
     let shifted = flush_page_phys >> 8;
     bar0.write32(
         NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI,
@@ -207,6 +224,7 @@ pub fn bar0_bus_lost(bar0: &MmioRegion) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -229,5 +247,31 @@ mod tests {
         let ada = ChipId::decode((0x19 << 24) | (0x2 << 20) | 0xA1, 0);
         assert!(!ada.is_ga102() && !ada.is_gb202());
         assert_eq!((ada.arch, ada.implementation, ada.major_rev, ada.minor_rev), (0x19, 0x02, 0xA, 0x1));
+    }
+
+    #[test]
+    fn sysmem_flush_page_targets_chip_specific_registers() {
+        let mut backing = std::vec![0u8; 0x008B_0000];
+        let bar0 = unsafe { MmioRegion::new(backing.as_mut_ptr() as usize, backing.len()) };
+        let phys: u64 = 0x0000_03AB_1234_5000;
+
+        program_niso_sysmem_flush_page(&bar0, phys);
+        assert_eq!(bar0.read32(NV_PFB_NISO_FLUSH_SYSMEM_ADDR), (phys >> 8) as u32);
+        assert_eq!(bar0.read32(NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI), (phys >> 40) as u32);
+        assert_eq!(bar0.read32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO), 0);
+        assert_eq!(bar0.read32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI), 0);
+
+        backing.fill(0);
+        program_fbhub0_sysmem_flush_page(&bar0, phys);
+        assert_eq!(
+            bar0.read32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO),
+            (phys >> 8) as u32
+        );
+        assert_eq!(
+            bar0.read32(NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI),
+            (phys >> 40) as u32
+        );
+        assert_eq!(bar0.read32(NV_PFB_NISO_FLUSH_SYSMEM_ADDR), 0);
+        assert_eq!(bar0.read32(NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI), 0);
     }
 }

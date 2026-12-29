@@ -106,7 +106,7 @@ pub fn boot_gsp_rm(
 ) -> Result<GspSession, GspBootError> {
     // 1. Program GA102 NISO sysmem flush page (`0x10_0C10` / `0x10_0C40`).
     let flush_buf = dma.alloc_zeroed(PAGE_SIZE, PAGE_SIZE)?;
-    gpu::program_sysmem_flush_page(bar0, flush_buf.phys());
+    gpu::program_niso_sysmem_flush_page(bar0, flush_buf.phys());
 
     // 2. Read VBIOS PROM (or use caller-provided override) and parse FWSEC V3.
     let vbios_dma: Option<DmaBuf> = if fw.vbios_override.is_none() {
