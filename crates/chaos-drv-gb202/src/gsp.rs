@@ -337,7 +337,7 @@ pub fn boot_gsp_rm(
         let mut kv_req = [0u8; 4096];
         let kv_len = fw
             .sys_info
-            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GB202, b"620.73.04", &default_reg, &mut kv_req)
+            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GB202, 620, b"620.73.04", &default_reg, &mut kv_req)
             .ok_or(GspBootError::PayloadTooLarge)?;
         let init_seq = msgq.send_gmcapi(
             bar0,

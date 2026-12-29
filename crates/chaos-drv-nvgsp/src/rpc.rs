@@ -367,6 +367,7 @@ impl GspSystemInfo {
     pub fn encode_nvkv_for_chip(
         &self,
         pci_mirror_base: u32,
+        fw_version_major: u16,
         driver_version: &[u8],
         regkeys: &[(&str, u32)],
         out: &mut [u8],
@@ -413,8 +414,11 @@ impl GspSystemInfo {
         )?;
         w.push_imm32(0x0030, 0)?;
         w.push_imm32(0x0078, self.host_page_size as u32)?;
-        // Default timeouts (0x00A0..0x00A2): VGPU (4 s), GRAPHICS (4 s), COMPUTE (30 s)
-        w.push_seq32(0x00A0, &[4_000_000, 4_000_000, 30_000_000])?;
+        // Default timeouts (0x00A0..0x00A2): VGPU (4 s), GRAPHICS (4 s), COMPUTE (30 s).
+        // Added in 620 (`gmcapi_system_info.h`); 615's GSP-RM does not know these keys.
+        if fw_version_major >= 620 {
+            w.push_seq32(0x00A0, &[4_000_000, 4_000_000, 30_000_000])?;
+        }
         w.push_seq32(0x0040, &[self.hypervisor_type, 0])?;
         w.push_seq32(0x0080, &[0, 0])?;
         w.push_seq64(0x1050, &[0, 0, 0])?;
@@ -437,7 +441,8 @@ impl GspSystemInfo {
             pcie_flags |= 1 << 5;
         }
         let platform_flags = if self.is_passthru { 1u64 << 1 } else { 0 };
-        let feature_flags = 1u64 << 8; // DEFAULT_CHANNEL_INTERLEAVED_SCHED
+        // DEFAULT_CHANNEL_INTERLEAVED_SCHED is bit 8, defined from 620 on; 615 leaves it reserved.
+        let feature_flags = if fw_version_major >= 620 { 1u64 << 8 } else { 0 };
         w.push_seq64(0x1000, &[pcie_flags, platform_flags, feature_flags, 0])?;
         w.push_string8(0x1100, b"NVRM")?;
         w.push_string8(0x1101, driver_version)?;
@@ -452,7 +457,7 @@ impl GspSystemInfo {
 
     /// Encode R620 `NVKV` using Hopper/Blackwell defaults (`0x92000` mirror, `620.85.02`).
     pub fn encode_nvkv(&self, regkeys: &[(&str, u32)], out: &mut [u8]) -> Option<usize> {
-        self.encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GB202, b"620.85.02", regkeys, out)
+        self.encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GB202, 620, b"620.85.02", regkeys, out)
     }
 }
 
@@ -792,7 +797,7 @@ mod tests {
             GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2B85, true);
         let mut buf = [0u8; 1024];
         let n = info
-            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, b"620.85.02", &[], &mut buf)
+            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, 620, b"620.85.02", &[], &mut buf)
             .unwrap();
         let expected_timeout: [u8; 20] = [
             0xA0, 0x00, 0x00, 0x10,
@@ -820,7 +825,7 @@ mod tests {
             GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2216, true);
         let mut buf = [0u8; 2048];
         let n = info
-            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, b"615.78.08", &[], &mut buf)
+            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, 615, b"615.78.08", &[], &mut buf)
             .unwrap();
         let hdr = 0x1101u64 | (3u64 << 28) | (10u64 << 32);
         assert!(
@@ -831,5 +836,36 @@ mod tests {
         );
         assert!(buf[..n].windows(10).any(|w| w == b"615.78.08\0"));
         assert!(!buf[..n].windows(10).any(|w| w == b"620.85.02\0"));
+    }
+
+    /// `NV_ERR_INVALID_STATE` from a 615 GSP-RM while 620 accepts the same encoder:
+    /// the `0x00A0` timeout sequence and `FEATURE_FLAGS` bit 8 exist only from 620 on,
+    /// so they must not be sent to older firmware.
+    #[test]
+    fn nvkv_omits_620_only_fields_for_615() {
+        let info =
+            GspSystemInfo::from_pci(0xFB00_0000, 0x10_0000_0000, 1, 0, 0, 0x10DE, 0x2216, true);
+        let timeout_hdr: [u8; 8] = [0xA0, 0x00, 0x00, 0x10, 0x03, 0x00, 0x00, 0x00];
+        let flags_hdr: [u8; 8] = [0x00, 0x10, 0x00, 0x20, 0x04, 0x00, 0x00, 0x00];
+        let mut b615 = [0u8; 2048];
+        let n615 = info
+            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, 615, b"615.78.08", &[], &mut b615)
+            .unwrap();
+        let mut b620 = [0u8; 2048];
+        let n620 = info
+            .encode_nvkv_for_chip(PCI_CONFIG_MIRROR_GA102, 620, b"620.85.02", &[], &mut b620)
+            .unwrap();
+        assert!(!b615[..n615].windows(8).any(|w| w == timeout_hdr));
+        assert!(b620[..n620].windows(8).any(|w| w == timeout_hdr));
+        assert_eq!(n620 - n615, 24);
+        let feature_flags = |buf: &[u8]| -> u64 {
+            let off = buf
+                .windows(8)
+                .position(|w| w == flags_hdr)
+                .expect("0x1000 seq64");
+            u64::from_le_bytes(buf[off + 24..off + 32].try_into().unwrap())
+        };
+        assert_eq!(feature_flags(&b615[..n615]), 0);
+        assert_eq!(feature_flags(&b620[..n620]), 1u64 << 8);
     }
 }

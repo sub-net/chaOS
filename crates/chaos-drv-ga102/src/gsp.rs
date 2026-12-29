@@ -440,6 +440,7 @@ pub fn boot_gsp_rm(
             .sys_info
             .encode_nvkv_for_chip(
                 PCI_CONFIG_MIRROR_GA102,
+                fw.fw_version_major,
                 fw.fw_version.as_bytes(),
                 &default_reg,
                 &mut kv_req,
@@ -528,6 +529,13 @@ pub fn boot_gsp_rm(
                             {
                                 actual_fb = info.fb_length;
                             }
+                            let _ = writeln!(
+                                log_sink,
+                                "[gsp]  GSP_INIT response seq={} len={} static_info={}",
+                                gmc.sequence,
+                                gmc.payload_len,
+                                static_info.is_some()
+                            );
                             let _ = writeln!(
                                 log_sink,
                                 "[gsp]  GSP_INIT READY (R620, fb={} MiB)",
