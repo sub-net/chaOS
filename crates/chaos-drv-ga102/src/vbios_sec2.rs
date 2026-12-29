@@ -650,7 +650,7 @@ pub fn patch_fwsec_dmem(
     if cmd == FWSEC_CMD_FRTS {
         let fc = frts_off.ok_or(Sec2BootError::NotFound)?;
         // `fwsec_frts_cmd` (`kernel_gsp_fwsec.c`)
-        wr32(dmem, fc + 0x00, 1)?; // read_vbios.ver = 1
+        wr32(dmem, fc, 1)?; // read_vbios.ver = 1
         wr32(dmem, fc + 0x04, 0x18)?; // read_vbios.hdr = 24
         wr64(dmem, fc + 0x08, 0)?; // addr = 0 (ROM)
         wr32(dmem, fc + 0x10, 0)?; // size = 0
@@ -782,38 +782,42 @@ fn falcon_reset(bar0: &MmioRegion, base: usize) -> Result<(), Sec2BootError> {
     Ok(())
 }
 
+struct FalconDmaSegment {
+    img_off: u32,
+    dst_base: u32,
+    size: u32,
+    is_imem: bool,
+    secure: bool,
+}
+
 fn falcon_dma_load(
     bar0: &MmioRegion,
     base: usize,
     dma_phys: u64,
-    img_off: u32,
-    is_imem: bool,
-    dst_base: u32,
-    size: u32,
-    secure: bool,
+    seg: FalconDmaSegment,
 ) -> Result<(), Sec2BootError> {
     // Match `nvdriver` `flcn_dma_wr` 1:1: for DMEM, rebase `DMATRFBASE` by `img_off` so
     // `DMATRFFBOFFS` starts at 0; for IMEM, keep `DMATRFFBOFFS = img_off + off` so hardware
     // IMEM tags match `boot_addr >> 8`.
-    let (addr, fb_start) = if is_imem {
-        (dma_phys, img_off)
+    let (addr, fb_start) = if seg.is_imem {
+        (dma_phys, seg.img_off)
     } else {
-        (dma_phys.wrapping_add(img_off as u64), 0u32)
+        (dma_phys.wrapping_add(seg.img_off as u64), 0u32)
     };
     bar0.write32(base + FLCN_DMATRFBASE, (addr >> 8) as u32);
     bar0.write32(base + FLCN_DMATRFBASE1, ((addr >> 40) as u32) & 0x1FF);
 
     let mut cmd = 6u32 << 8; // 256-byte transfer size
-    if is_imem {
+    if seg.is_imem {
         cmd |= 1 << 4; // IMEM
     }
-    if secure {
+    if seg.secure {
         cmd |= 1 << 2; // SEC
     }
 
     let mut off = 0u32;
-    while off < size {
-        bar0.write32(base + FLCN_DMATRFMOFFS, dst_base + off);
+    while off < seg.size {
+        bar0.write32(base + FLCN_DMATRFMOFFS, seg.dst_base + off);
         bar0.write32(base + FLCN_DMATRFFBOFFS, fb_start + off);
         bar0.write32(base + FLCN_DMATRFCMD, cmd);
         let mut done = false;
@@ -848,8 +852,30 @@ pub fn execute_hs_falcon(
     let tc = bar0.read32(base + FLCN_FBIF_TRANSCFG0);
     bar0.write32(base + FLCN_FBIF_TRANSCFG0, (tc & !0x1_0007) | (1 << 2) | 1); // COHERENT_SYSMEM
 
-    falcon_dma_load(bar0, base, dma_phys, ucode.imem_base_img, true, ucode.imem_base, ucode.imem_size, true)?;
-    falcon_dma_load(bar0, base, dma_phys, ucode.dmem_base_img, false, ucode.dmem_base, ucode.dmem_size, false)?;
+    falcon_dma_load(
+        bar0,
+        base,
+        dma_phys,
+        FalconDmaSegment {
+            img_off: ucode.imem_base_img,
+            dst_base: ucode.imem_base,
+            size: ucode.imem_size,
+            is_imem: true,
+            secure: true,
+        },
+    )?;
+    falcon_dma_load(
+        bar0,
+        base,
+        dma_phys,
+        FalconDmaSegment {
+            img_off: ucode.dmem_base_img,
+            dst_base: ucode.dmem_base,
+            size: ucode.dmem_size,
+            is_imem: false,
+            secure: false,
+        },
+    )?;
 
     bar0.write32(base + RV_BROM_PARAADDR0, ucode.dmem_sign);
     bar0.write32(base + RV_BROM_ENGIDMASK, ucode.engine_id);

@@ -90,14 +90,15 @@ On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,fla
 
 ## Workspace Crates
 
-- `crates/chaos` — core UEFI + PVH Ring-0 runtime, `Module` trait, `BootContext`, heap/time/rng/IDT/NFIT/MADT/VirtIO-net (`smoltcp`)/VirtIO-pmem subsystems, and `entry!` macro.
+- `crates/chaos` — core UEFI + PVH Ring-0 runtime, `Module` trait, `BootContext`, heap/time/rng/IDT/NFIT/MADT/VirtIO-net (`smoltcp`)/VirtIO-pmem subsystems, `l2/` raw fabric (`mod.rs`, `crc32_simd.rs`), and `entry!` macro.
 - `crates/chaos-ipc` — `no_std` lock-free SPSC shared-memory protocol shared with host tools.
 - `crates/chaos-pci` — `no_std` recursive PCIe ECAM bridge scanner, 64-bit BAR prober, and volatile MMIO wrapper.
-- `crates/chaos-dma` — `no_std` physical DMA allocator and Radix-3 page-table builder.
+- `crates/chaos-dma` — `no_std` physical DMA allocator and Radix-3 page-table builder (`lib.rs`, `simd_x86_64.rs`).
+- `crates/chaos-drv-nvgsp` — shared clean-room MIT NVIDIA GSP-RM core (`msgq`, `gsp_session`, `sequencer`, `rm_client`, `telemetry`, `vram`, `gpu`) used by both `chaos-drv-gb202` and `chaos-drv-ga102`.
 - `crates/chaos-drv-gb202` — clean-room MIT NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
 - `crates/chaos-drv-ga102` — clean-room MIT NVIDIA Ampere GA102 driver (no proprietary firmware committed).
 - `crates/chaos-drv-bmg` — clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (no proprietary firmware committed).
-- `crates/chaos-nfsv3` — pure `no_std` + `alloc` ONC-RPC v2, RPCBIND v3/v4, MOUNT v3, and pipelined NFSv3 client.
+- `crates/chaos-nfsv3` — pure `no_std` + `alloc` ONC-RPC v2, RPCBIND v3/v4, MOUNT v3, and pipelined NFSv3 client (`nfs/{mod,types,pipeline,readdir}.rs`).
 
 ## Test Feature Combinations & Live QEMU Proofs
 
@@ -105,6 +106,7 @@ On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,fla
 cargo test --workspace --all-features
 cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,smp,virtio-pmem,ipv6"
 cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,pci,dma,esp-fs,ivshmem,gpu-gb202"
+cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,pci,dma,esp-fs,ivshmem,gpu-ga102"
 ./scripts/qemu-proof.sh
 ./scripts/qemu-blobd-proof.sh
 ./scripts/qemu-pvh-proof.sh

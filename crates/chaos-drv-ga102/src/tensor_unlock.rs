@@ -824,9 +824,9 @@ mod tests {
         };
         assert_eq!(read(V67_SLOTS[0].0), WPR_CFG_PLM_OPEN);
         assert_eq!(read(V67_SLOTS[0].1), NV_WPR_CFG_PLM as u32);
-        for slot in 1..SLOTS {
-            assert_eq!(read(V67_SLOTS[slot].0), FEAT_PLM_OPEN);
-            assert_eq!(read(V67_SLOTS[slot].1), NV_FEAT_PLM as u32);
+        for &(val_off, addr_off) in &V67_SLOTS[1..SLOTS] {
+            assert_eq!(read(val_off), FEAT_PLM_OPEN);
+            assert_eq!(read(addr_off), NV_FEAT_PLM as u32);
         }
     }
 
