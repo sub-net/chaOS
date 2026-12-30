@@ -17,7 +17,7 @@ Each application is a separate Rust module repository. Pick the `chaOS` Cargo fe
 ### Benchmarks & Deployment
 
 - [chaos-llm-bench](https://git.exil.es/chaos/chaos-llm-bench) — Zero-dependency OpenAI-compatible LLM benchmark, `tok/s/W` power telemetry, and parity kit.
-- [chaOS-ansible-snippets](https://git.exil.es/chaos/chaOS-ansible-snippets) — MIT Ansible snippets for IPv6 UEFI HTTP/PXE boot, Proxmox VFIO, NVDIMM, and `ivshmem-plain`.
+- [chaOS-ansible-snippets](https://git.exil.es/chaos/chaOS-ansible-snippets) — MIT-NC Ansible snippets for IPv6 UEFI HTTP/PXE boot, Proxmox VFIO, NVDIMM, and `ivshmem-plain`.
 
 ## Feature Flags
 
