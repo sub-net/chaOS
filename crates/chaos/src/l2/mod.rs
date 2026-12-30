@@ -260,20 +260,162 @@ pub fn decode_fabric_frame(frame: &[u8]) -> Option<FabricFrame<'_>> {
     })
 }
 
-/// Polling zero-IP raw Layer-2 Ethernet fabric over `virtio-net-pci`.
-pub struct L2Fabric {
+/// Device abstraction for raw Layer-2 Ethernet frames (`VirtioL2Device`, `dwmac::DwmacDriver`, etc.).
+pub trait RawFrameDevice {
+    fn mac(&self) -> [u8; 6];
+    fn ip_mtu(&self) -> usize;
+    fn has_rx_ready(&self) -> bool;
+
+    fn rx_irq_capable(&self) -> bool {
+        false
+    }
+
+    fn set_rx_irq(&mut self, _enable: bool) {}
+
+    /// Write one raw Ethernet II frame directly into a free TX DMA slot without ringing
+    /// the doorbell (call [`Self::flush_tx`] after a burst).
+    fn tx_enqueue_with<F>(&mut self, write_frame: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> Option<usize>;
+
+    /// Ring the TX doorbell for frames queued via [`Self::tx_enqueue_with`].
+    fn flush_tx(&mut self);
+
+    /// Poll completed RX frames and invoke `on_raw_frame` with each raw Ethernet II slice.
+    fn poll_rx_frames<F>(&mut self, on_raw_frame: F) -> usize
+    where
+        F: FnMut(&[u8]);
+}
+
+/// VirtIO-net 1.0 PCI DMA backend implementing [`RawFrameDevice`].
+pub struct VirtioL2Device {
     pub pci: PciDevice,
     mac: [u8; 6],
     ip_mtu: usize,
     rx: RxRing,
     tx: TxRing,
+}
+
+impl RawFrameDevice for VirtioL2Device {
+    #[inline]
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    #[inline]
+    fn ip_mtu(&self) -> usize {
+        self.ip_mtu
+    }
+
+    #[inline]
+    fn has_rx_ready(&self) -> bool {
+        self.rx.queue.has_used()
+    }
+
+    #[inline]
+    fn rx_irq_capable(&self) -> bool {
+        self.rx.queue.irq_capable()
+    }
+
+    #[inline]
+    fn set_rx_irq(&mut self, enable: bool) {
+        self.rx.queue.set_interrupts(enable);
+    }
+
+    fn tx_enqueue_with<F>(&mut self, write_frame: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> Option<usize>,
+    {
+        let Some(desc_idx) = self.tx.pop_free() else {
+            return false;
+        };
+        let frame_len = {
+            let slot = self.tx.slot_slice_mut(desc_idx);
+            if slot.len() < VIRTIO_NET_HDR_LEN + MIN_FRAME_LEN {
+                None
+            } else {
+                slot[..VIRTIO_NET_HDR_LEN].fill(0);
+                write_frame(&mut slot[VIRTIO_NET_HDR_LEN..])
+            }
+        };
+        let Some(frame_len) = frame_len else {
+            self.tx.push_free(desc_idx);
+            return false;
+        };
+        let phys = self.tx.slot_phys(desc_idx);
+        let total = (VIRTIO_NET_HDR_LEN + frame_len) as u32;
+        self.tx.queue.push_desc(desc_idx, phys, total, false);
+        self.tx.dirty = true;
+        true
+    }
+
+    #[inline]
+    fn flush_tx(&mut self) {
+        self.tx.flush_notify();
+    }
+
+    fn poll_rx_frames<F>(&mut self, mut on_raw_frame: F) -> usize
+    where
+        F: FnMut(&[u8]),
+    {
+        self.tx.reclaim();
+        let mut count = 0usize;
+        let mut recycled = 0usize;
+        while let Some((rx_idx, used_len)) = self.rx.queue.poll_used() {
+            let frame_len = (used_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN);
+            let max_frame = self.rx.slot_size.saturating_sub(VIRTIO_NET_HDR_LEN);
+            let end = VIRTIO_NET_HDR_LEN + frame_len.min(max_frame);
+            {
+                let raw = &self.rx.slot_slice(rx_idx)[VIRTIO_NET_HDR_LEN..end];
+                on_raw_frame(raw);
+            }
+            self.rx.recycle_no_notify(rx_idx);
+            recycled += 1;
+            count += 1;
+        }
+        if recycled > 0 {
+            self.rx.notify();
+        }
+        count
+    }
+}
+
+/// Polling zero-IP raw Layer-2 Ethernet fabric over any [`RawFrameDevice`]
+/// (defaults to `VirtioL2Device`; also supports `dwmac::DwmacDriver`).
+pub struct L2Fabric<D: RawFrameDevice = VirtioL2Device> {
+    dev: D,
+    mac: [u8; 6],
+    ip_mtu: usize,
     tx_seq: u64,
     tx_frames: u64,
     rx_frames: u64,
     rx_dropped: u64,
 }
 
-impl L2Fabric {
+impl<D: RawFrameDevice> L2Fabric<D> {
+    /// Wrap any initialized [`RawFrameDevice`] as a `chaOS` raw Layer-2 fabric endpoint.
+    pub fn from_device(dev: D) -> Self {
+        let mac = dev.mac();
+        let ip_mtu = dev.ip_mtu();
+        Self {
+            dev,
+            mac,
+            ip_mtu,
+            tx_seq: 0,
+            tx_frames: 0,
+            rx_frames: 0,
+            rx_dropped: 0,
+        }
+    }
+
+    pub fn device(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
     #[inline]
     pub fn mac(&self) -> [u8; 6] {
         self.mac
@@ -305,25 +447,25 @@ impl L2Fabric {
         self.rx_dropped
     }
 
-    /// Return `true` when at least one completed RX frame is waiting in the virtqueue.
+    /// Return `true` when at least one completed RX frame is waiting.
     #[inline]
     pub fn has_rx_ready(&self) -> bool {
-        self.rx.queue.has_used()
+        self.dev.has_rx_ready()
     }
 
-    /// Return `true` when the RX virtqueue is wired to a PCI MSI-X wakeup vector.
+    /// Return `true` when the RX path is wired to an interrupt wakeup vector.
     #[inline]
     pub fn rx_irq_capable(&self) -> bool {
-        self.rx.queue.irq_capable()
+        self.dev.rx_irq_capable()
     }
 
-    /// Enable (`true`) or suppress (`false`) RX virtqueue MSI-X wakeups.
+    /// Enable (`true`) or suppress (`false`) RX interrupt wakeups.
     #[inline]
     pub fn set_rx_irq(&mut self, enable: bool) {
-        self.rx.queue.set_interrupts(enable);
+        self.dev.set_rx_irq(enable);
     }
 
-    /// Encode a payload directly into a VirtIO TX DMA slot (zero intermediate copy) and ring the doorbell.
+    /// Encode a payload directly into a TX DMA slot (zero intermediate copy) and ring the doorbell.
     #[inline]
     pub fn send_with<F>(
         &mut self,
@@ -340,9 +482,9 @@ impl L2Fabric {
         Some(seq)
     }
 
-    /// Encode a payload directly into a VirtIO TX DMA slot without ringing the doorbell yet.
+    /// Encode a payload directly into a TX DMA slot without ringing the doorbell yet.
     ///
-    /// Call [`Self::flush_tx`] after queuing a burst of frames to amortize KVM VMEXIT cost.
+    /// Call [`Self::flush_tx`] after queuing a burst of frames to amortize doorbell cost.
     pub fn send_with_queued<F>(
         &mut self,
         dst_mac: [u8; 6],
@@ -354,45 +496,32 @@ impl L2Fabric {
         F: FnOnce(&mut [u8]) -> Option<usize>,
     {
         let max_payload = self.max_payload_len();
-        let desc_idx = self.tx.pop_free()?;
         let seq = self.tx_seq.wrapping_add(1);
         let mac = self.mac;
-        let frame_len = {
-            let slot = self.tx.slot_slice_mut(desc_idx);
-            if slot.len() < VIRTIO_NET_HDR_LEN + MIN_FRAME_LEN {
-                None
-            } else {
-                slot[..VIRTIO_NET_HDR_LEN].fill(0);
-                let dst = &mut slot[VIRTIO_NET_HDR_LEN..];
-                encode_with_envelope(
-                    dst,
-                    max_payload,
-                    dst_mac,
-                    mac,
-                    cluster_id,
-                    msg_type,
-                    seq,
-                    write_payload,
-                )
-            }
-        };
-        let Some(frame_len) = frame_len else {
-            self.tx.push_free(desc_idx);
+        let ok = self.dev.tx_enqueue_with(|dst| {
+            encode_with_envelope(
+                dst,
+                max_payload,
+                dst_mac,
+                mac,
+                cluster_id,
+                msg_type,
+                seq,
+                write_payload,
+            )
+        });
+        if !ok {
             return None;
-        };
-        let phys = self.tx.slot_phys(desc_idx);
-        let total = (VIRTIO_NET_HDR_LEN + frame_len) as u32;
-        self.tx.queue.push_desc(desc_idx, phys, total, false);
-        self.tx.dirty = true;
+        }
         self.tx_seq = seq;
         self.tx_frames = self.tx_frames.saturating_add(1);
         Some(seq)
     }
 
-    /// Ring the TX virtqueue doorbell for all frames queued via [`Self::send_with_queued`] or [`Self::send_queued`].
+    /// Ring the TX doorbell for all frames queued via [`Self::send_with_queued`] or [`Self::send_queued`].
     #[inline]
     pub fn flush_tx(&mut self) {
-        self.tx.flush_notify();
+        self.dev.flush_tx();
     }
 
     /// Queue one `chaOS` raw L2 fabric frame (`0x88B5`) to `dst_mac` without ringing the TX doorbell.
@@ -408,27 +537,14 @@ impl L2Fabric {
         if payload.len() > max_payload {
             return None;
         }
-        let desc_idx = self.tx.pop_free()?;
         let seq = self.tx_seq.wrapping_add(1);
         let mac = self.mac;
-        let frame_len = {
-            let slot = self.tx.slot_slice_mut(desc_idx);
-            if slot.len() < VIRTIO_NET_HDR_LEN + MIN_FRAME_LEN {
-                None
-            } else {
-                slot[..VIRTIO_NET_HDR_LEN].fill(0);
-                let dst = &mut slot[VIRTIO_NET_HDR_LEN..];
-                encode_fabric_frame(dst, dst_mac, mac, cluster_id, msg_type, seq, payload)
-            }
-        };
-        let Some(frame_len) = frame_len else {
-            self.tx.push_free(desc_idx);
+        let ok = self.dev.tx_enqueue_with(|dst| {
+            encode_fabric_frame(dst, dst_mac, mac, cluster_id, msg_type, seq, payload)
+        });
+        if !ok {
             return None;
-        };
-        let phys = self.tx.slot_phys(desc_idx);
-        let total = (VIRTIO_NET_HDR_LEN + frame_len) as u32;
-        self.tx.queue.push_desc(desc_idx, phys, total, false);
-        self.tx.dirty = true;
+        }
         self.tx_seq = seq;
         self.tx_frames = self.tx_frames.saturating_add(1);
         Some(seq)
@@ -466,40 +582,31 @@ impl L2Fabric {
         self.send(BROADCAST_MAC, cluster_id, msg_type, payload)
     }
 
-    /// Poll RX virtqueue and invoke `on_frame` for every valid `0x88B5` fabric frame addressed
-    /// to our unicast MAC or broadcast. Frames sent by our own MAC (loopback), addressed to other
-    /// stations, or failing CRC32 are ignored/dropped automatically.
+    /// Poll RX rings and invoke `on_frame` for every valid `0x88B5` fabric frame addressed
+    /// to our unicast MAC or broadcast.
     pub fn poll_recv<F>(&mut self, mut on_frame: F) -> usize
     where
         F: FnMut(FabricFrame<'_>),
     {
-        self.tx.reclaim();
+        let mac = self.mac;
         let mut delivered = 0usize;
-        let mut recycled = 0usize;
-        while let Some((rx_idx, used_len)) = self.rx.queue.poll_used() {
-            let frame_len = (used_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN);
-            let max_frame = self.rx.slot_size.saturating_sub(VIRTIO_NET_HDR_LEN);
-            let end = VIRTIO_NET_HDR_LEN + frame_len.min(max_frame);
-            {
-                let raw = &self.rx.slot_slice(rx_idx)[VIRTIO_NET_HDR_LEN..end];
-                if let Some(frame) = decode_fabric_frame(raw) {
-                    if frame.src_mac != self.mac
-                        && (frame.dst_mac == self.mac || frame.dst_mac == BROADCAST_MAC)
-                    {
-                        self.rx_frames = self.rx_frames.saturating_add(1);
-                        delivered += 1;
-                        on_frame(frame);
-                    }
-                } else {
-                    self.rx_dropped = self.rx_dropped.saturating_add(1);
+        let mut rx_ok = 0u64;
+        let mut rx_drop = 0u64;
+        self.dev.poll_rx_frames(|raw| {
+            if let Some(frame) = decode_fabric_frame(raw) {
+                if frame.src_mac != mac
+                    && (frame.dst_mac == mac || frame.dst_mac == BROADCAST_MAC)
+                {
+                    rx_ok = rx_ok.saturating_add(1);
+                    delivered += 1;
+                    on_frame(frame);
                 }
+            } else {
+                rx_drop = rx_drop.saturating_add(1);
             }
-            self.rx.recycle_no_notify(rx_idx);
-            recycled += 1;
-        }
-        if recycled > 0 {
-            self.rx.notify();
-        }
+        });
+        self.rx_frames = self.rx_frames.saturating_add(rx_ok);
+        self.rx_dropped = self.rx_dropped.saturating_add(rx_drop);
         delivered
     }
 }
@@ -511,17 +618,13 @@ pub fn init_l2_fabric(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> Op
     let ip_mtu = rings.ip_mtu;
     let rx_irq = rings.rx_irq;
 
-    let fabric = L2Fabric {
+    let fabric = L2Fabric::from_device(VirtioL2Device {
         pci,
         mac,
         ip_mtu,
         rx: rings.rx,
         tx: rings.tx,
-        tx_seq: 0,
-        tx_frames: 0,
-        rx_frames: 0,
-        rx_dropped: 0,
-    };
+    });
 
     crate::kprintln!(
         "[l2]   virtio-net {:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} ethertype={:#06x} max_payload={}B msix={} (raw L2 fabric ready)",
@@ -650,7 +753,7 @@ mod tests {
         free_stack[0] = 0;
         free_stack[1] = 1;
 
-        let mut fabric = L2Fabric {
+        let mut fabric = L2Fabric::from_device(VirtioL2Device {
             pci: PciDevice {
                 addr: PciAddr {
                     bus: 0,
@@ -684,15 +787,11 @@ mod tests {
                 defer_notify: false,
                 dirty: false,
             },
-            tx_seq: 0,
-            tx_frames: 0,
-            rx_frames: 0,
-            rx_dropped: 0,
-        };
+        });
 
         // Queue two frames without flushing: ring becomes full, dirty is set, doorbell not yet rung.
         assert_eq!(fabric.send_queued(BROADCAST_MAC, 1, 1, b"frame-1"), Some(1));
-        assert!(fabric.tx.dirty);
+        assert!(fabric.dev.tx.dirty);
         assert_eq!(
             fabric.send_with_queued(BROADCAST_MAC, 1, 2, |buf| {
                 buf[..7].copy_from_slice(b"frame-2");
@@ -700,14 +799,14 @@ mod tests {
             }),
             Some(2)
         );
-        assert!(fabric.tx.dirty);
+        assert!(fabric.dev.tx.dirty);
         assert_eq!(unsafe { core::ptr::read_volatile(&tx_notify) }, 0xFFFF);
 
         // Third queued frame hits free_count == 0; pop_free must ring the TX doorbell
         // because dirty == true, clearing dirty so the NIC can reclaim slots.
         assert_eq!(fabric.send_queued(BROADCAST_MAC, 1, 3, b"frame-3"), None);
         assert_eq!(unsafe { core::ptr::read_volatile(&tx_notify) }, 1);
-        assert!(!fabric.tx.dirty);
+        assert!(!fabric.dev.tx.dirty);
 
         // Subsequent flush_tx is a no-op once dirty is cleared.
         unsafe { core::ptr::write_volatile(&mut tx_notify, 0xFFFF) };

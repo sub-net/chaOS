@@ -19,12 +19,16 @@ time = []
 rng = []
 # Direct x86_64 PVH ELF boot (`-kernel chaos.elf`, skips OVMF, 1 GiB huge-page identity map)
 pvh = []
+# Devicetree (FDT/DTB) hardware discovery for bare-metal AArch64 (`-kernel Image`)
+fdt = []
 # Ring-0 x86_64 GDT, TSS (IST1 #DF stack), and #PF/#GP/#UD/#DF COM1 fault handler
 idt = []
 # ACPI NFIT persistent-memory (NVDIMM) SPA discovery with mapped &'static [u8] aperture
 nvdimm = ["acpi"]
-# ACPI MADT multi-core (Local APIC / x2APIC / I/O APIC) topology discovery
-smp = ["acpi"]
+# ACPI MADT (x86_64) or FDT /cpus (AArch64) multi-core topology discovery
+smp = []
+# Synopsys DWMAC 4.20a / Rockchip RK3588 GMAC Ethernet driver (smoltcp + L2 fabric)
+dwmac = ["dma"]
 # PCIe ECAM enumeration, 64-bit BAR probing, and MMIO regions
 pci = ["dep:chaos-pci"]
 # Physical DMA bump allocator harvested from UEFI conventional memory
@@ -82,3 +86,7 @@ required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "vi
 [[example]]
 name = "nfsv3_smoke"
 required-features = ["serial", "acpi", "pvh", "alloc", "time", "rng", "idt", "ipv6", "nfsv3"]
+
+[[example]]
+name = "aarch64_selftest"
+required-features = ["serial", "fdt", "alloc", "time", "rng", "idt", "dma", "ipv6", "udp"]

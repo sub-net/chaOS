@@ -10,7 +10,7 @@
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::arch;
 
 #[cfg(target_arch = "x86_64")]
@@ -218,6 +218,13 @@ pub fn init_cpu() -> RngInfo {
 
         let tsc = arch::rdtsc();
         FALLBACK_STATE.store(tsc ^ 0xA076_1D64_78BD_642F, Ordering::Release);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        SOURCE_TAG.store(RngSource::TscFallback as u8, Ordering::Release);
+        let cnt = arch::rdtsc();
+        FALLBACK_STATE.store(cnt ^ 0xA076_1D64_78BD_642F, Ordering::Release);
     }
 
     info()

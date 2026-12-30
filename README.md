@@ -1,8 +1,8 @@
 # chaOS
 
-Modular bare-metal Ring-0 Rust unikernel OS with compile-time feature selection.
+Modular bare-metal Ring-0 / EL1 Rust unikernel OS with compile-time feature selection.
 
-Each application is a separate Rust module repository. You pick the `chaOS` Cargo features your appliance needs (for example `pvh`, `alloc`, `time`, `rng`, `idt`, `nvdimm`, `smp`, `ipv6`, `ivshmem`, `gpu-gb202`, `gpu-bmg`, `virtio-pmem`), implement `chaos::Module`, and compile either a UEFI `BOOTX64.EFI` binary or a direct-boot PVH ELF (`-kernel chaos.elf`).
+Each application is a separate Rust module repository. Pick the `chaOS` Cargo features your appliance needs and implement `chaos::Module`. Compile for `x86_64` (UEFI `BOOTX64.EFI` or direct-boot PVH `-kernel chaos.elf`) or `aarch64` (bare-metal EL1 `-kernel Image`).
 
 ## Public chaOS Projects
 
@@ -23,15 +23,17 @@ Each application is a separate Rust module repository. You pick the `chaOS` Carg
 
 | Feature | Default | Subsystem |
 | :--- | :--- | :--- |
-| `serial` | yes | COM1 (`0x3F8`) 16550 UART logger (`chaos::kprintln!`) |
+| `serial` | yes | UART serial logger (`chaos::kprintln!`): x86_64 COM1 (`0x3F8`) 16550, aarch64 PL011 (DW8250 on RK3588) |
 | `acpi` | yes | ACPI RSDP, XSDT/RSDT, MCFG, NFIT, MADT, and FADT discovery |
-| `pvh` | no | Direct x86_64 PVH ELF boot (`-kernel`, target `x86_64-unknown-none`) with 1 GiB huge-page identity map (0..512 GiB, 2 MiB fallback), `-append` cmdline, and `-initrd` payload |
+| `pvh` | no | Direct `x86_64`-only PVH ELF boot (`-kernel`, `x86_64-unknown-none`) with 1 GiB huge-page identity map, `-append` cmdline, and `-initrd` payload |
+| `fdt` | no | Devicetree (FDT/DTB) hardware discovery for bare-metal `aarch64` (`-kernel Image`: memory, `/chosen/bootargs`, PSCI, PCIe, GICv3, CPUs) |
 | `alloc` | no | Opt-in Ring-0 `#[global_allocator]` (`linked_list_allocator`) over harvested RAM (`Vec`, `HashMap`, socket buffers) |
-| `time` | no | Calibrated monotonic nanosecond clock (`chaos::time::now_ns()`, CPUID `0x15` / KVM / ACPI PM timer / `0x16` / PIT) |
+| `time` | no | Calibrated monotonic nanosecond clock (`chaos::time::now_ns()`): x86_64 `RDTSC` (CPUID/KVM/ACPI PM/PIT) or aarch64 `CNTVCT_EL0` / `CNTFRQ_EL0` |
 | `rng` | no | Hardware entropy (`RDSEED`, `RDRAND`, `virtio-rng`) for TCP ISNs and keyed hash maps |
-| `idt` | no | Ring-0 x86_64 GDT, TSS (IST1 `#DF` stack), and `#PF`/`#GP`/`#UD`/`#DF` COM1 fault handler |
+| `idt` | no | Exception and IRQ handling: x86_64 GDT/TSS/IDT (`#PF`/`#GP`/`#UD`/`#DF`) or aarch64 `VBAR_EL1`, GICv3, and Generic Timer PPI |
 | `nvdimm` | no | ACPI `NFIT` SPA persistent-memory discovery with mapped `&'static [u8]` zero-copy aperture |
-| `smp` | no | ACPI `MADT` (`APIC`) Local APIC / x2APIC / I/O APIC multi-core topology discovery |
+| `smp` | no | Multi-core topology: x86_64 ACPI `MADT` (LAPIC/x2APIC/I/O APIC) or aarch64 FDT `/cpus` + PSCI `CPU_ON` |
+| `dwmac` | no | Synopsys DWMAC 4.20a / Rockchip RK3588 GMAC Ethernet driver (Clause-22 MDIO, `smoltcp` + `l2-fabric`) |
 | `pci` | no | Recursive PCIe ECAM bridge enumeration, 64-bit BAR prober, and MMIO regions |
 | `dma` | no | Physical DMA bump allocator harvested from RAM and Radix-3 page tables |
 | `esp-fs` | no | Generic pre-`ExitBootServices()` UEFI ESP file staging |
@@ -88,12 +90,37 @@ RUSTFLAGS="-C link-arg=-Tcrates/chaos/pvh.ld -C relocation-model=static -C llvm-
 
 On Proxmox VE, keep `bios: seabios`, `machine: q35`, `vga: none`, `cpu: host,flags=+invtsc`, and launch via `args: -kernel /path/to/chaos.elf -initrd /path/to/payload.bin -append "..."`.
 
+## AArch64 Direct Boot (QEMU virt & Bare-Metal EL1)
+
+Enable `fdt` and build for `aarch64-unknown-none` to emit a bare-metal ARM64 `Image`.
+
+- **Boot path:** Drops from EL2 to EL1, enables FP/NEON (`CPACR_EL1`), installs 4-level identity MMU tables, and parses the DTB in `x0`.
+- **QEMU `virt` (`crates/chaos/aarch64-virt.ld`):** Links at `0x4020_0000` with PL011 UART, GICv3, GPEX PCIe VirtIO, and PSCI `SYSTEM_OFF`.
+- **Rockchip RK3588 (`crates/chaos/aarch64-rk3588.ld`):** Links at `0x0040_0000` for U-Boot `booti`, auto-selecting DW8250 UART from `/chosen/stdout-path`, GICv3, and `dwmac`.
+
+```bash
+rustup target add aarch64-unknown-none
+# QEMU virt (PL011, GICv3, SMP, VirtIO-net/rng)
+RUSTFLAGS="-C link-arg=-Tcrates/chaos/aarch64-virt.ld -C relocation-model=static" \
+  cargo build --release -p chaos --example aarch64_selftest \
+    --target aarch64-unknown-none --no-default-features \
+    --features "serial,fdt,alloc,time,rng,idt,smp,pci,dma,ipv6,udp"
+llvm-objcopy -O binary target/aarch64-unknown-none/release/examples/aarch64_selftest chaos-virt.bin
+# Rockchip RK3588 (U-Boot booti, DW8250, GICv3, DWMAC GMAC)
+RUSTFLAGS="-C link-arg=-Tcrates/chaos/aarch64-rk3588.ld -C relocation-model=static" \
+  cargo build --release -p chaos --example aarch64_selftest \
+    --target aarch64-unknown-none --no-default-features \
+    --features "serial,fdt,alloc,time,rng,idt,smp,dma,ipv6,udp,dwmac"
+llvm-objcopy -O binary target/aarch64-unknown-none/release/examples/aarch64_selftest chaos-rk3588.bin
+```
+
 ## Workspace Crates
 
-- `crates/chaos` — core UEFI + PVH Ring-0 runtime, `Module` trait, `BootContext`, heap/time/rng/IDT/NFIT/MADT/VirtIO-net (`smoltcp`)/VirtIO-pmem subsystems, `l2/` raw fabric (`mod.rs`, `crc32_simd.rs`), and `entry!` macro.
+- `crates/chaos` — multi-arch `arch::{x86_64, aarch64}` UEFI, PVH, and AArch64 EL1 runtime, `Module` trait, `BootContext`, `fdt`, `gicv3`, `dwmac`, heap/time/rng/IDT/VBAR/NFIT/MADT/VirtIO-net (`smoltcp`)/VirtIO-pmem subsystems, `l2/` raw fabric, and `entry!` macro.
+- `crates/chaos-crc32` — `no_std` IEEE 802.3 CRC32 (x86_64 PCLMULQDQ/AVX-512, AArch64 `FEAT_CRC32`, slice-by-8 fallback) and CRC-32/MPEG-2 (`crc32_mpeg2_words`).
 - `crates/chaos-ipc` — `no_std` lock-free SPSC shared-memory protocol shared with host tools.
-- `crates/chaos-pci` — `no_std` recursive PCIe ECAM bridge scanner, 64-bit BAR prober, and volatile MMIO wrapper.
-- `crates/chaos-dma` — `no_std` physical DMA allocator and Radix-3 page-table builder (`lib.rs`, `simd_x86_64.rs`).
+- `crates/chaos-pci` — `no_std` recursive PCIe ECAM bridge scanner, 64-bit BAR prober, firmware-less BAR assignment (`assign_unmapped_bars`), and volatile MMIO wrapper.
+- `crates/chaos-dma` — `no_std` physical DMA allocator, Radix-3 page-table builder (`simd_x86_64.rs`, NEON `simd_aarch64.rs`), and AArch64 cache maintenance.
 - `crates/chaos-drv-nvgsp` — shared clean-room MIT NVIDIA GSP-RM core (`msgq`, `gsp_session`, `sequencer`, `rm_client`, `telemetry`, `vram`, `gpu`) used by both `chaos-drv-gb202` and `chaos-drv-ga102`.
 - `crates/chaos-drv-gb202` — clean-room MIT NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
 - `crates/chaos-drv-ga102` — clean-room MIT NVIDIA Ampere GA102 driver (no proprietary firmware committed).
@@ -107,9 +134,12 @@ cargo test --workspace --all-features
 cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,alloc,time,rng,idt,nvdimm,smp,virtio-pmem,ipv6"
 cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,pci,dma,esp-fs,ivshmem,gpu-gb202"
 cargo check -p chaos --target x86_64-unknown-uefi --no-default-features --features "serial,acpi,pci,dma,esp-fs,ivshmem,gpu-ga102"
+cargo check -p chaos --target aarch64-unknown-none --no-default-features --features "serial,fdt,alloc,time,rng,idt,smp,pci,dma,ipv6,udp"
+cargo check -p chaos --target aarch64-unknown-none --no-default-features --features "serial,fdt,alloc,time,rng,idt,smp,dma,ipv6,udp,dwmac"
 ./scripts/qemu-proof.sh
 ./scripts/qemu-blobd-proof.sh
 ./scripts/qemu-pvh-proof.sh
+./scripts/qemu-aarch64-selftest.sh
 ```
 
 > **Contributing:** Development happens on [git.exil.es](https://git.exil.es) (GitHub is a mirror). If you want to contribute to this project, email **florian.berthold@sub-net.at** to request a `git.exil.es` account.

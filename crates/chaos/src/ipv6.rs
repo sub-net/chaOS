@@ -193,14 +193,93 @@ impl Device for VirtioNetDriver {
     }
 }
 
-/// Complete IPv6-first `smoltcp` network stack bound to a `virtio-net-pci` device.
-pub struct NetStack {
-    driver: VirtioNetDriver,
+/// Extension trait over [`smoltcp::phy::Device`] for polling bare-metal NIC drivers
+/// (`VirtioNetDriver`, `dwmac::DwmacDriver`, etc.).
+pub trait PollNetDevice: Device {
+    /// Return `true` when at least one completed RX frame is waiting.
+    fn has_rx_ready(&self) -> bool;
+
+    /// Return `true` when the RX path is wired to an interrupt wakeup vector.
+    fn rx_irq_capable(&self) -> bool {
+        false
+    }
+
+    /// Enable (`true`) or suppress (`false`) RX interrupt wakeups if supported.
+    fn set_rx_irq(&mut self, _enable: bool) {}
+
+    /// Reclaim completed TX descriptors before polling `smoltcp`.
+    fn reclaim_tx(&mut self) {}
+
+    /// Enable or disable doorbell batching across a `smoltcp` poll burst.
+    fn set_deferred_notify(&mut self, _defer: bool) {}
+
+    /// Flush any deferred RX/TX doorbells queued during a `smoltcp` poll burst.
+    fn flush_doorbells(&mut self) {}
+}
+
+impl PollNetDevice for VirtioNetDriver {
+    #[inline]
+    fn has_rx_ready(&self) -> bool {
+        VirtioNetDriver::has_rx_ready(self)
+    }
+
+    #[inline]
+    fn rx_irq_capable(&self) -> bool {
+        VirtioNetDriver::rx_irq_capable(self)
+    }
+
+    #[inline]
+    fn set_rx_irq(&mut self, enable: bool) {
+        VirtioNetDriver::set_rx_irq(self, enable);
+    }
+
+    #[inline]
+    fn reclaim_tx(&mut self) {
+        self.tx.reclaim();
+    }
+
+    #[inline]
+    fn set_deferred_notify(&mut self, defer: bool) {
+        VirtioNetDriver::set_deferred_notify(self, defer);
+    }
+
+    #[inline]
+    fn flush_doorbells(&mut self) {
+        VirtioNetDriver::flush_doorbells(self);
+    }
+}
+
+/// Complete IPv6-first `smoltcp` network stack bound to any [`PollNetDevice`]
+/// (defaults to `VirtioNetDriver`; also supports `dwmac::DwmacDriver`).
+pub struct NetStack<D: Device = VirtioNetDriver> {
+    driver: D,
     iface: Interface,
+    mac: [u8; 6],
+    ip_mtu: usize,
     link_local: Ipv6Address,
 }
 
-impl NetStack {
+impl<D: Device> NetStack<D> {
+    /// Construct a `NetStack` over any [`smoltcp::phy::Device`] with an EUI-64 link-local IPv6 address.
+    pub fn from_device(mut driver: D, mac: [u8; 6], ip_mtu: usize) -> Self {
+        let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        cfg.random_seed = crate::rng::next_u64();
+        let mut iface = Interface::new(cfg, &mut driver, Self::now());
+
+        let link_local = eui64_link_local(mac);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(link_local, 64)));
+        });
+
+        Self {
+            driver,
+            iface,
+            mac,
+            ip_mtu,
+            link_local,
+        }
+    }
+
     /// Return the current monotonic `smoltcp` timestamp derived from `chaos::time::now_ns()`.
     #[inline]
     pub fn now() -> Instant {
@@ -208,12 +287,12 @@ impl NetStack {
     }
 
     pub fn mac(&self) -> [u8; 6] {
-        self.driver.mac
+        self.mac
     }
 
     /// Negotiated IP MTU in bytes (e.g. `1500` standard or `9000` jumbo frames).
     pub fn ip_mtu(&self) -> usize {
-        self.driver.ip_mtu
+        self.ip_mtu
     }
 
     pub fn link_local_ipv6(&self) -> Ipv6Address {
@@ -235,43 +314,12 @@ impl NetStack {
         let _ = self.iface.routes_mut().add_default_ipv6_route(gateway);
     }
 
-    /// Return `true` when at least one completed RX frame is waiting in the virtqueue.
-    #[inline]
-    pub fn has_rx_ready(&self) -> bool {
-        self.driver.has_rx_ready()
-    }
-
-    /// Return `true` when the RX virtqueue is wired to a PCI MSI-X wakeup vector.
-    #[inline]
-    pub fn rx_irq_capable(&self) -> bool {
-        self.driver.rx_irq_capable()
-    }
-
-    /// Enable (`true`) or suppress (`false`) RX virtqueue MSI-X wakeups.
-    #[inline]
-    pub fn set_rx_irq(&mut self, enable: bool) {
-        self.driver.set_rx_irq(enable);
-    }
-
     /// Return microseconds until the next `smoltcp` protocol timer fires, or `None` if idle.
     #[inline]
     pub fn poll_delay_us(&mut self, sockets: &SocketSet<'_>) -> Option<u64> {
         self.iface
             .poll_delay(Self::now(), sockets)
             .map(|d| d.total_micros())
-    }
-
-    /// Poll RX/TX virtqueues and advance all TCP/UDP/ICMPv6/NDP timers in `sockets`.
-    ///
-    /// Batches VirtIO RX/TX doorbells across the entire `smoltcp` poll burst so
-    /// multi-packet exchanges trigger at most one RX + one TX VMEXIT.
-    pub fn poll(&mut self, sockets: &mut SocketSet<'_>) -> PollResult {
-        self.driver.tx.reclaim();
-        self.driver.set_deferred_notify(true);
-        let res = self.iface.poll(Self::now(), &mut self.driver, sockets);
-        self.driver.flush_doorbells();
-        self.driver.set_deferred_notify(false);
-        res
     }
 
     pub fn interface(&self) -> &Interface {
@@ -282,8 +330,40 @@ impl NetStack {
         &mut self.iface
     }
 
-    pub fn driver_mut(&mut self) -> &mut VirtioNetDriver {
+    pub fn driver_mut(&mut self) -> &mut D {
         &mut self.driver
+    }
+}
+
+impl<D: PollNetDevice> NetStack<D> {
+    /// Return `true` when at least one completed RX frame is waiting.
+    #[inline]
+    pub fn has_rx_ready(&self) -> bool {
+        self.driver.has_rx_ready()
+    }
+
+    /// Return `true` when the RX path is wired to an interrupt wakeup vector.
+    #[inline]
+    pub fn rx_irq_capable(&self) -> bool {
+        self.driver.rx_irq_capable()
+    }
+
+    /// Enable (`true`) or suppress (`false`) RX interrupt wakeups.
+    #[inline]
+    pub fn set_rx_irq(&mut self, enable: bool) {
+        self.driver.set_rx_irq(enable);
+    }
+
+    /// Poll RX/TX rings and advance all TCP/UDP/ICMPv6/NDP timers in `sockets`.
+    ///
+    /// Batches doorbells across the entire `smoltcp` poll burst when supported.
+    pub fn poll(&mut self, sockets: &mut SocketSet<'_>) -> PollResult {
+        self.driver.reclaim_tx();
+        self.driver.set_deferred_notify(true);
+        let res = self.iface.poll(Self::now(), &mut self.driver, sockets);
+        self.driver.flush_doorbells();
+        self.driver.set_deferred_notify(false);
+        res
     }
 }
 
@@ -306,7 +386,7 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
     let rx_slots = rings.rx.slots;
     let tx_slots = rings.tx.free_count as u16;
 
-    let mut driver = VirtioNetDriver {
+    let driver = VirtioNetDriver {
         pci,
         mac,
         ip_mtu,
@@ -314,14 +394,8 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         tx: rings.tx,
     };
 
-    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    cfg.random_seed = crate::rng::next_u64();
-    let mut iface = Interface::new(cfg, &mut driver, NetStack::now());
-
-    let link_local = eui64_link_local(mac);
-    iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(link_local, 64)));
-    });
+    let stack = NetStack::from_device(driver, mac, ip_mtu);
+    let link_local = stack.link_local_ipv6();
 
     crate::kprintln!(
         "[ipv6] virtio-net {:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} slot={}B ll={} rx={} tx={} msix={} (smoltcp ready)",
@@ -342,11 +416,7 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         if rx_irq { "on" } else { "off" },
     );
 
-    Some(NetStack {
-        driver,
-        iface,
-        link_local,
-    })
+    Some(stack)
 }
 
 #[cfg(test)]

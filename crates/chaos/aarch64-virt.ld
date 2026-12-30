@@ -1,0 +1,67 @@
+/* Linker script for chaOS bare-metal AArch64 on QEMU `virt` (`-kernel Image`). */
+ENTRY(_start)
+
+PROVIDE(__chaos_ram_base = 0x40000000);
+PROVIDE(__chaos_text_offset = 0x00200000);
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(5); /* R+X */
+    rodata PT_LOAD FLAGS(4); /* R   */
+    data   PT_LOAD FLAGS(6); /* R+W */
+}
+
+SECTIONS
+{
+    /* QEMU `virt` RAM starts at 0x4000_0000; +2 MiB leaves [0x4000_0000, 0x4020_0000)
+       free for QEMU's FDT and matches ARM64 Image header `text_offset = 0x0020_0000`. */
+    . = 0x40200000;
+
+    .text : ALIGN(4096) {
+        KEEP(*(.text.boot))
+        . = ALIGN(2048);
+        KEEP(*(.text.vectors))
+        *(.text .text.*)
+    } :text
+
+    .rodata : ALIGN(4096) {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    .data : ALIGN(4096) {
+        *(.data .data.*)
+    } :data
+
+    /* 256 KiB boot stack sits BELOW boot page tables (stack grows down) so deep
+       debug frames can never corrupt TTBR0_EL1. Both sit outside .bss so .bss
+       zeroing never clears the live stack or page tables. */
+    .aarch64_boot (NOLOAD) : ALIGN(4096) {
+        __chaos_boot_stack_bottom = .;
+        . += 262144;
+        . = ALIGN(16);
+        __chaos_boot_stack_top = .;
+        . = ALIGN(4096);
+        __chaos_boot_l0 = .;
+        . += 4096;
+        __chaos_boot_l1_lo = .;
+        . += 4096;
+        __chaos_boot_l2_hi = .;
+        . += 4096;
+    } :data
+
+    .bss (NOLOAD) : ALIGN(4096) {
+        __chaos_bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(4096);
+        __chaos_bss_end = .;
+    } :data
+
+    __chaos_kernel_end = ALIGN(4096);
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.comment*)
+        *(.note.gnu*)
+    }
+}

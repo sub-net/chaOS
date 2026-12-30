@@ -6,7 +6,9 @@ use core::sync::atomic::{Ordering, fence};
 
 use chaos_pci::{Ecam, MmioRegion, PciAddr, PciBar};
 
+#[cfg(all(feature = "idt", target_arch = "x86_64"))]
 const PCI_COMMAND_OFFSET: u16 = 0x04;
+#[cfg(all(feature = "idt", target_arch = "x86_64"))]
 const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const PCI_STATUS_OFFSET: u16 = 0x06;
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
@@ -23,6 +25,7 @@ const COMMON_DEV_FEAT_SEL: usize = 0x00;
 const COMMON_DEV_FEAT: usize = 0x04;
 const COMMON_DRV_FEAT_SEL: usize = 0x08;
 const COMMON_DRV_FEAT: usize = 0x0C;
+#[cfg(all(feature = "idt", target_arch = "x86_64"))]
 const COMMON_MSIX_CONFIG: usize = 0x10;
 const COMMON_STATUS: usize = 0x14;
 const COMMON_Q_SELECT: usize = 0x16;
@@ -57,6 +60,7 @@ pub struct VirtioPciTransport {
     pub notify_len: usize,
     pub notify_off_multiplier: u32,
     pub device_cfg: Option<MmioRegion>,
+    #[allow(dead_code)]
     msix_cap: Option<(u16, usize)>,
     msix_enabled: bool,
 }
@@ -192,7 +196,7 @@ impl VirtioPciTransport {
     /// Must be called *after* [`Self::negotiate_features`] (which resets the VirtIO device)
     /// and *before* [`Self::setup_queue_with_msix`].
     pub fn enable_msix(&mut self, ecam: &Ecam, addr: PciAddr) -> bool {
-        #[cfg(feature = "idt")]
+        #[cfg(all(feature = "idt", target_arch = "x86_64"))]
         {
             let Some(apic_id) = crate::idt::lapic_id() else {
                 return false;
@@ -232,7 +236,7 @@ impl VirtioPciTransport {
             self.msix_enabled = true;
             true
         }
-        #[cfg(not(feature = "idt"))]
+        #[cfg(not(all(feature = "idt", target_arch = "x86_64")))]
         {
             let _ = (ecam, addr);
             false
@@ -489,6 +493,12 @@ impl SplitVirtqueue {
     #[inline]
     pub fn notify(&self) {
         fence(Ordering::SeqCst);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            // Ensure Normal-memory descriptor/avail writes reach Outer-Shareable PCIe
+            // bus masters before the Device-nGnRnE MMIO doorbell store is observed.
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
         unsafe {
             core::ptr::write_volatile(self.notify_addr as *mut u16, self.queue_idx);
         }
@@ -511,6 +521,10 @@ impl SplitVirtqueue {
                 return None;
             }
             fence(Ordering::Acquire);
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("dmb oshld", options(nostack, preserves_flags));
+            }
             let slot = (self.last_used_idx & self.mask) as usize;
             let elem = unsafe {
                 let ring_ptr = self.used_ptr.add(4) as *const VirtqUsedElem;

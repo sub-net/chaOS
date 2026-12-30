@@ -5,6 +5,8 @@
 //! Operates on identity-mapped conventional physical RAM handed off from the
 //! UEFI memory map after `ExitBootServices()`.
 
+#[cfg(target_arch = "aarch64")]
+mod simd_aarch64;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86_64;
 
@@ -90,8 +92,113 @@ impl DmaBuf {
         }
         Some(unsafe { &mut *(self.ptr as *mut T) })
     }
+
+    /// Clean CPU data cache lines covering this DMA buffer to the Point of
+    /// Coherency (`dc cvac` + `dsb sy`) before handing ownership to a DMA device.
+    ///
+    /// No-op on cache-coherent x86_64 platforms.
+    #[inline]
+    pub fn clean_for_device(&self) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            dcache_clean_range(self.ptr as usize, self.len);
+        }
+    }
+
+    /// Clean and invalidate CPU data cache lines covering this DMA buffer
+    /// (`dc civac` + `dsb sy`) after a DMA device finishes writing to it and
+    /// before the CPU reads the updated bytes.
+    ///
+    /// Uses `dc civac` (rather than `dc ivac`) so unaligned buffer boundaries
+    /// never discard adjacent dirty CPU data. No-op on cache-coherent x86_64.
+    #[inline]
+    pub fn invalidate_for_cpu(&self) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            dcache_clean_invalidate_range(self.ptr as usize, self.len);
+        }
+    }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dcache_line_size() -> usize {
+    let ctr: u64;
+    unsafe {
+        core::arch::asm!(
+            "mrs {ctr}, ctr_el0",
+            ctr = out(reg) ctr,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let shift = ((ctr >> 16) & 0xF) as u32;
+    (4usize << shift).max(16)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dcache_clean_range(start: usize, len: usize) {
+    if len == 0 {
+        unsafe {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+        return;
+    }
+    let line = dcache_line_size();
+    let end = start.saturating_add(len);
+    let mut addr = start & !(line - 1);
+    while addr < end {
+        unsafe {
+            core::arch::asm!(
+                "dc cvac, {addr}",
+                addr = in(reg) addr,
+                options(nostack, preserves_flags),
+            );
+        }
+        addr = match addr.checked_add(line) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dcache_clean_invalidate_range(start: usize, len: usize) {
+    if len == 0 {
+        unsafe {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+        return;
+    }
+    let line = dcache_line_size();
+    let end = start.saturating_add(len);
+    let mut addr = start & !(line - 1);
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    while addr < end {
+        unsafe {
+            core::arch::asm!(
+                "dc civac, {addr}",
+                addr = in(reg) addr,
+                options(nostack, preserves_flags),
+            );
+        }
+        addr = match addr.checked_add(line) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 unsafe fn fill_radix3_level_scalar(
     ptr: *mut u64,
@@ -114,6 +221,7 @@ unsafe fn fill_radix3_level_scalar(
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(never)]
 pub(crate) unsafe fn fill_radix3_scalar(
     root_ptr: *mut u8,
@@ -149,7 +257,11 @@ unsafe fn fast_zero_bytes(ptr: *mut u8, len: usize) {
     unsafe {
         simd_x86_64::fast_zero_bytes(ptr, len);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        simd_aarch64::fast_zero_bytes(ptr, len);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe {
         core::ptr::write_bytes(ptr, 0, len);
     }
@@ -161,7 +273,11 @@ unsafe fn fast_copy_bytes(dst: *mut u8, src: *const u8, len: usize) {
     unsafe {
         simd_x86_64::fast_copy_bytes(dst, src, len);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        simd_aarch64::fast_copy_bytes(dst, src, len);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe {
         core::ptr::copy_nonoverlapping(src, dst, len);
     }
@@ -295,7 +411,11 @@ impl DmaAllocator {
         unsafe {
             simd_x86_64::fast_fill_radix3(all_buf.ptr, l1_count, l2_count, page_count, data_phys);
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            simd_aarch64::fast_fill_radix3(all_buf.ptr, l1_count, l2_count, page_count, data_phys);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         unsafe {
             fill_radix3_scalar(all_buf.ptr, l1_count, l2_count, page_count, data_phys);
         }
@@ -323,6 +443,8 @@ mod tests {
 
         let data = dma.alloc_zeroed(3 * PAGE_SIZE + 17, PAGE_SIZE).unwrap();
         assert_eq!(data.phys % PAGE_SIZE as u64, 0);
+        data.clean_for_device();
+        data.invalidate_for_cpu();
 
         let root_phys = dma.build_radix3(data.phys, data.len).unwrap();
         let root =

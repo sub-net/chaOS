@@ -233,12 +233,224 @@ pub unsafe fn ensure_identity_mapped_mmio(phys_base: u64, len: u64) -> bool {
     unsafe { ensure_identity_mapped_with_flags(phys_base, len, PTE_PWT | PTE_PCD) }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn ensure_identity_mapped(_base: u64, len: u64) -> bool {
     len > 0
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn ensure_identity_mapped_mmio(_phys_base: u64, len: u64) -> bool {
     len > 0
+}
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64_mmu {
+    use core::arch::asm;
+    use core::sync::atomic::{AtomicUsize, Ordering, fence};
+
+    const PAGE_SIZE: usize = 4096;
+    const PAGE_4K: u64 = 4096;
+    const PAGE_2M: u64 = 2 * 1024 * 1024;
+    const PAGE_1G: u64 = 1024 * 1024 * 1024;
+
+    const DESC_VALID: u64 = 1 << 0;
+    const DESC_TABLE: u64 = 1 << 1; // Table at L0/L1/L2, or 4 KiB Page at L3
+    const DESC_AF: u64 = 1 << 10;
+    const DESC_SH_OSH: u64 = 0b10 << 8;
+    const DESC_SH_ISH: u64 = 0b11 << 8;
+    const DESC_PXN: u64 = 1 << 53;
+    const DESC_UXN: u64 = 1 << 54;
+
+    // MAIR_EL1 indices configured in arch/aarch64.rs:
+    //   Attr0 = 0xFF (Normal WB-WA)
+    //   Attr1 = 0x00 (Device-nGnRnE)
+    //   Attr2 = 0x44 (Normal Non-Cacheable)
+    const ATTR_NORMAL_WB: u64 = DESC_SH_ISH | DESC_AF | DESC_UXN;
+    const ATTR_DEVICE_NGNRNE: u64 = (1 << 2) | DESC_AF | DESC_PXN | DESC_UXN;
+    const ATTR_NORMAL_NC: u64 = (2 << 2) | DESC_SH_OSH | DESC_AF | DESC_PXN | DESC_UXN;
+
+    const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+    const MAX_VA_48BIT: u64 = 1u64 << 48;
+    const PT_POOL_PAGES: usize = 64;
+
+    #[repr(C, align(4096))]
+    struct PtPool([[u64; 512]; PT_POOL_PAGES]);
+
+    static mut PT_POOL: PtPool = PtPool([[0; 512]; PT_POOL_PAGES]);
+    static PT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn alloc_pt_page() -> Option<u64> {
+        let mut cur = PT_NEXT.load(Ordering::Acquire);
+        let idx = loop {
+            if cur >= PT_POOL_PAGES {
+                return None;
+            }
+            match PT_NEXT.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(idx) => break idx,
+                Err(observed) => cur = observed,
+            }
+        };
+        let ptr = unsafe { core::ptr::addr_of_mut!(PT_POOL.0[idx]) as *mut u8 };
+        unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE) };
+        fence(Ordering::Release);
+        Some(ptr as u64)
+    }
+
+    unsafe fn ensure_mapped_with_attr(base: u64, len: u64, leaf_attr: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(len) else {
+            return false;
+        };
+        if end > MAX_VA_48BIT {
+            return false;
+        }
+
+        let ttbr0 = crate::arch::ttbr0_el1();
+        let l0 = (ttbr0 & ADDR_MASK) as *mut u64;
+        if l0.is_null() {
+            return false;
+        }
+
+        let mut modified = false;
+        let mut ok = true;
+
+        let mut addr = base & !(PAGE_2M - 1);
+        while addr < end {
+            let l0_idx = ((addr >> 39) & 0x1FF) as usize;
+            let l1_idx = ((addr >> 30) & 0x1FF) as usize;
+            let l2_idx = ((addr >> 21) & 0x1FF) as usize;
+
+            unsafe {
+                let l0e = core::ptr::read_volatile(l0.add(l0_idx));
+                let l1_phys = if (l0e & DESC_VALID) == 0 {
+                    let Some(new_l1) = alloc_pt_page() else {
+                        ok = false;
+                        break;
+                    };
+                    core::ptr::write_volatile(l0.add(l0_idx), new_l1 | DESC_VALID | DESC_TABLE);
+                    modified = true;
+                    new_l1
+                } else {
+                    l0e & ADDR_MASK
+                };
+
+                let l1 = l1_phys as *mut u64;
+                let l1e = core::ptr::read_volatile(l1.add(l1_idx));
+                if (l1e & DESC_VALID) != 0 && (l1e & DESC_TABLE) == 0 {
+                    // Already mapped as a 1 GiB block.
+                    addr = (addr & !(PAGE_1G - 1)).saturating_add(PAGE_1G);
+                    continue;
+                }
+                if (l1e & DESC_VALID) == 0
+                    && addr >= base
+                    && (addr & (PAGE_1G - 1)) == 0
+                    && end.saturating_sub(addr) >= PAGE_1G
+                {
+                    core::ptr::write_volatile(l1.add(l1_idx), addr | leaf_attr | DESC_VALID);
+                    modified = true;
+                    addr = addr.saturating_add(PAGE_1G);
+                    continue;
+                }
+
+                let l2_phys = if (l1e & DESC_VALID) == 0 {
+                    let Some(new_l2) = alloc_pt_page() else {
+                        ok = false;
+                        break;
+                    };
+                    core::ptr::write_volatile(l1.add(l1_idx), new_l2 | DESC_VALID | DESC_TABLE);
+                    modified = true;
+                    new_l2
+                } else {
+                    l1e & ADDR_MASK
+                };
+
+                let l2 = l2_phys as *mut u64;
+                let l2e = core::ptr::read_volatile(l2.add(l2_idx));
+                if (l2e & DESC_VALID) == 0 {
+                    // 2 MiB block descriptor.
+                    core::ptr::write_volatile(l2.add(l2_idx), addr | leaf_attr | DESC_VALID);
+                    modified = true;
+                } else if (l2e & DESC_TABLE) != 0 {
+                    // Existing L3 4 KiB page table: populate any unmapped 4 KiB PTEs.
+                    let l3 = (l2e & ADDR_MASK) as *mut u64;
+                    let pt_start = base.max(addr) & !(PAGE_4K - 1);
+                    let pt_end = end.min(addr.saturating_add(PAGE_2M));
+                    let mut p4k = pt_start;
+                    while p4k < pt_end {
+                        let l3_idx = ((p4k >> 12) & 0x1FF) as usize;
+                        let pte = core::ptr::read_volatile(l3.add(l3_idx));
+                        if (pte & DESC_VALID) == 0 {
+                            core::ptr::write_volatile(
+                                l3.add(l3_idx),
+                                p4k | leaf_attr | DESC_VALID | DESC_TABLE,
+                            );
+                            modified = true;
+                        }
+                        p4k = p4k.saturating_add(PAGE_4K);
+                    }
+                }
+            }
+
+            addr = addr.saturating_add(PAGE_2M);
+        }
+
+        if modified {
+            unsafe {
+                asm!(
+                    "dsb ishst",
+                    "tlbi vmalle1",
+                    "dsb ish",
+                    "isb",
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+
+        ok
+    }
+
+    pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
+        unsafe { ensure_mapped_with_attr(base, len, ATTR_NORMAL_WB) }
+    }
+
+    pub unsafe fn ensure_identity_mapped_mmio(phys_base: u64, len: u64) -> bool {
+        unsafe { ensure_mapped_with_attr(phys_base, len, ATTR_DEVICE_NGNRNE) }
+    }
+
+    #[allow(dead_code)]
+    pub unsafe fn ensure_identity_mapped_nc(phys_base: u64, len: u64) -> bool {
+        unsafe { ensure_mapped_with_attr(phys_base, len, ATTR_NORMAL_NC) }
+    }
+}
+
+/// Ensure physical address range `[base, base + len)` is identity-mapped in `TTBR0_EL1`
+/// as Normal WB-WA Inner-Shareable memory.
+///
+/// # Safety
+/// Must be called at EL1 with `TTBR0_EL1` pointing to identity-mapped 4-level page tables.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn ensure_identity_mapped(base: u64, len: u64) -> bool {
+    unsafe { aarch64_mmu::ensure_identity_mapped(base, len) }
+}
+
+/// Ensure physical MMIO aperture `[phys_base, phys_base + len)` is identity-mapped in
+/// `TTBR0_EL1` as Device-nGnRnE (`UXN | PXN`).
+///
+/// # Safety
+/// Must be called at EL1 with `TTBR0_EL1` pointing to identity-mapped 4-level page tables.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn ensure_identity_mapped_mmio(phys_base: u64, len: u64) -> bool {
+    unsafe { aarch64_mmu::ensure_identity_mapped_mmio(phys_base, len) }
+}
+
+/// Ensure physical range `[phys_base, phys_base + len)` is identity-mapped as
+/// Normal Non-Cacheable memory (`MAIR_EL1` Attr2 = `0x44`) for non-coherent ARM64 DMA.
+///
+/// # Safety
+/// Must be called at EL1 with `TTBR0_EL1` pointing to identity-mapped 4-level page tables.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn ensure_identity_mapped_nc(phys_base: u64, len: u64) -> bool {
+    unsafe { aarch64_mmu::ensure_identity_mapped_nc(phys_base, len) }
 }

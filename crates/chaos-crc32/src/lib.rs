@@ -102,7 +102,261 @@ pub fn crc32_update(initial: u32, data: &[u8]) -> u32 {
             }
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !data.is_empty() && aarch64_has_crc32() {
+            // SAFETY: Runtime check verified FEAT_CRC32 (`crc32b`/`h`/`w`/`x`).
+            return unsafe { crc32_aarch64_hw(initial, data) };
+        }
+    }
     crc32_slice8(initial, data)
+}
+
+/// Compile-time MSB-first CRC-32/MPEG-2 lookup table (polynomial `0x04C1_1DB7`, 1 KiB).
+const CRC32_MPEG2_TABLE: [u32; 256] = {
+    const POLY: u32 = 0x04C1_1DB7;
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ POLY;
+            } else {
+                crc <<= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Compute CRC-32/MPEG-2 (`poly = 0x04C1_1DB7`, `init = 0xFFFF_FFFF`, no reflect,
+/// no final XOR) over a slice of 32-bit words processed MSB-first per word.
+///
+/// Uses the AArch64 `rbit` + `crc32w` hardware fast path when `FEAT_CRC32` is
+/// available, and a portable table lookup otherwise.
+#[inline]
+pub fn crc32_mpeg2_words(words: &[u32]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !words.is_empty() && aarch64_has_crc32() {
+            // SAFETY: Runtime check verified FEAT_CRC32 (`crc32w`).
+            return unsafe { crc32_mpeg2_words_aarch64(words) };
+        }
+    }
+    crc32_mpeg2_words_portable(words)
+}
+
+/// Portable CRC-32/MPEG-2 over 32-bit words processed MSB-first.
+#[inline]
+pub fn crc32_mpeg2_words_portable(words: &[u32]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &w in words {
+        for b in w.to_be_bytes() {
+            let idx = (((crc >> 24) as u8) ^ b) as usize;
+            crc = (crc << 8) ^ CRC32_MPEG2_TABLE[idx];
+        }
+    }
+    crc
+}
+
+/// Runtime detection of ARMv8 `FEAT_CRC32` (`crc32b`/`h`/`w`/`x`).
+///
+/// On bare-metal EL1 (`target_os = "none"`), reads `ID_AA64ISAR0_EL1.CRC32`
+/// (bits `[19:16] >= 1`) once and caches the result. On other AArch64 OS targets,
+/// uses compile-time `target_feature = "crc"` to avoid trapping on EL1 sysregs.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn aarch64_has_crc32() -> bool {
+    #[cfg(target_os = "none")]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        // 0 = uninit, 1 = absent, 2 = present
+        static CACHED: AtomicU8 = AtomicU8::new(0);
+        let state = CACHED.load(Ordering::Relaxed);
+        if state != 0 {
+            return state == 2;
+        }
+        let isar0: u64;
+        // SAFETY: `ID_AA64ISAR0_EL1` is an architectural read-only feature register at EL1+.
+        unsafe {
+            core::arch::asm!(
+                "mrs {val}, id_aa64isar0_el1",
+                val = out(reg) isar0,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        let has_crc = ((isar0 >> 16) & 0xF) >= 1;
+        CACHED.store(if has_crc { 2 } else { 1 }, Ordering::Relaxed);
+        has_crc
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        cfg!(target_feature = "crc")
+    }
+}
+
+/// Hardware IEEE 802.3 CRC32 using ARMv8 `FEAT_CRC32` (`crc32x`/`w`/`h`/`b`,
+/// strictly IEEE 802.3 `0xEDB8_8320`, NOT Castagnoli `crc32c*`).
+///
+/// Aligns the pointer before 64-bit loads so `+strict-align` bare-metal targets
+/// remain fault-free.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_aarch64_hw(initial: u32, data: &[u8]) -> u32 {
+    let mut crc = !initial;
+    let mut p = data.as_ptr();
+    let mut len = data.len();
+
+    if len >= 8 {
+        if ((p as usize) & 1) != 0 {
+            let b = unsafe { p.read() };
+            unsafe {
+                core::arch::asm!(
+                    "crc32b {crc:w}, {crc:w}, {b:w}",
+                    crc = inout(reg) crc,
+                    b = in(reg) b as u32,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            p = unsafe { p.add(1) };
+            len -= 1;
+        }
+        if len >= 2 && ((p as usize) & 2) != 0 {
+            let h = unsafe { (p as *const u16).read() };
+            unsafe {
+                core::arch::asm!(
+                    "crc32h {crc:w}, {crc:w}, {h:w}",
+                    crc = inout(reg) crc,
+                    h = in(reg) h as u32,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            p = unsafe { p.add(2) };
+            len -= 2;
+        }
+        if len >= 4 && ((p as usize) & 4) != 0 {
+            let w = unsafe { (p as *const u32).read() };
+            unsafe {
+                core::arch::asm!(
+                    "crc32w {crc:w}, {crc:w}, {w:w}",
+                    crc = inout(reg) crc,
+                    w = in(reg) w,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            p = unsafe { p.add(4) };
+            len -= 4;
+        }
+    }
+
+    while len >= 32 {
+        let x0 = unsafe { (p as *const u64).read() };
+        let x1 = unsafe { (p.add(8) as *const u64).read() };
+        let x2 = unsafe { (p.add(16) as *const u64).read() };
+        let x3 = unsafe { (p.add(24) as *const u64).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32x {crc:w}, {crc:w}, {x0:x}",
+                "crc32x {crc:w}, {crc:w}, {x1:x}",
+                "crc32x {crc:w}, {crc:w}, {x2:x}",
+                "crc32x {crc:w}, {crc:w}, {x3:x}",
+                crc = inout(reg) crc,
+                x0 = in(reg) x0,
+                x1 = in(reg) x1,
+                x2 = in(reg) x2,
+                x3 = in(reg) x3,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(32) };
+        len -= 32;
+    }
+
+    while len >= 8 {
+        let x = unsafe { (p as *const u64).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32x {crc:w}, {crc:w}, {x:x}",
+                crc = inout(reg) crc,
+                x = in(reg) x,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(8) };
+        len -= 8;
+    }
+
+    if len >= 4 {
+        let w = unsafe { (p as *const u32).read_unaligned() };
+        unsafe {
+            core::arch::asm!(
+                "crc32w {crc:w}, {crc:w}, {w:w}",
+                crc = inout(reg) crc,
+                w = in(reg) w,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(4) };
+        len -= 4;
+    }
+
+    if len >= 2 {
+        let h = unsafe { (p as *const u16).read_unaligned() };
+        unsafe {
+            core::arch::asm!(
+                "crc32h {crc:w}, {crc:w}, {h:w}",
+                crc = inout(reg) crc,
+                h = in(reg) h as u32,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(2) };
+        len -= 2;
+    }
+
+    if len >= 1 {
+        let b = unsafe { p.read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32b {crc:w}, {crc:w}, {b:w}",
+                crc = inout(reg) crc,
+                b = in(reg) b as u32,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    !crc
+}
+
+/// Hardware CRC-32/MPEG-2 over 32-bit words via ARMv8 `rbit` + `crc32w`.
+///
+/// Exploits bit-reversal isomorphism: reversing every input word and the
+/// accumulator maps MSB-first polynomial `0x04C1_1DB7` identically onto
+/// LSB-first `crc32w` (`0xEDB8_8320`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_mpeg2_words_aarch64(words: &[u32]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &w in words {
+        let _rev: u32;
+        unsafe {
+            core::arch::asm!(
+                "rbit {rev:w}, {w:w}",
+                "crc32w {crc:w}, {crc:w}, {rev:w}",
+                w = in(reg) w,
+                rev = lateout(reg) _rev,
+                crc = inout(reg) crc,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+    crc.reverse_bits()
 }
 
 /// Portable slice-by-8 IEEE 802.3 CRC32 (no SIMD required).
@@ -1218,6 +1472,45 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_slice8(0, b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+    }
+
+    fn crc32_mpeg2_reference(words: &[u32]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &w in words {
+            for bit in (0..32).rev() {
+                let xbit = (w >> bit) & 1;
+                let c31 = (crc >> 31) & 1;
+                crc <<= 1;
+                if (c31 ^ xbit) != 0 {
+                    crc ^= 0x04C1_1DB7;
+                }
+            }
+        }
+        crc
+    }
+
+    #[test]
+    fn mpeg2_words_vectors_and_rbit_isomorphism_match() {
+        let zero250 = [0u32; 250];
+        let cases: &[(&[u32], u32)] = &[
+            (&[], 0xFFFF_FFFF),
+            (&[0], 0xC704_DD7B),
+            (&[0x1234_5678, 0xDEAD_BEEF], 0xD92B_271B),
+            (&zero250, 0xFE17_2F9F),
+        ];
+
+        for &(words, expected) in cases {
+            assert_eq!(crc32_mpeg2_reference(words), expected);
+            assert_eq!(crc32_mpeg2_words_portable(words), expected);
+            assert_eq!(crc32_mpeg2_words(words), expected);
+
+            // Verify bit-reversed IEEE CRC32 isomorphism used by AArch64 `rbit`+`crc32w`.
+            let mut rcrc = 0xFFFF_FFFFu32;
+            for &w in words {
+                rcrc = !crc32_slice8(!rcrc, &w.reverse_bits().to_le_bytes());
+            }
+            assert_eq!(rcrc.reverse_bits(), expected);
+        }
     }
 
     #[test]

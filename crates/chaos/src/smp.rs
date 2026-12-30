@@ -1,5 +1,7 @@
-//! ACPI MADT (`APIC`) multi-core processor and I/O APIC discovery (`feature = "smp"`).
+//! Multi-core processor topology discovery (`feature = "smp"`):
+//! ACPI MADT (`APIC`) on x86_64 and FDT `/cpus/cpu@*` MPIDR on AArch64.
 
+#[cfg(feature = "acpi")]
 use crate::acpi::AcpiTables;
 
 /// Maximum number of logical CPU cores recorded from ACPI MADT.
@@ -82,7 +84,7 @@ impl SmpTopology {
     }
 }
 
-/// Query the current CPU's Local APIC / x2APIC ID via `CPUID`.
+/// Query the current CPU's Local APIC / x2APIC ID (x86_64) or MPIDR affinity (AArch64).
 pub fn current_apic_id() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -97,7 +99,11 @@ pub fn current_apic_id() -> u32 {
         let leaf1 = __cpuid(1);
         (leaf1.ebx >> 24) & 0xFF
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arch::mpidr_affinity() as u32
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         0
     }
@@ -110,9 +116,46 @@ pub fn current_apic_id() -> u32 {
 ///
 /// # Safety
 /// `tables` must reference readable, identity-mapped ACPI tables.
+#[cfg(feature = "acpi")]
 pub unsafe fn discover(tables: &AcpiTables) -> Option<SmpTopology> {
     let raw = unsafe { tables.find_table(*b"APIC") }?;
     parse_madt(raw, current_apic_id())
+}
+
+/// Discover SMP topology from FDT `/cpus/cpu@*` MPIDR affinities (`feature = "fdt"`).
+#[cfg(feature = "fdt")]
+pub fn discover_fdt(fdt: &crate::fdt::FdtInfo) -> Option<SmpTopology> {
+    let mpidrs = fdt.cpu_mpidrs();
+    if mpidrs.is_empty() {
+        return None;
+    }
+    let bsp = current_apic_id();
+    let mut cores = [CpuCore::EMPTY; MAX_CPUS];
+    let mut core_count = 0usize;
+    for (idx, &mpidr) in mpidrs.iter().enumerate() {
+        if core_count >= MAX_CPUS {
+            break;
+        }
+        let id = mpidr as u32;
+        cores[core_count] = CpuCore {
+            apic_id: id,
+            acpi_uid: idx as u32,
+            enabled: true,
+            online_capable: true,
+            is_x2apic: false,
+            is_bsp: id == bsp,
+        };
+        core_count += 1;
+    }
+    Some(SmpTopology {
+        local_apic_base: fdt.gic.map(|g| g.gicd_base).unwrap_or(0),
+        bsp_apic_id: bsp,
+        has_legacy_pic: false,
+        cores,
+        core_count,
+        io_apics: [IoApicInfo::EMPTY; MAX_IO_APICS],
+        io_apic_count: 0,
+    })
 }
 
 /// Parse raw ACPI MADT (`APIC`) table bytes into an [`SmpTopology`].

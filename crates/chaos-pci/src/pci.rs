@@ -488,4 +488,233 @@ impl Ecam {
             is_io: false,
         })
     }
+
+    /// Walk reachable PCI functions on this ECAM segment and assign physical
+    /// addresses to any unmapped (`0x0`) memory BARs from `mmio32` / `mmio64`.
+    ///
+    /// Intended for firmware-less direct-boot environments (such as QEMU `virt`
+    /// AArch64 `-kernel`) where no UEFI/U-Boot PCI enumerator ran before the
+    /// kernel. Skips I/O BARs, already-mapped BARs, unimplemented BARs, and the
+    /// upper 32-bit slot of 64-bit BARs. Allocates each unmapped memory BAR with
+    /// natural power-of-two alignment, writes the assigned base while preserving
+    /// read-only BAR attribute bits, and enables `COMMAND` Memory Space + Bus
+    /// Master on every device that received at least one BAR assignment.
+    ///
+    /// Returns the total number of BARs assigned.
+    pub fn assign_unmapped_bars(
+        &self,
+        mmio32: core::ops::Range<u64>,
+        mmio64: core::ops::Range<u64>,
+    ) -> usize {
+        let mut cur32 = mmio32.start;
+        let end32 = mmio32.end.min(1u64 << 32);
+        let mut cur64 = mmio64.start;
+        let end64 = mmio64.end;
+        let mut assigned_total = 0usize;
+
+        self.for_each_device(|dev| {
+            let max_bars = match dev.header_type & PCI_HEADER_TYPE_MASK {
+                0x00 => 6u8,
+                0x01 => 2u8,
+                _ => return,
+            };
+
+            let mut assigned_on_dev = false;
+            let mut idx = 0u8;
+            while idx < max_bars {
+                let reg = PCI_BAR0_OFFSET + (idx as u16) * 4;
+                let orig_low = self.read32(dev.addr, reg);
+                let slot = classify_bar_slot(orig_low, idx, max_bars);
+                let is_64bit = match slot {
+                    BarSlot::Skip(step) => {
+                        idx = idx.saturating_add(step);
+                        continue;
+                    }
+                    BarSlot::Mem32 => false,
+                    BarSlot::Mem64 => true,
+                };
+                let step = if is_64bit { 2u8 } else { 1u8 };
+
+                let orig_high = if is_64bit {
+                    self.read32(dev.addr, reg + 4)
+                } else {
+                    0
+                };
+                let existing_base = ((orig_high as u64) << 32) | ((orig_low & !0xF) as u64);
+                if existing_base != 0 {
+                    idx += step;
+                    continue;
+                }
+
+                // Temporarily disable decode while sizing the unmapped BAR.
+                let orig_cmd = self.read16(dev.addr, PCI_COMMAND_OFFSET);
+                self.write16(
+                    dev.addr,
+                    PCI_COMMAND_OFFSET,
+                    orig_cmd & !(PCI_COMMAND_IO_SPACE | PCI_COMMAND_MEM_SPACE),
+                );
+
+                self.write32(dev.addr, reg, 0xFFFF_FFFF);
+                let mask_low = self.read32(dev.addr, reg) & !0xF;
+                let size_opt = if is_64bit {
+                    self.write32(dev.addr, reg + 4, 0xFFFF_FFFF);
+                    let mask_high = self.read32(dev.addr, reg + 4);
+                    decode_bar_size_64(mask_low, mask_high)
+                } else {
+                    decode_bar_size_32(mask_low)
+                };
+
+                let assigned = size_opt.and_then(|size| {
+                    if is_64bit {
+                        alloc_aligned(&mut cur64, end64, size)
+                    } else {
+                        alloc_aligned(&mut cur32, end32, size)
+                    }
+                });
+
+                if let Some(new_base) = assigned {
+                    self.write32(dev.addr, reg, ((new_base as u32) & !0xF) | (orig_low & 0xF));
+                    if is_64bit {
+                        self.write32(dev.addr, reg + 4, (new_base >> 32) as u32);
+                    }
+                    assigned_on_dev = true;
+                    assigned_total += 1;
+                } else {
+                    self.write32(dev.addr, reg, orig_low);
+                    if is_64bit {
+                        self.write32(dev.addr, reg + 4, orig_high);
+                    }
+                }
+
+                self.write16(dev.addr, PCI_COMMAND_OFFSET, orig_cmd);
+                idx += step;
+            }
+
+            if assigned_on_dev {
+                self.enable_mmio_and_bus_master(dev.addr);
+            }
+        });
+
+        assigned_total
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarSlot {
+    Mem32,
+    Mem64,
+    Skip(u8),
+}
+
+#[inline]
+fn classify_bar_slot(orig_low: u32, idx: u8, max_bars: u8) -> BarSlot {
+    if orig_low == 0xFFFF_FFFF {
+        return BarSlot::Skip(1);
+    }
+    if (orig_low & 0x1) != 0 {
+        // I/O space BAR: skip without assigning MMIO.
+        return BarSlot::Skip(1);
+    }
+    match (orig_low >> 1) & 0x3 {
+        0x0 => BarSlot::Mem32,
+        0x2 if idx + 1 < max_bars => BarSlot::Mem64,
+        _ => BarSlot::Skip(1),
+    }
+}
+
+#[inline]
+fn decode_bar_size_32(mask_low: u32) -> Option<u64> {
+    let masked = mask_low & !0xF;
+    if masked == 0 {
+        return None;
+    }
+    let size = (!masked).wrapping_add(1) as u64;
+    if size.is_power_of_two() {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn decode_bar_size_64(mask_low: u32, mask_high: u32) -> Option<u64> {
+    let full_mask = ((mask_high as u64) << 32) | ((mask_low & !0xF) as u64);
+    if full_mask == 0 {
+        return None;
+    }
+    let size = (!full_mask).wrapping_add(1);
+    if size.is_power_of_two() {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn alloc_aligned(cursor: &mut u64, end: u64, size: u64) -> Option<u64> {
+    if size == 0 || !size.is_power_of_two() {
+        return None;
+    }
+    let mask = size - 1;
+    let aligned = cursor.checked_add(mask)? & !mask;
+    let next = aligned.checked_add(size)?;
+    if next > end {
+        return None;
+    }
+    *cursor = next;
+    Some(aligned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_slot_classification_skips_io_reserved_and_last_64bit_slot() {
+        assert_eq!(classify_bar_slot(0x0000_0000, 0, 6), BarSlot::Mem32);
+        assert_eq!(classify_bar_slot(0x0000_000C, 4, 6), BarSlot::Mem64);
+        // 64-bit BAR cannot start at the final BAR slot (no upper dword slot).
+        assert_eq!(classify_bar_slot(0x0000_0004, 5, 6), BarSlot::Skip(1));
+        assert_eq!(classify_bar_slot(0x0000_0004, 1, 2), BarSlot::Skip(1));
+        // I/O BARs and invalid/reserved BAR types are skipped.
+        assert_eq!(classify_bar_slot(0x0000_0001, 0, 6), BarSlot::Skip(1));
+        assert_eq!(classify_bar_slot(0x0000_0002, 0, 6), BarSlot::Skip(1));
+        assert_eq!(classify_bar_slot(0x0000_0006, 0, 6), BarSlot::Skip(1));
+        assert_eq!(classify_bar_slot(0xFFFF_FFFF, 0, 6), BarSlot::Skip(1));
+    }
+
+    #[test]
+    fn bar_size_decoding_and_natural_alignment() {
+        assert_eq!(decode_bar_size_32(0), None);
+        assert_eq!(decode_bar_size_32(0xFFFF_F000), Some(0x1000));
+        assert_eq!(decode_bar_size_32(0xFFF0_0000), Some(0x0010_0000));
+        assert_eq!(decode_bar_size_64(0, 0), None);
+        assert_eq!(decode_bar_size_64(0xFFFF_C000, 0xFFFF_FFFF), Some(0x4000));
+        assert_eq!(
+            decode_bar_size_64(0x0000_0000, 0xFFFF_FFFC),
+            Some(16 * 1024 * 1024 * 1024)
+        );
+
+        let mut cur32 = 0x1000_0000u64;
+        let end32 = 0x1002_0000u64;
+        assert_eq!(alloc_aligned(&mut cur32, end32, 0x1000), Some(0x1000_0000));
+        // Next 64 KiB BAR must naturally align up to 0x1001_0000.
+        assert_eq!(alloc_aligned(&mut cur32, end32, 0x1_0000), Some(0x1001_0000));
+        assert_eq!(cur32, 0x1002_0000);
+        // Exhausted range returns None without advancing cursor.
+        assert_eq!(alloc_aligned(&mut cur32, end32, 0x1000), None);
+        assert_eq!(cur32, 0x1002_0000);
+
+        let mut cur64 = 0x80_0000_0000u64;
+        let end64 = 0x80_0001_0000u64;
+        assert_eq!(
+            alloc_aligned(&mut cur64, end64, 0x4000),
+            Some(0x80_0000_0000)
+        );
+        assert_eq!(
+            alloc_aligned(&mut cur64, end64, 0x8000),
+            Some(0x80_0000_8000)
+        );
+        assert_eq!(alloc_aligned(&mut cur64, end64, 0x1000), None);
+    }
 }

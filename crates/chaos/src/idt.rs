@@ -5,13 +5,13 @@
 //! IST1 stack), `#GP` (13), and `#PF` (14, with `CR2` and error-flag decoding) — dump
 //! full architectural state over COM1 and halt cleanly instead of triple-faulting.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::arch::{asm, global_asm};
 #[cfg(any(target_arch = "x86_64", test))]
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{arch, kprintln};
 
 #[cfg(any(target_arch = "x86_64", test))]
@@ -61,6 +61,7 @@ const LAPIC_DIV_BY_16: u32 = 0x03;
 const LAPIC_CAL_MAX_SPINS: u32 = 50_000_000;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static FAULT_SHUTDOWN_PSCI: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static LAPIC_X2APIC: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
@@ -168,6 +169,7 @@ struct DescriptorTablePointer {
 }
 
 /// Architectural register and interrupt frame saved on Ring-0 exception entry.
+#[cfg(not(target_arch = "aarch64"))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ExceptionFrame {
@@ -193,6 +195,21 @@ pub struct ExceptionFrame {
     pub rflags: u64,
     pub rsp: u64,
     pub ss: u64,
+}
+
+/// Architectural register and exception syndrome frame saved on EL1 exception entry.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ExceptionFrame {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+    pub esr_el1: u64,
+    pub far_el1: u64,
+    pub vector: u64,
+    pub _pad: u64,
 }
 
 /// Summary of the installed Ring-0 IDT/TSS configuration.
@@ -222,6 +239,12 @@ pub struct LapicTimerInfo {
 
 pub fn is_installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
+}
+
+/// Enable or disable clean PSCI `SYSTEM_OFF` after printing a fatal AArch64 fault dump
+/// (used by automated QEMU fault-injection selftests).
+pub fn set_fault_shutdown_psci(enable: bool) {
+    FAULT_SHUTDOWN_PSCI.store(enable, Ordering::Release);
 }
 
 #[cfg(any(target_arch = "x86_64", test))]
@@ -353,7 +376,34 @@ pub unsafe fn init() -> IdtInfo {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// Install the 16-slot EL1 `VBAR_EL1` exception vector table.
+///
+/// # Safety
+/// Must be called once at EL1 with interrupts masked after early boot MMU setup.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn init() -> IdtInfo {
+    unsafe extern "C" {
+        static __chaos_aarch64_vectors: u8;
+    }
+    let vbar = core::ptr::addr_of!(__chaos_aarch64_vectors) as u64;
+    unsafe {
+        asm!(
+            "msr vbar_el1, {vbar}",
+            "isb",
+            vbar = in(reg) vbar,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    INSTALLED.store(true, Ordering::Release);
+    IdtInfo {
+        idt_base: vbar,
+        gdt_base: 0,
+        df_ist1_top: 0,
+        vectors_installed: 16,
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn init() -> IdtInfo {
     IdtInfo {
         idt_base: 0,
@@ -466,6 +516,10 @@ pub unsafe fn init_lapic() -> Option<LapicInfo> {
     }
 }
 
+/// No-op on non-x86_64 targets (no Local APIC).
+///
+/// # Safety
+/// Always safe on non-x86_64 targets; signature matches x86_64 [`init_lapic`].
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn init_lapic() -> Option<LapicInfo> {
     None
@@ -530,6 +584,10 @@ pub unsafe fn init_lapic_timer(now_ns_fn: fn() -> u64) -> Option<LapicTimerInfo>
     }
 }
 
+/// No-op on non-x86_64 targets (no Local APIC timer).
+///
+/// # Safety
+/// Always safe on non-x86_64 targets; signature matches x86_64 [`init_lapic_timer`].
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn init_lapic_timer(_now_ns_fn: fn() -> u64) -> Option<LapicTimerInfo> {
     None
@@ -564,7 +622,31 @@ pub fn idle_wait_us(us: u64) -> bool {
     true
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub fn idle_wait_us(us: u64) -> bool {
+    #[cfg(feature = "time")]
+    {
+        if us == 0 || !INSTALLED.load(Ordering::Acquire) || !crate::gicv3::is_initialized() {
+            core::hint::spin_loop();
+            return false;
+        }
+        let hz = crate::time::tsc_hz();
+        if hz == 0 {
+            core::hint::spin_loop();
+            return false;
+        }
+        let ticks = (((us as u128) * (hz as u128)) / 1_000_000u128).max(1) as u64;
+        crate::time::wait_until_ticks(crate::arch::rdtsc().saturating_add(ticks))
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = us;
+        core::hint::spin_loop();
+        false
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn idle_wait_us(_us: u64) -> bool {
     core::hint::spin_loop();
     false
@@ -872,6 +954,222 @@ global_asm!(
     lapic_wakeups = sym LAPIC_WAKEUPS,
     x2apic = sym LAPIC_X2APIC,
     lapic_base = sym LAPIC_BASE,
+);
+
+#[cfg(target_arch = "aarch64")]
+fn aarch64_ec_name(ec: u64) -> &'static str {
+    match ec {
+        0x00 => "Unknown / UDF",
+        0x07 => "FP/ASIMD/SVE Trap",
+        0x15 => "SVC (AArch64)",
+        0x16 => "HVC (AArch64)",
+        0x17 => "SMC (AArch64)",
+        0x20 => "Instruction Abort (lower EL)",
+        0x21 => "Instruction Abort (same EL)",
+        0x22 => "PC Alignment Fault",
+        0x24 => "Data Abort (lower EL)",
+        0x25 => "Data Abort (same EL)",
+        0x26 => "SP Alignment Fault",
+        0x2F => "SError Interrupt",
+        0x3C => "BRK Instruction",
+        _ => "Other Exception",
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn aarch64_slot_name(slot: u64) -> &'static str {
+    match slot {
+        0 => "EL1t Sync",
+        1 => "EL1t IRQ",
+        2 => "EL1t FIQ",
+        3 => "EL1t SError",
+        4 => "EL1h Sync",
+        5 => "EL1h IRQ",
+        6 => "EL1h FIQ",
+        7 => "EL1h SError",
+        8 => "Lower64 Sync",
+        9 => "Lower64 IRQ",
+        10 => "Lower64 FIQ",
+        11 => "Lower64 SError",
+        12 => "Lower32 Sync",
+        13 => "Lower32 IRQ",
+        14 => "Lower32 FIQ",
+        15 => "Lower32 SError",
+        _ => "Unknown Slot",
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn chaos_aarch64_exception_dispatch(frame: &ExceptionFrame) -> ! {
+    let ec = (frame.esr_el1 >> 26) & 0x3F;
+    let iss = frame.esr_el1 & 0x01FF_FFFF;
+
+    kprintln!();
+    kprintln!("==================== [chaOS EL1 FAULT] ====================");
+    kprintln!(
+        "SLOT      : {} (vector {})",
+        aarch64_slot_name(frame.vector),
+        frame.vector,
+    );
+    kprintln!(
+        "EXCEPTION : {} (EC={:#04x}, ISS={:#09x})",
+        aarch64_ec_name(ec),
+        ec,
+        iss,
+    );
+    kprintln!(
+        "ESR_EL1={:#018x} FAR_EL1={:#018x} ELR_EL1={:#018x}",
+        frame.esr_el1,
+        frame.far_el1,
+        frame.elr_el1,
+    );
+    kprintln!(
+        "SPSR_EL1={:#018x} SP={:#018x} LR={:#018x}",
+        frame.spsr_el1,
+        frame.sp,
+        frame.x[30],
+    );
+    kprintln!(
+        "X0={:#018x} X1={:#018x} X2={:#018x} X3={:#018x}",
+        frame.x[0],
+        frame.x[1],
+        frame.x[2],
+        frame.x[3],
+    );
+    kprintln!("===========================================================");
+
+    if FAULT_SHUTDOWN_PSCI.load(Ordering::Acquire) {
+        arch::psci_system_off();
+    }
+    crate::boot::halt_forever()
+}
+
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    r#"
+.macro CHAOS_AARCH64_VEC slot
+    .balign 128
+    sub     sp, sp, #304
+    stp     x0, x1, [sp, #0]
+    mov     x0, #\slot
+    b       __chaos_aarch64_exc_common
+.endm
+
+.section .text.vectors, "ax"
+.balign 2048
+.globl __chaos_aarch64_vectors
+__chaos_aarch64_vectors:
+    CHAOS_AARCH64_VEC 0
+    CHAOS_AARCH64_VEC 1
+    CHAOS_AARCH64_VEC 2
+    CHAOS_AARCH64_VEC 3
+    CHAOS_AARCH64_VEC 4
+    /* Vector 5 (VBAR_EL1 + 0x280): EL1h IRQ -> pure-assembly GICv3 IRQ handler
+       (never touches FP/NEON registers of interrupted Rust code). */
+    .balign 128
+    b       __chaos_aarch64_irq_el1h
+    CHAOS_AARCH64_VEC 6
+    CHAOS_AARCH64_VEC 7
+    CHAOS_AARCH64_VEC 8
+    CHAOS_AARCH64_VEC 9
+    CHAOS_AARCH64_VEC 10
+    CHAOS_AARCH64_VEC 11
+    CHAOS_AARCH64_VEC 12
+    CHAOS_AARCH64_VEC 13
+    CHAOS_AARCH64_VEC 14
+    CHAOS_AARCH64_VEC 15
+
+.section .text, "ax"
+__chaos_aarch64_irq_el1h:
+    sub     sp, sp, #32
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+
+    /* Acknowledge highest-priority pending Group 1 IRQ via ICC_IAR1_EL1. */
+    mrs     x0, S3_0_C12_C12_0
+    and     x1, x0, #0xffffff
+    cmp     x1, #1020
+    b.hs    .Lirq_spurious
+
+    cmp     x1, #27                 /* PPI 27: EL1 Virtual Timer */
+    b.eq    .Lirq_vtimer
+    cmp     x1, #30                 /* PPI 30: EL1 NS Physical Timer */
+    b.eq    .Lirq_ptimer
+
+    /* Other device SPI/PPI: increment IRQ_WAKEUPS. */
+    adrp    x2, {irq_wakeups}
+    add     x2, x2, :lo12:{irq_wakeups}
+.Linc_dev:
+    ldxr    x3, [x2]
+    add     x3, x3, #1
+    stlxr   w1, x3, [x2]
+    cbnz    w1, .Linc_dev
+    b       .Lirq_eoi
+
+.Lirq_vtimer:
+    /* Mask Virtual Timer (CNTV_CTL_EL0 = IMASK) to de-assert level PPI 27. */
+    mov     x2, #2
+    msr     cntv_ctl_el0, x2
+    b       .Linc_timer
+
+.Lirq_ptimer:
+    mov     x2, #2
+    msr     cntp_ctl_el0, x2
+
+.Linc_timer:
+    adrp    x2, {timer_wakeups}
+    add     x2, x2, :lo12:{timer_wakeups}
+.Linc_tmr_loop:
+    ldxr    x3, [x2]
+    add     x3, x3, #1
+    stlxr   w1, x3, [x2]
+    cbnz    w1, .Linc_tmr_loop
+
+.Lirq_eoi:
+    /* Signal EOI via ICC_EOIR1_EL1 (EOImode = 0 drops priority and deactivates). */
+    msr     S3_0_C12_C12_1, x0
+    isb
+
+.Lirq_spurious:
+    ldp     x2, x3, [sp, #16]
+    ldp     x0, x1, [sp, #0]
+    add     sp, sp, #32
+    eret
+
+__chaos_aarch64_exc_common:
+    stp     x2,  x3,  [sp, #16]
+    stp     x4,  x5,  [sp, #32]
+    stp     x6,  x7,  [sp, #48]
+    stp     x8,  x9,  [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x19, [sp, #144]
+    stp     x20, x21, [sp, #160]
+    stp     x22, x23, [sp, #176]
+    stp     x24, x25, [sp, #192]
+    stp     x26, x27, [sp, #208]
+    stp     x28, x29, [sp, #224]
+    add     x1, sp, #304
+    stp     x30, x1,  [sp, #240]
+    mrs     x1, elr_el1
+    mrs     x2, spsr_el1
+    stp     x1, x2,   [sp, #256]
+    mrs     x1, esr_el1
+    mrs     x2, far_el1
+    stp     x1, x2,   [sp, #272]
+    stp     x0, xzr,  [sp, #288]
+    mov     x0, sp
+    bl      {dispatch}
+1:
+    msr     daifset, #0xf
+    wfi
+    b       1b
+"#,
+    dispatch = sym chaos_aarch64_exception_dispatch,
+    timer_wakeups = sym LAPIC_WAKEUPS,
+    irq_wakeups = sym IRQ_WAKEUPS,
 );
 
 #[cfg(test)]

@@ -37,6 +37,7 @@ pub enum ClockSource {
     AcpiPmTimer = 3,
     Cpuid16 = 4,
     Pit8254 = 5,
+    ArmGenericTimer = 6,
 }
 
 impl ClockSource {
@@ -48,6 +49,7 @@ impl ClockSource {
             Self::AcpiPmTimer => "acpi-pm-timer",
             Self::Cpuid16 => "cpuid-0x16",
             Self::Pit8254 => "pit-8254",
+            Self::ArmGenericTimer => "arm-generic-timer",
         }
     }
 
@@ -58,6 +60,7 @@ impl ClockSource {
             3 => Self::AcpiPmTimer,
             4 => Self::Cpuid16,
             5 => Self::Pit8254,
+            6 => Self::ArmGenericTimer,
             _ => Self::Uncalibrated,
         }
     }
@@ -182,6 +185,31 @@ pub fn delay_ns(ns: u64) {
 /// Busy-wait for at least `us` microseconds.
 pub fn delay_us(us: u64) {
     delay_ns(us.saturating_mul(1_000));
+}
+
+/// Sleep until the hardware counter (`CNTVCT_EL0` on AArch64, `RDTSC` on x86_64)
+/// reaches `target_ticks` without cumulative drift.
+///
+/// On AArch64 with `idt` + GICv3 active, arms `CNTV_CVAL_EL0 = target_ticks` and
+/// enters race-free `WFI` (returning `true`). Falls back to spin-waiting (`false`)
+/// when timer interrupts are unavailable.
+pub fn wait_until_ticks(target_ticks: u64) -> bool {
+    #[cfg(all(target_arch = "aarch64", feature = "idt"))]
+    if crate::gicv3::is_initialized() {
+        let mut slept = false;
+        while rdtsc() < target_ticks {
+            arch::arm_vtimer_cval(target_ticks);
+            arch::wfi_and_service_irq();
+            slept = true;
+        }
+        arch::disarm_vtimer();
+        return slept;
+    }
+
+    while rdtsc() < target_ticks {
+        core::hint::spin_loop();
+    }
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -317,7 +345,17 @@ fn calibrate_via_pit() -> Option<u64> {
     None
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn calibrate(_pm_timer: Option<AcpiPmTimer>) -> (u64, ClockSource) {
+    let hz = arch::cntfrq_el0();
+    if hz > 0 {
+        (hz, ClockSource::ArmGenericTimer)
+    } else {
+        (1_000_000_000, ClockSource::Uncalibrated)
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn calibrate(_pm_timer: Option<AcpiPmTimer>) -> (u64, ClockSource) {
     (1_000_000_000, ClockSource::Uncalibrated)
 }

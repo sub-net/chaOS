@@ -15,8 +15,14 @@ pub extern crate alloc as rust_alloc;
 pub mod acpi;
 mod arch;
 pub mod boot;
+#[cfg(feature = "dwmac")]
+pub mod dwmac;
 #[cfg(feature = "esp-fs")]
 pub mod esp_fs;
+#[cfg(feature = "fdt")]
+pub mod fdt;
+#[cfg(feature = "idt")]
+pub mod gicv3;
 #[cfg(feature = "alloc")]
 pub mod heap;
 #[cfg(feature = "idt")]
@@ -33,10 +39,12 @@ pub mod nvdimm;
     feature = "nvdimm",
     feature = "virtio-pmem",
     feature = "pvh",
+    feature = "fdt",
     feature = "pci",
     feature = "idt",
     feature = "alloc",
-    feature = "dma"
+    feature = "dma",
+    feature = "dwmac"
 ))]
 pub mod paging;
 #[cfg(feature = "virtio-pmem")]
@@ -78,6 +86,7 @@ pub mod features {
     pub const SERIAL: bool = cfg!(feature = "serial");
     pub const ACPI: bool = cfg!(feature = "acpi");
     pub const PVH: bool = cfg!(feature = "pvh");
+    pub const FDT: bool = cfg!(feature = "fdt");
     pub const ALLOC: bool = cfg!(feature = "alloc");
     pub const TIME: bool = cfg!(feature = "time");
     pub const RNG: bool = cfg!(feature = "rng");
@@ -92,6 +101,7 @@ pub mod features {
     pub const UDP: bool = cfg!(feature = "udp");
     pub const NFSV3: bool = cfg!(feature = "nfsv3");
     pub const L2_FABRIC: bool = cfg!(feature = "l2-fabric");
+    pub const DWMAC: bool = cfg!(feature = "dwmac");
     pub const VIRTIO_PMEM: bool = cfg!(feature = "virtio-pmem");
     pub const GPU_GB202: bool = cfg!(feature = "gpu-gb202");
     pub const GPU_GA102: bool = cfg!(feature = "gpu-ga102");
@@ -105,10 +115,11 @@ pub mod features {
             let yn = |b: bool| if b { "on" } else { "off" };
             write!(
                 f,
-                "serial={} acpi={} pvh={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} nfsv3={} l2={} pmem={} gb202={} ga102={} bmg={}",
+                "serial={} acpi={} pvh={} fdt={} alloc={} time={} rng={} idt={} nvdimm={} smp={} pci={} dma={} esp-fs={} ivshmem={} ipv6={} udp={} nfsv3={} l2={} dwmac={} pmem={} gb202={} ga102={} bmg={}",
                 yn(SERIAL),
                 yn(ACPI),
                 yn(PVH),
+                yn(FDT),
                 yn(ALLOC),
                 yn(TIME),
                 yn(RNG),
@@ -123,6 +134,7 @@ pub mod features {
                 yn(UDP),
                 yn(NFSV3),
                 yn(L2_FABRIC),
+                yn(DWMAC),
                 yn(VIRTIO_PMEM),
                 yn(GPU_GB202),
                 yn(GPU_GA102),
@@ -135,10 +147,12 @@ pub mod features {
 /// Hardware and memory handles constructed by `chaOS` and handed to [`Module::run`].
 pub struct BootContext {
     pub mmap_entries: usize,
-    #[cfg(feature = "pvh")]
+    #[cfg(any(feature = "pvh", feature = "fdt"))]
     pub cmdline: Option<&'static str>,
     #[cfg(feature = "pvh")]
     pub initrd: Option<&'static [u8]>,
+    #[cfg(feature = "fdt")]
+    pub fdt: Option<fdt::FdtInfo>,
     #[cfg(feature = "alloc")]
     pub heap: heap::HeapInfo,
     #[cfg(feature = "time")]
@@ -203,6 +217,26 @@ pub fn halt() -> ! {
     boot::halt_forever()
 }
 
+/// Power off the machine cleanly (PSCI `SYSTEM_OFF` on AArch64; halts on other targets).
+pub fn shutdown() -> ! {
+    #[cfg(target_arch = "aarch64")]
+    {
+        arch::psci_system_off()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        boot::halt_forever()
+    }
+}
+
+/// Power on a secondary AArch64 CPU core via PSCI `CPU_ON` (`0xC400_0003`).
+///
+/// Returns `0` (`PSCI_SUCCESS`) on success or a negative PSCI error code.
+#[cfg(target_arch = "aarch64")]
+pub fn psci_cpu_on(target_mpidr: u64, entry_paddr: u64, context_id: u64) -> i64 {
+    arch::psci_cpu_on(target_mpidr, entry_paddr, context_id)
+}
+
 /// Sleep the CPU in Ring-0 `hlt` for up to `us` microseconds via the Local APIC one-shot timer.
 ///
 /// Falls back to `core::hint::spin_loop()` when `idt` or the LAPIC timer is unavailable.
@@ -240,10 +274,16 @@ macro_rules! entry {
             unsafe { $crate::boot::start::<$module_ty>(image_handle, system_table) }
         }
 
-        #[cfg(all(target_os = "none", feature = "pvh"))]
+        #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "pvh"))]
         #[unsafe(no_mangle)]
         pub extern "sysv64" fn __chaos_pvh_main(start_info_paddr: u64) -> ! {
             $crate::boot::start_pvh::<$module_ty>(start_info_paddr)
+        }
+
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn __chaos_aarch64_main(dtb_paddr: u64, boot_el: u64) -> ! {
+            $crate::boot::start_aarch64::<$module_ty>(dtb_paddr, boot_el)
         }
     };
 }

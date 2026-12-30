@@ -3,9 +3,12 @@
 //! Initializes only the OS subsystems enabled via Cargo features, ensures high
 //! physical apertures are mapped, and hands control to `M::run(&mut ctx)`.
 
-#![cfg_attr(all(target_os = "none", not(feature = "pvh")), allow(dead_code))]
+#![cfg_attr(
+    all(target_os = "none", not(feature = "pvh"), not(target_arch = "aarch64")),
+    allow(dead_code)
+)]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::arch::asm;
 #[cfg(not(target_os = "none"))]
 use r_efi::efi;
@@ -23,7 +26,11 @@ pub fn halt_forever() -> ! {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!("msr daifset, #0xf", "wfi", options(nomem, nostack));
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         core::hint::spin_loop();
     }
 }
@@ -140,10 +147,12 @@ struct FirmwareHandoff {
     acpi_tables: Option<crate::acpi::AcpiTables>,
     #[cfg(feature = "esp-fs")]
     staged_files: crate::esp_fs::StagedFileTable,
-    #[cfg(feature = "pvh")]
+    #[cfg(any(feature = "pvh", feature = "fdt"))]
     cmdline: Option<&'static str>,
     #[cfg(feature = "pvh")]
     initrd: Option<&'static [u8]>,
+    #[cfg(feature = "fdt")]
+    fdt: Option<crate::fdt::FdtInfo>,
 }
 
 fn print_banner<M: Module>(mode: &str) {
@@ -207,10 +216,12 @@ pub unsafe fn start<M: Module>(
         acpi_tables,
         #[cfg(feature = "esp-fs")]
         staged_files,
-        #[cfg(feature = "pvh")]
+        #[cfg(any(feature = "pvh", feature = "fdt"))]
         cmdline: None,
         #[cfg(feature = "pvh")]
         initrd: None,
+        #[cfg(feature = "fdt")]
+        fdt: None,
     })
 }
 
@@ -258,18 +269,185 @@ pub fn start_pvh<M: Module>(start_info_paddr: u64) -> ! {
         staged_files: crate::esp_fs::StagedFileTable::empty(),
         cmdline: info.cmdline,
         initrd: info.initrd,
+        #[cfg(feature = "fdt")]
+        fdt: None,
+    })
+}
+
+/// Direct bare-metal AArch64 EL1 entry point invoked by `_aarch64_start` on `aarch64-unknown-none`.
+#[cfg(target_arch = "aarch64")]
+pub fn start_aarch64<M: Module>(dtb_paddr: u64, boot_el: u64) -> ! {
+    // Default PSCI conduit from boot EL: EL2 drop (`virtualization=on` / BL31) => SMC; EL1 => HVC.
+    crate::arch::set_psci_conduit(boot_el == 2);
+
+    #[cfg(feature = "fdt")]
+    let fdt = unsafe { crate::fdt::parse_from_addr(dtb_paddr) };
+    #[cfg(feature = "fdt")]
+    if let Some(ref f) = fdt {
+        if let Some(method) = f.psci_method {
+            crate::arch::set_psci_conduit(method == crate::fdt::PsciMethod::Smc);
+        }
+        #[cfg(feature = "serial")]
+        if let Some(u) = f.uart {
+            let _ = unsafe { crate::paging::ensure_identity_mapped_mmio(u.base, 4096) };
+            let kind = match u.kind {
+                crate::fdt::FdtUartKind::Pl011 => crate::serial::Aarch64Uart::Pl011 {
+                    base: u.base as usize,
+                },
+                crate::fdt::FdtUartKind::Dw8250 => crate::serial::Aarch64Uart::Dw8250 {
+                    base: u.base as usize,
+                    reg_shift: u.reg_shift,
+                    reg_io_width: u.reg_io_width,
+                },
+            };
+            crate::serial::configure_aarch64_uart(kind);
+        }
+    }
+
+    serial::init();
+    let ram_base_cfg = crate::arch::ram_base_addr();
+    let board_label = if ram_base_cfg == 0 {
+        "aarch64-rk3588"
+    } else {
+        "aarch64-virt"
+    };
+    print_banner::<M>(board_label);
+
+    let cur_el = crate::arch::current_el();
+    let cpacr_fpen = (crate::arch::cpacr_el1() >> 20) & 0x3;
+    let mmu_on = (crate::arch::sctlr_el1() & 1) != 0;
+    kprintln!(
+        "[boot] EL{}->EL{} OK (MMU={}, CPACR_EL1.FPEN={}, dtb={:#018x}, psci={})",
+        boot_el,
+        cur_el,
+        if mmu_on { "on" } else { "off" },
+        cpacr_fpen,
+        dtb_paddr,
+        if crate::arch::psci_uses_smc() {
+            "smc"
+        } else {
+            "hvc"
+        },
+    );
+
+    let kernel_end = crate::arch::kernel_end_addr();
+    let min_floor = ram_base_cfg.saturating_add(16 * 1024 * 1024);
+    let low_floor = kernel_end.max(min_floor).saturating_add(0xFFF) & !0xFFF;
+    let default_ram_end = ram_base_cfg.saturating_add(512 * 1024 * 1024);
+
+    #[cfg(feature = "fdt")]
+    let (desc_count, ram_base, ram_len, cmdline) = if let Some(ref f) = fdt {
+        let (b, l) = f.select_largest_ram_window(low_floor, &[]);
+        kprintln!(
+            "[fdt]  DTB parsed ({} B, mem_ranges={}, rsv={}, cpus={}, timer={})",
+            f.total_size,
+            f.memory_ranges().len(),
+            f.reserved_ranges().len(),
+            f.cpu_mpidrs().len(),
+            f.has_armv8_timer,
+        );
+        if let Some(cmd) = f.cmdline {
+            kprintln!("[fdt]  cmdline: {}", cmd);
+        }
+        let (b, l) = if l > 0 {
+            (b, l)
+        } else {
+            (low_floor, default_ram_end.saturating_sub(low_floor))
+        };
+        (f.memory_ranges().len(), b, l, f.cmdline)
+    } else {
+        kprintln!(
+            "[fdt]  no valid DTB at {:#018x}; using 512 MiB default window",
+            dtb_paddr
+        );
+        (
+            1,
+            low_floor,
+            default_ram_end.saturating_sub(low_floor),
+            None,
+        )
+    };
+    #[cfg(not(feature = "fdt"))]
+    let (desc_count, ram_base, ram_len) = (1, low_floor, default_ram_end.saturating_sub(low_floor));
+
+    #[cfg(not(any(feature = "alloc", feature = "dma")))]
+    let _ = (ram_base, ram_len);
+
+    finish_ring0_boot::<M>(FirmwareHandoff {
+        desc_count,
+        #[cfg(any(feature = "alloc", feature = "dma"))]
+        ram_base,
+        #[cfg(any(feature = "alloc", feature = "dma"))]
+        ram_len,
+        #[cfg(feature = "acpi")]
+        acpi_tables: None,
+        #[cfg(feature = "esp-fs")]
+        staged_files: crate::esp_fs::StagedFileTable::empty(),
+        #[cfg(any(feature = "pvh", feature = "fdt"))]
+        cmdline: {
+            #[cfg(feature = "fdt")]
+            {
+                cmdline
+            }
+            #[cfg(not(feature = "fdt"))]
+            {
+                None
+            }
+        },
+        #[cfg(feature = "pvh")]
+        initrd: None,
+        #[cfg(feature = "fdt")]
+        fdt,
     })
 }
 
 #[cfg(feature = "idt")]
-fn init_idt() -> crate::idt::IdtInfo {
+fn init_idt(hw: &FirmwareHandoff) -> crate::idt::IdtInfo {
     let info = unsafe { crate::idt::init() };
-    kprintln!(
-        "[idt]  Ring-0 GDT/TSS/IDT active (vectors={}, idt={:#018x}, #DF IST1={:#018x})",
-        info.vectors_installed,
-        info.idt_base,
-        info.df_ist1_top,
-    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        kprintln!(
+            "[idt]  VBAR_EL1 active (vectors={}, vbar={:#018x})",
+            info.vectors_installed,
+            info.idt_base,
+        );
+        #[cfg(feature = "fdt")]
+        let (gicd, gicr, gicr_size) = match hw.fdt.and_then(|f| f.gic) {
+            Some(g) => (g.gicd_base, g.gicr_base, g.gicr_size),
+            None => (
+                crate::gicv3::QEMU_VIRT_GICD_BASE,
+                crate::gicv3::QEMU_VIRT_GICR_BASE,
+                crate::gicv3::QEMU_VIRT_GICR_SIZE,
+            ),
+        };
+        #[cfg(not(feature = "fdt"))]
+        let (gicd, gicr, gicr_size) = {
+            let _ = hw;
+            (
+                crate::gicv3::QEMU_VIRT_GICD_BASE,
+                crate::gicv3::QEMU_VIRT_GICR_BASE,
+                crate::gicv3::QEMU_VIRT_GICR_SIZE,
+            )
+        };
+        if let Some(g) = unsafe { crate::gicv3::init(gicd, gicr, gicr_size) } {
+            kprintln!(
+                "[gicv3] ready (gicd={:#010x}, gicr={:#010x}, aff={:#010x}, ppi=27,30)",
+                g.gicd_base,
+                g.gicr_base,
+                g.mpidr_affinity,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = hw;
+        kprintln!(
+            "[idt]  Ring-0 GDT/TSS/IDT active (vectors={}, idt={:#018x}, #DF IST1={:#018x})",
+            info.vectors_installed,
+            info.idt_base,
+            info.df_ist1_top,
+        );
+    }
     if let Some(apic) = unsafe { crate::idt::init_lapic() } {
         kprintln!(
             "[apic] LAPIC ready (mode={}, base={:#010x}, id={})",
@@ -283,31 +461,63 @@ fn init_idt() -> crate::idt::IdtInfo {
 
 #[cfg(feature = "pci")]
 fn init_ecam(hw: &FirmwareHandoff) -> Option<chaos_pci::Ecam> {
-    #[cfg(feature = "acpi")]
-    let (base, start_bus, end_bus) = match hw
-        .acpi_tables
-        .as_ref()
-        .and_then(|t| unsafe { t.find_table(*b"MCFG") })
-        .and_then(crate::acpi::parse_mcfg)
-    {
-        Some(win) => {
+    #[cfg(target_arch = "aarch64")]
+    let (base, start_bus, end_bus) = {
+        #[cfg(feature = "fdt")]
+        let from_fdt = hw.fdt.and_then(|f| f.pcie);
+        #[cfg(not(feature = "fdt"))]
+        let from_fdt: Option<()> = {
+            let _ = hw;
+            None
+        };
+        #[cfg(feature = "fdt")]
+        if let Some(pcie) = from_fdt {
             kprintln!(
-                "[acpi] MCFG PCIe ECAM base={:#018x} buses={}..={}",
-                win.base,
-                win.start_bus,
-                win.end_bus
+                "[fdt]  PCIe ECAM base={:#018x} buses={}..={}",
+                pcie.ecam_base,
+                pcie.start_bus,
+                pcie.end_bus,
             );
-            (win.base, win.start_bus, win.end_bus)
+            (pcie.ecam_base, pcie.start_bus, pcie.end_bus)
+        } else {
+            kprintln!("[fdt]  PCIe node not found; falling back to QEMU virt ECAM 0x4010000000");
+            (0x0040_1000_0000u64, 0u8, 255u8)
         }
-        None => {
-            kprintln!("[acpi] MCFG not found; falling back to QEMU q35 ECAM 0xb0000000");
-            (0xB000_0000, 0, 255)
+        #[cfg(not(feature = "fdt"))]
+        {
+            let _ = from_fdt;
+            (0x0040_1000_0000u64, 0u8, 255u8)
         }
     };
-    #[cfg(not(feature = "acpi"))]
+
+    #[cfg(not(target_arch = "aarch64"))]
     let (base, start_bus, end_bus) = {
-        let _ = hw;
-        (0xB000_0000u64, 0u8, 255u8)
+        #[cfg(feature = "acpi")]
+        match hw
+            .acpi_tables
+            .as_ref()
+            .and_then(|t| unsafe { t.find_table(*b"MCFG") })
+            .and_then(crate::acpi::parse_mcfg)
+        {
+            Some(win) => {
+                kprintln!(
+                    "[acpi] MCFG PCIe ECAM base={:#018x} buses={}..={}",
+                    win.base,
+                    win.start_bus,
+                    win.end_bus
+                );
+                (win.base, win.start_bus, win.end_bus)
+            }
+            None => {
+                kprintln!("[acpi] MCFG not found; falling back to QEMU q35 ECAM 0xb0000000");
+                (0xB000_0000, 0, 255)
+            }
+        }
+        #[cfg(not(feature = "acpi"))]
+        {
+            let _ = hw;
+            (0xB000_0000u64, 0u8, 255u8)
+        }
     };
 
     let len = ((end_bus as u64).saturating_sub(start_bus as u64) + 1) << 20;
@@ -319,7 +529,20 @@ fn init_ecam(hw: &FirmwareHandoff) -> Option<chaos_pci::Ecam> {
         );
         return None;
     }
-    Some(unsafe { chaos_pci::Ecam::new(base, start_bus, end_bus) })
+    let ecam = unsafe { chaos_pci::Ecam::new(base, start_bus, end_bus) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Direct `-kernel` boot on QEMU `virt` leaves GPEX PCIe BARs unassigned (0x0).
+        let assigned = ecam.assign_unmapped_bars(
+            0x1000_0000..0x3EFF_0000,
+            0x0080_0000_0000..0x0081_0000_0000,
+        );
+        kprintln!(
+            "[pci]  assigned {} unmapped PCIe BAR(s) from GPEX MMIO windows",
+            assigned,
+        );
+    }
+    Some(ecam)
 }
 
 #[cfg(feature = "nvdimm")]
@@ -356,14 +579,26 @@ fn init_nvdimm(hw: &FirmwareHandoff) -> crate::nvdimm::NvdimmInventory {
 
 #[cfg(feature = "smp")]
 fn init_smp(hw: &FirmwareHandoff) -> Option<crate::smp::SmpTopology> {
-    let topo = hw
-        .acpi_tables
-        .as_ref()
-        .and_then(|t| unsafe { crate::smp::discover(t) });
+    #[allow(unused_mut)]
+    let mut topo: Option<crate::smp::SmpTopology> = None;
+    #[cfg(feature = "acpi")]
+    if topo.is_none() {
+        topo = hw
+            .acpi_tables
+            .as_ref()
+            .and_then(|t| unsafe { crate::smp::discover(t) });
+    }
+    #[cfg(feature = "fdt")]
+    if topo.is_none() {
+        topo = hw.fdt.as_ref().and_then(crate::smp::discover_fdt);
+    }
+    #[cfg(not(any(feature = "acpi", feature = "fdt")))]
+    let _ = hw;
+
     match topo {
         Some(ref t) => {
             kprintln!(
-                "[smp]  MADT LAPIC={:#018x} cores={} (enabled={}, bsp_apic_id={}) ioapics={}",
+                "[smp]  topology ready base={:#018x} cores={} (enabled={}, bsp_id={}) ioapics={}",
                 t.local_apic_base,
                 t.cores().len(),
                 t.enabled_count(),
@@ -373,7 +608,7 @@ fn init_smp(hw: &FirmwareHandoff) -> Option<crate::smp::SmpTopology> {
             for (i, c) in t.cores().iter().enumerate() {
                 if i < 16 {
                     kprintln!(
-                        "[smp]    cpu={} apic_id={} acpi_uid={} enabled={} bsp={} x2apic={}",
+                        "[smp]    cpu={} id={} uid={} enabled={} bsp={} x2apic={}",
                         i,
                         c.apic_id,
                         c.acpi_uid,
@@ -399,7 +634,7 @@ fn init_smp(hw: &FirmwareHandoff) -> Option<crate::smp::SmpTopology> {
             }
         }
         None => {
-            kprintln!("[smp]  no ACPI MADT (APIC) table present");
+            kprintln!("[smp]  no MADT/FDT CPU topology present");
         }
     }
     topo
@@ -674,7 +909,7 @@ fn probe_pci_devices(
 
 fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
     #[cfg(feature = "idt")]
-    let idt = init_idt();
+    let idt = init_idt(&hw);
 
     #[cfg(feature = "pci")]
     let ecam = init_ecam(&hw);
@@ -731,10 +966,12 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
 
     let mut ctx = BootContext {
         mmap_entries: hw.desc_count,
-        #[cfg(feature = "pvh")]
+        #[cfg(any(feature = "pvh", feature = "fdt"))]
         cmdline: hw.cmdline,
         #[cfg(feature = "pvh")]
         initrd: hw.initrd,
+        #[cfg(feature = "fdt")]
+        fdt: hw.fdt,
         #[cfg(feature = "alloc")]
         heap,
         #[cfg(feature = "time")]

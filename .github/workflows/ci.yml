@@ -55,3 +55,36 @@ jobs:
 
       - name: Run live QEMU PVH IPv6 NFSv3 proof (RPCBIND v3 + MOUNT v3 + pipelined 4 MiB shard)
         run: ./scripts/qemu-nfsv3-proof.sh
+
+  aarch64-qemu-proof:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + AArch64 bare-metal target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+
+      - name: Check AArch64 leaf crates, QEMU virt, and RK3588 feature combinations
+        run: |
+          cargo check -p chaos-pci -p chaos-dma -p chaos-crc32 --locked --target aarch64-unknown-none
+          cargo check -p chaos --locked --target aarch64-unknown-none --no-default-features --features "serial,fdt"
+          cargo check -p chaos --locked --target aarch64-unknown-none --no-default-features --features "serial,fdt,alloc,time,rng,idt,smp,pci,dma,ipv6,udp"
+          cargo check -p chaos --locked --target aarch64-unknown-none --no-default-features --features "serial,fdt,alloc,time,rng,idt,smp,dma,ipv6,udp,dwmac"
+
+      - name: Build and link RK3588 AArch64 image (aarch64-rk3588.ld + dwmac)
+        run: |
+          RUSTFLAGS="-C link-arg=-Tcrates/chaos/aarch64-rk3588.ld -C relocation-model=static" \
+            cargo build --release --locked -p chaos --example aarch64_selftest \
+              --target aarch64-unknown-none --no-default-features \
+              --features "serial,fdt,alloc,time,rng,idt,smp,dma,ipv6,udp,dwmac"
+
+      - name: Install QEMU AArch64 and llvm-objcopy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm llvm
+
+      - name: Run live QEMU virt AArch64 proof (EL2->EL1, MMU, PL011, VBAR_EL1, GICv3, SMP, IPv6/UDP, fault=da)
+        run: ./scripts/qemu-aarch64-selftest.sh

@@ -3,16 +3,12 @@
 //! Centralizes port I/O (`inb`/`outb`/`inl`/`io_wait`), model-specific register
 //! access (`rdmsr`/`wrmsr`), and serialized timestamp reads (`rdtsc`).
 
-#![allow(dead_code)]
-
-#[cfg(target_arch = "x86_64")]
 use core::arch::asm;
 
 /// Read a single byte from an x86 I/O port.
 ///
 /// # Safety
 /// Caller must ensure `port` is a valid hardware I/O port accessible in Ring 0.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
     let val: u8;
@@ -32,7 +28,6 @@ pub unsafe fn inb(port: u16) -> u8 {
 /// # Safety
 /// Caller must ensure `port` is a valid hardware I/O port accessible in Ring 0
 /// and `val` is safe to write.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn outb(port: u16, val: u8) {
     unsafe {
@@ -49,7 +44,6 @@ pub unsafe fn outb(port: u16, val: u8) {
 ///
 /// # Safety
 /// Caller must ensure `port` is a valid 32-bit hardware I/O port accessible in Ring 0.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn inl(port: u16) -> u32 {
     let val: u32;
@@ -68,7 +62,6 @@ pub unsafe fn inl(port: u16) -> u32 {
 ///
 /// # Safety
 /// Must be called in Ring 0 on x86_64 where port `0x80` is an unused diagnostic port.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn io_wait() {
     unsafe {
@@ -84,7 +77,6 @@ pub unsafe fn io_wait() {
 ///
 /// # Safety
 /// Caller must ensure `msr` is implemented on the current CPU and readable in Ring 0.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
@@ -108,7 +100,6 @@ pub unsafe fn rdmsr(msr: u32) -> u64 {
 ///
 /// # Safety
 /// Caller must ensure `msr` is writable in Ring 0 and `val` is valid for that MSR.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn wrmsr(msr: u32, val: u64) {
     let lo = val as u32;
@@ -124,26 +115,18 @@ pub unsafe fn wrmsr(msr: u32, val: u64) {
     }
 }
 
-/// Read the serialized 64-bit Time-Stamp Counter (`LFENCE; RDTSC`).
 #[inline]
-pub fn rdtsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let lo: u32;
-        let hi: u32;
-        unsafe {
-            asm!(
-                "lfence",
-                "rdtsc",
-                out("eax") lo,
-                out("edx") hi,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        ((hi as u64) << 32) | (lo as u64)
+pub(super) fn rdtsc_impl() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
+    ((hi as u64) << 32) | (lo as u64)
 }
