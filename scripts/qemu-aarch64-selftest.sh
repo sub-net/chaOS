@@ -7,8 +7,8 @@ set -euo pipefail
 #                     PL011 UART, VBAR_EL1, FDT parsing, linked_list_allocator heap,
 #                     CNTVCT_EL0/CNTFRQ_EL0 monotonic clock, GICv3 timer WFI wakeup,
 #                     PSCI CPU_ON secondary core wakeup + CPU_OFF, chaos-dma NEON +
-#                     dc cvac/civac cache sync, chaos-crc32 ARMv8 FEAT_CRC32 IEEE +
-#                     MPEG-2, GPEX PCIe ECAM + BAR assignment, virtio-rng-pci,
+#                     dc cvac/civac cache sync, chaos-crc32 ARMv8 FEAT_CRC32 + FEAT_PMULL
+#                     IEEE 802.3 + 64-bit fused MPEG-2, GPEX PCIe ECAM + BAR assignment, virtio-rng-pci,
 #                     virtio-net-pci + smoltcp IPv6/UDP (PING <-> PONG), PSCI SYSTEM_OFF.
 #   Case 2 (fault):   `-append "fault=da"` unmapped VA 0x40_4000_0000 -> VBAR_EL1
 #                     Data Abort (ESR_EL1 EC=0x25, FAR_EL1) + clean PSCI SYSTEM_OFF.
@@ -155,7 +155,7 @@ for pat in \
     "[selftest] psci_cpu_on=OK target=1 online=1 mpidr=0x1 vbar=0x0000000040200800 gicr=0x080c0000 affinity_info=OFF" \
     "[selftest] mmu_nc_split=OK nc_attr=0x44 neighbor_attr=0xff guard=OK" \
     "[selftest] dma_neon=OK" \
-    "[selftest] crc32_hw=OK hw=true ieee=0xcbf43926 mpeg2=0xfe172f9f" \
+    "[selftest] crc32_hw=OK hw=true pmull=true ieee=0xcbf43926 mpeg2=0xfe172f9f" \
     "[selftest] rng=OK source=virtio-rng hw=true" \
     "[selftest] udp_ipv6=OK rx=18 tx=18" \
     "[selftest] PASS_SHUTDOWN"

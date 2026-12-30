@@ -104,9 +104,19 @@ pub fn crc32_update(initial: u32, data: &[u8]) -> u32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if !data.is_empty() && aarch64_has_crc32() {
-            // SAFETY: Runtime check verified FEAT_CRC32 (`crc32b`/`h`/`w`/`x`).
-            return unsafe { crc32_aarch64_hw(initial, data) };
+        if !data.is_empty() {
+            let feats = aarch64_features();
+            if (feats & (AARCH64_FEAT_CRC32 | AARCH64_FEAT_PMULL))
+                == (AARCH64_FEAT_CRC32 | AARCH64_FEAT_PMULL)
+                && data.len() >= 128
+            {
+                // SAFETY: Runtime check verified FEAT_PMULL + FEAT_CRC32 and `data.len() >= 128`.
+                return unsafe { crc32_aarch64_pmull(initial, data) };
+            }
+            if (feats & AARCH64_FEAT_CRC32) != 0 {
+                // SAFETY: Runtime check verified FEAT_CRC32 (`crc32b`/`h`/`w`/`x`).
+                return unsafe { crc32_aarch64_hw(initial, data) };
+            }
         }
     }
     crc32_slice8(initial, data)
@@ -137,14 +147,15 @@ const CRC32_MPEG2_TABLE: [u32; 256] = {
 /// Compute CRC-32/MPEG-2 (`poly = 0x04C1_1DB7`, `init = 0xFFFF_FFFF`, no reflect,
 /// no final XOR) over a slice of 32-bit words processed MSB-first per word.
 ///
-/// Uses the AArch64 `rbit` + `crc32w` hardware fast path when `FEAT_CRC32` is
-/// available, and a portable table lookup otherwise.
+/// Uses the AArch64 64-bit fused `rbit` + `ror #32` + `crc32x` (with `rbit` +
+/// `crc32w` edge handling) fast path when `FEAT_CRC32` is available, and a
+/// portable table lookup otherwise.
 #[inline]
 pub fn crc32_mpeg2_words(words: &[u32]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
         if !words.is_empty() && aarch64_has_crc32() {
-            // SAFETY: Runtime check verified FEAT_CRC32 (`crc32w`).
+            // SAFETY: Runtime check verified FEAT_CRC32 (`crc32x`/`crc32w`).
             return unsafe { crc32_mpeg2_words_aarch64(words) };
         }
     }
@@ -185,47 +196,320 @@ pub fn has_hw_crc32() -> bool {
     }
 }
 
-/// Runtime detection of ARMv8 `FEAT_CRC32` (`crc32b`/`h`/`w`/`x`).
+/// Return `true` when ARMv8 `FEAT_PMULL` (`pmull`/`pmull2` 64x64->128-bit
+/// carry-less multiply) acceleration is available on the current CPU.
 ///
-/// On bare-metal EL1 (`target_os = "none"`), reads `ID_AA64ISAR0_EL1.CRC32`
-/// (bits `[19:16] >= 1`) once and caches the result. On other AArch64 OS targets,
-/// uses compile-time `target_feature = "crc"` to avoid trapping on EL1 sysregs.
+/// - `aarch64`: runtime `ID_AA64ISAR0_EL1.AES >= 2` (`FEAT_PMULL`) on bare-metal EL1,
+///   or compile-time `target_feature = "aes"` on OS targets.
+/// - Other architectures: `false`.
+#[inline]
+pub fn has_hw_pmull() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (aarch64_features() & AARCH64_FEAT_PMULL) != 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const AARCH64_FEAT_INIT: u8 = 1 << 0;
+#[cfg(target_arch = "aarch64")]
+const AARCH64_FEAT_CRC32: u8 = 1 << 1;
+#[cfg(target_arch = "aarch64")]
+const AARCH64_FEAT_PMULL: u8 = 1 << 2;
+
+/// Runtime detection of ARMv8 `FEAT_CRC32` (`ID_AA64ISAR0_EL1.CRC32 >= 1`) and
+/// `FEAT_PMULL` (`ID_AA64ISAR0_EL1.AES >= 2`).
+///
+/// On bare-metal EL1 (`target_os = "none"`), reads `ID_AA64ISAR0_EL1` once and
+/// caches both feature bits in an `AtomicU8`. On other AArch64 OS targets, uses
+/// compile-time `target_feature` checks to avoid trapping on EL1 sysregs.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn aarch64_has_crc32() -> bool {
+fn aarch64_features() -> u8 {
     #[cfg(target_os = "none")]
     {
         use core::sync::atomic::{AtomicU8, Ordering};
-        // 0 = uninit, 1 = absent, 2 = present
+        // Bit 0: initialized, Bit 1: FEAT_CRC32, Bit 2: FEAT_PMULL
         static CACHED: AtomicU8 = AtomicU8::new(0);
         let state = CACHED.load(Ordering::Relaxed);
         if state != 0 {
-            return state == 2;
+            return state;
         }
-        let isar0: u64;
-        // SAFETY: `ID_AA64ISAR0_EL1` is an architectural read-only feature register at EL1+.
-        unsafe {
-            core::arch::asm!(
-                "mrs {val}, id_aa64isar0_el1",
-                val = out(reg) isar0,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        let has_crc = ((isar0 >> 16) & 0xF) >= 1;
-        CACHED.store(if has_crc { 2 } else { 1 }, Ordering::Relaxed);
-        has_crc
+        detect_aarch64_features(&CACHED)
     }
     #[cfg(not(target_os = "none"))]
     {
-        cfg!(target_feature = "crc")
+        let mut mask = AARCH64_FEAT_INIT;
+        if cfg!(target_feature = "crc") {
+            mask |= AARCH64_FEAT_CRC32;
+        }
+        if cfg!(target_feature = "aes") {
+            mask |= AARCH64_FEAT_PMULL;
+        }
+        mask
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[cold]
+#[inline(never)]
+fn detect_aarch64_features(cached: &core::sync::atomic::AtomicU8) -> u8 {
+    use core::sync::atomic::Ordering;
+
+    let isar0: u64;
+    // SAFETY: `ID_AA64ISAR0_EL1` is an architectural read-only feature register at EL1+.
+    unsafe {
+        core::arch::asm!(
+            "mrs {val}, id_aa64isar0_el1",
+            val = out(reg) isar0,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let mut mask = AARCH64_FEAT_INIT;
+    if ((isar0 >> 16) & 0xF) >= 1 {
+        mask |= AARCH64_FEAT_CRC32;
+    }
+    if ((isar0 >> 4) & 0xF) >= 2 {
+        mask |= AARCH64_FEAT_PMULL;
+    }
+    cached.store(mask, Ordering::Relaxed);
+    mask
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn aarch64_has_crc32() -> bool {
+    (aarch64_features() & AARCH64_FEAT_CRC32) != 0
+}
+
+/// IEEE 802.3 reflected GF(2) folding constants for AArch64 `FEAT_PMULL`
+/// (`k64` = 512-bit fold, `k48` = 384-bit, `k32` = 256-bit, `k16` = 128-bit).
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(16))]
+struct Aarch64PmullConstants {
+    k64: [u64; 2],
+    k48: [u64; 2],
+    k32: [u64; 2],
+    k16: [u64; 2],
+}
+
+#[cfg(target_arch = "aarch64")]
+static AARCH64_PMULL_CONSTS: Aarch64PmullConstants = Aarch64PmullConstants {
+    k64: [0x0000_0001_5444_2bd4, 0x0000_0001_c6e4_1596],
+    k48: [0x0000_0000_3db1_ecdc, 0x0000_0001_7435_9406],
+    k32: [0x0000_0000_f1da_05aa, 0x0000_0001_5a54_6366],
+    k16: [0x0000_0001_7519_97d0, 0x0000_0000_ccaa_009e],
+};
+
+/// Hardware IEEE 802.3 CRC32 using ARMv8 `FEAT_PMULL` 4-way 128-bit parallel
+/// `pmull`/`pmull2` folding + `FEAT_CRC32` (`crc32x`/`w`/`h`/`b`) finish.
+///
+/// Aligns `p` to 16 bytes up front so every vector `ldp q` / `ldr q` and every
+/// tail `ldr x`/`ldr w`/`ldrh`/`ldrb` is strictly naturally aligned under
+/// `+strict-align`. Uses only caller-saved NEON registers (`v0..v7`, `v16..v23`)
+/// for zero stack spills.
+///
+/// # Safety
+/// Caller must ensure `FEAT_PMULL` and `FEAT_CRC32` are supported and
+/// `data.len() >= 128`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "aes,crc")]
+unsafe fn crc32_aarch64_pmull(initial: u32, data: &[u8]) -> u32 {
+    let mut crc = !initial;
+    let mut p = data.as_ptr();
+    let mut len = data.len();
+    let consts = &raw const AARCH64_PMULL_CONSTS;
+
+    // SAFETY: `len >= 128`, `consts` is 16-byte aligned, and `FEAT_PMULL` + `FEAT_CRC32`
+    // were verified at runtime. Aligns `p` to 16 bytes up front (consuming 0..15 bytes,
+    // leaving `len >= 113 >= 64`) so every `ldp q`/`ldr q` and tail load is naturally aligned.
+    unsafe {
+        core::arch::asm!(
+            // Align `p` to 16 bytes using naturally aligned crc32b/h/w/x
+            "tbz {p}, #0, 10f",
+            "ldrb {lo:w}, [{p}], #1",
+            "crc32b {crc:w}, {crc:w}, {lo:w}",
+            "sub {len}, {len}, #1",
+            "10:",
+            "tbz {p}, #1, 11f",
+            "ldrh {lo:w}, [{p}], #2",
+            "crc32h {crc:w}, {crc:w}, {lo:w}",
+            "sub {len}, {len}, #2",
+            "11:",
+            "tbz {p}, #2, 12f",
+            "ldr {lo:w}, [{p}], #4",
+            "crc32w {crc:w}, {crc:w}, {lo:w}",
+            "sub {len}, {len}, #4",
+            "12:",
+            "tbz {p}, #3, 13f",
+            "ldr {lo}, [{p}], #8",
+            "crc32x {crc:w}, {crc:w}, {lo}",
+            "sub {len}, {len}, #8",
+            "13:",
+
+            // Load initial 64 bytes and XOR running CRC into lane 0
+            "ldp q0, q1, [{p}], #32",
+            "ldp q2, q3, [{p}], #32",
+            "fmov s4, {crc:w}",
+            "eor v0.16b, v0.16b, v4.16b",
+
+            // 4-way 128-bit parallel 64 B/iter fold loop (bottom-tested, 1 branch/iter)
+            "subs {len}, {len}, #128",
+            "b.lo 2f",
+            "ldr q20, [{consts}]",
+            ".p2align 4",
+            "1:",
+            "ldp q16, q17, [{p}], #32",
+            "pmull v4.1q, v0.1d, v20.1d",
+            "pmull2 v0.1q, v0.2d, v20.2d",
+            "pmull v5.1q, v1.1d, v20.1d",
+            "pmull2 v1.1q, v1.2d, v20.2d",
+            "ldp q18, q19, [{p}], #32",
+            "pmull v6.1q, v2.1d, v20.1d",
+            "pmull2 v2.1q, v2.2d, v20.2d",
+            "pmull v7.1q, v3.1d, v20.1d",
+            "pmull2 v3.1q, v3.2d, v20.2d",
+            "eor v0.16b, v0.16b, v4.16b",
+            "eor v1.16b, v1.16b, v5.16b",
+            "eor v2.16b, v2.16b, v6.16b",
+            "eor v3.16b, v3.16b, v7.16b",
+            "eor v0.16b, v0.16b, v16.16b",
+            "eor v1.16b, v1.16b, v17.16b",
+            "eor v2.16b, v2.16b, v18.16b",
+            "eor v3.16b, v3.16b, v19.16b",
+            "subs {len}, {len}, #64",
+            "b.hs 1b",
+
+            "2:",
+            "add {len}, {len}, #64",
+
+            // Parallel 4->1 reduction (64 B -> 16 B): v0*k48 ^ v1*k32 ^ v2*k16 ^ v3 -> v0
+            "ldp q21, q22, [{consts}, #16]",
+            "ldr q23, [{consts}, #48]",
+            "pmull v4.1q, v0.1d, v21.1d",
+            "pmull2 v0.1q, v0.2d, v21.2d",
+            "pmull v5.1q, v1.1d, v22.1d",
+            "pmull2 v1.1q, v1.2d, v22.2d",
+            "pmull v6.1q, v2.1d, v23.1d",
+            "pmull2 v2.1q, v2.2d, v23.2d",
+            "eor v0.16b, v0.16b, v4.16b",
+            "eor v1.16b, v1.16b, v5.16b",
+            "eor v2.16b, v2.16b, v6.16b",
+            "eor v0.16b, v0.16b, v1.16b",
+            "eor v2.16b, v2.16b, v3.16b",
+            "eor v0.16b, v0.16b, v2.16b",
+
+            // Fold remaining 16-byte blocks (0..3 iterations) with k16 in v23
+            "subs {len}, {len}, #16",
+            "b.lo 4f",
+            "3:",
+            "ldr q16, [{p}], #16",
+            "pmull v4.1q, v0.1d, v23.1d",
+            "pmull2 v0.1q, v0.2d, v23.2d",
+            "eor v0.16b, v0.16b, v4.16b",
+            "eor v0.16b, v0.16b, v16.16b",
+            "subs {len}, {len}, #16",
+            "b.hs 3b",
+
+            "4:",
+            "add {len}, {len}, #16",
+
+            // Finish 128-bit folded vector via two hardware IEEE crc32x instructions
+            "umov {lo}, v0.d[0]",
+            "umov {hi}, v0.d[1]",
+            "crc32x {crc:w}, wzr, {lo}",
+            "crc32x {crc:w}, {crc:w}, {hi}",
+            p = inout(reg) p,
+            len = inout(reg) len,
+            crc = inout(reg) crc,
+            consts = in(reg) consts,
+            lo = out(reg) _,
+            hi = out(reg) _,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            options(nostack, readonly),
+        );
+    }
+
+    // `p` is still 16-byte aligned and `0 <= len < 16`; every tail load is naturally aligned.
+    if len >= 8 {
+        let x = unsafe { (p as *const u64).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32x {crc:w}, {crc:w}, {x:x}",
+                crc = inout(reg) crc,
+                x = in(reg) x,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(8) };
+        len -= 8;
+    }
+    if len >= 4 {
+        let w = unsafe { (p as *const u32).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32w {crc:w}, {crc:w}, {w:w}",
+                crc = inout(reg) crc,
+                w = in(reg) w,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(4) };
+        len -= 4;
+    }
+    if len >= 2 {
+        let h = unsafe { (p as *const u16).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32h {crc:w}, {crc:w}, {h:w}",
+                crc = inout(reg) crc,
+                h = in(reg) h as u32,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(2) };
+        len -= 2;
+    }
+    if len >= 1 {
+        let b = unsafe { p.read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32b {crc:w}, {crc:w}, {b:w}",
+                crc = inout(reg) crc,
+                b = in(reg) b as u32,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    !crc
 }
 
 /// Hardware IEEE 802.3 CRC32 using ARMv8 `FEAT_CRC32` (`crc32x`/`w`/`h`/`b`,
 /// strictly IEEE 802.3 `0xEDB8_8320`, NOT Castagnoli `crc32c*`).
 ///
-/// Aligns the pointer before 64-bit loads so `+strict-align` bare-metal targets
-/// remain fault-free.
+/// Aligns the pointer naturally at every width (1 -> 2 -> 4 -> 8 B) so both the
+/// 64-bit main loop and the `< 8` B tail execute strictly aligned `ldr x`/`ldr w`/
+/// `ldrh`/`ldrb` loads with zero byte-reconstructed `read_unaligned` under `+strict-align`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
 unsafe fn crc32_aarch64_hw(initial: u32, data: &[u8]) -> u32 {
@@ -233,46 +517,46 @@ unsafe fn crc32_aarch64_hw(initial: u32, data: &[u8]) -> u32 {
     let mut p = data.as_ptr();
     let mut len = data.len();
 
-    if len >= 8 {
-        if ((p as usize) & 1) != 0 {
-            let b = unsafe { p.read() };
-            unsafe {
-                core::arch::asm!(
-                    "crc32b {crc:w}, {crc:w}, {b:w}",
-                    crc = inout(reg) crc,
-                    b = in(reg) b as u32,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
-            p = unsafe { p.add(1) };
-            len -= 1;
+    // Progressive alignment: after each step, either `len` is below the next width
+    // or `p` is aligned to it, guaranteeing aligned loads in both the main loop and tail.
+    if len >= 1 && ((p as usize) & 1) != 0 {
+        let b = unsafe { p.read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32b {crc:w}, {crc:w}, {b:w}",
+                crc = inout(reg) crc,
+                b = in(reg) b as u32,
+                options(nomem, nostack, preserves_flags),
+            );
         }
-        if len >= 2 && ((p as usize) & 2) != 0 {
-            let h = unsafe { (p as *const u16).read() };
-            unsafe {
-                core::arch::asm!(
-                    "crc32h {crc:w}, {crc:w}, {h:w}",
-                    crc = inout(reg) crc,
-                    h = in(reg) h as u32,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
-            p = unsafe { p.add(2) };
-            len -= 2;
+        p = unsafe { p.add(1) };
+        len -= 1;
+    }
+    if len >= 2 && ((p as usize) & 2) != 0 {
+        let h = unsafe { (p as *const u16).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32h {crc:w}, {crc:w}, {h:w}",
+                crc = inout(reg) crc,
+                h = in(reg) h as u32,
+                options(nomem, nostack, preserves_flags),
+            );
         }
-        if len >= 4 && ((p as usize) & 4) != 0 {
-            let w = unsafe { (p as *const u32).read() };
-            unsafe {
-                core::arch::asm!(
-                    "crc32w {crc:w}, {crc:w}, {w:w}",
-                    crc = inout(reg) crc,
-                    w = in(reg) w,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
-            p = unsafe { p.add(4) };
-            len -= 4;
+        p = unsafe { p.add(2) };
+        len -= 2;
+    }
+    if len >= 4 && ((p as usize) & 4) != 0 {
+        let w = unsafe { (p as *const u32).read() };
+        unsafe {
+            core::arch::asm!(
+                "crc32w {crc:w}, {crc:w}, {w:w}",
+                crc = inout(reg) crc,
+                w = in(reg) w,
+                options(nomem, nostack, preserves_flags),
+            );
         }
+        p = unsafe { p.add(4) };
+        len -= 4;
     }
 
     while len >= 32 {
@@ -313,7 +597,8 @@ unsafe fn crc32_aarch64_hw(initial: u32, data: &[u8]) -> u32 {
     }
 
     if len >= 4 {
-        let w = unsafe { (p as *const u32).read_unaligned() };
+        // SAFETY: Progressive alignment guarantees `(p & 7) == 0` whenever `len >= 4`.
+        let w = unsafe { (p as *const u32).read() };
         unsafe {
             core::arch::asm!(
                 "crc32w {crc:w}, {crc:w}, {w:w}",
@@ -327,7 +612,8 @@ unsafe fn crc32_aarch64_hw(initial: u32, data: &[u8]) -> u32 {
     }
 
     if len >= 2 {
-        let h = unsafe { (p as *const u16).read_unaligned() };
+        // SAFETY: Progressive alignment guarantees `(p & 3) == 0` whenever `len >= 2`.
+        let h = unsafe { (p as *const u16).read() };
         unsafe {
             core::arch::asm!(
                 "crc32h {crc:w}, {crc:w}, {h:w}",
@@ -355,16 +641,99 @@ unsafe fn crc32_aarch64_hw(initial: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// Hardware CRC-32/MPEG-2 over 32-bit words via ARMv8 `rbit` + `crc32w`.
+/// Hardware CRC-32/MPEG-2 over 32-bit words via 64-bit 2-word fused
+/// `rbit x; ror x, x, #32; crc32x` (4x unrolled = 8 words / 32 B per iter).
 ///
-/// Exploits bit-reversal isomorphism: reversing every input word and the
+/// Exploits bit-reversal isomorphism: reversing every 32-bit word and the
 /// accumulator maps MSB-first polynomial `0x04C1_1DB7` identically onto
-/// LSB-first `crc32w` (`0xEDB8_8320`).
+/// LSB-first IEEE `crc32x`/`crc32w` (`0xEDB8_8320`). Loading a little-endian
+/// 64-bit pair `(w1 << 32) | w0`, applying `rbit x` -> `(rbit(w0) << 32) | rbit(w1)`,
+/// then `ror x, #32` -> `(rbit(w1) << 32) | rbit(w0)`, feeds `w0` then `w1`
+/// MSB-first in a single `crc32x` instruction — halving serial `crc32` latency.
+///
+/// Handles an initial 4-byte-only-aligned word (`(ptr & 4) != 0`) before 64-bit
+/// loads so `+strict-align` bare-metal targets remain fault-free.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
 unsafe fn crc32_mpeg2_words_aarch64(words: &[u32]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &w in words {
+    let mut p = words.as_ptr();
+    let mut len = words.len();
+
+    // Peel 1 word if only 4-byte aligned so all subsequent 64-bit loads are 8-byte aligned.
+    if len >= 1 && ((p as usize) & 4) != 0 {
+        let w = unsafe { p.read() };
+        let _rev: u32;
+        unsafe {
+            core::arch::asm!(
+                "rbit {rev:w}, {w:w}",
+                "crc32w {crc:w}, {crc:w}, {rev:w}",
+                w = in(reg) w,
+                rev = lateout(reg) _rev,
+                crc = inout(reg) crc,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(1) };
+        len -= 1;
+    }
+
+    // 4x unrolled 64-bit fused loop: 8 words (32 B) / iter, 1 branch / iter.
+    if len >= 8 {
+        unsafe {
+            core::arch::asm!(
+                "subs {len}, {len}, #8",
+                ".p2align 4",
+                "1:",
+                "ldp {x0}, {x1}, [{p}], #16",
+                "ldp {x2}, {x3}, [{p}], #16",
+                "rbit {x0}, {x0}",
+                "rbit {x1}, {x1}",
+                "ror {x0}, {x0}, #32",
+                "rbit {x2}, {x2}",
+                "crc32x {crc:w}, {crc:w}, {x0}",
+                "ror {x1}, {x1}, #32",
+                "rbit {x3}, {x3}",
+                "crc32x {crc:w}, {crc:w}, {x1}",
+                "ror {x2}, {x2}, #32",
+                "crc32x {crc:w}, {crc:w}, {x2}",
+                "ror {x3}, {x3}, #32",
+                "crc32x {crc:w}, {crc:w}, {x3}",
+                "subs {len}, {len}, #8",
+                "b.hs 1b",
+                "add {len}, {len}, #8",
+                p = inout(reg) p,
+                len = inout(reg) len,
+                crc = inout(reg) crc,
+                x0 = out(reg) _,
+                x1 = out(reg) _,
+                x2 = out(reg) _,
+                x3 = out(reg) _,
+                options(nostack, readonly),
+            );
+        }
+    }
+
+    // Remaining 2-word pairs via fused 64-bit `rbit x; ror #32; crc32x` (8-byte aligned).
+    while len >= 2 {
+        let x = unsafe { (p as *const u64).read() };
+        unsafe {
+            core::arch::asm!(
+                "rbit {x}, {x}",
+                "ror {x}, {x}, #32",
+                "crc32x {crc:w}, {crc:w}, {x}",
+                x = inout(reg) x => _,
+                crc = inout(reg) crc,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        p = unsafe { p.add(2) };
+        len -= 2;
+    }
+
+    // Final trailing odd word via `rbit w; crc32w`.
+    if len == 1 {
+        let w = unsafe { p.read() };
         let _rev: u32;
         unsafe {
             core::arch::asm!(
@@ -377,6 +746,7 @@ unsafe fn crc32_mpeg2_words_aarch64(words: &[u32]) -> u32 {
             );
         }
     }
+
     crc.reverse_bits()
 }
 
@@ -1532,6 +1902,44 @@ mod tests {
             }
             assert_eq!(rcrc.reverse_bits(), expected);
         }
+
+        // Verify 64-bit 2-word fused `rbit x; ror #32; crc32x` isomorphism across lengths 0..=255
+        // and both 8-byte-aligned and 4-byte-aligned starts.
+        let mut buf = [0u32; 257];
+        let mut state = 0x1357_9BDF_2468_ACE0u64;
+        for w in &mut buf {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *w = (state >> 32) as u32;
+        }
+        for start in [0usize, 1usize] {
+            for len in 0..=255usize {
+                let slice = &buf[start..start + len];
+                let expected = crc32_mpeg2_words_portable(slice);
+                assert_eq!(crc32_mpeg2_words(slice), expected, "start={start} len={len}");
+
+                let mut rcrc = 0xFFFF_FFFFu32;
+                let mut i = 0usize;
+                if start == 1 && i < slice.len() {
+                    rcrc = !crc32_slice8(!rcrc, &slice[i].reverse_bits().to_le_bytes());
+                    i += 1;
+                }
+                while i + 2 <= slice.len() {
+                    let pair = ((slice[i + 1] as u64) << 32) | (slice[i] as u64);
+                    let fused = pair.reverse_bits().rotate_right(32);
+                    rcrc = !crc32_slice8(!rcrc, &fused.to_le_bytes());
+                    i += 2;
+                }
+                if i < slice.len() {
+                    rcrc = !crc32_slice8(!rcrc, &slice[i].reverse_bits().to_le_bytes());
+                }
+                assert_eq!(
+                    rcrc.reverse_bits(),
+                    expected,
+                    "fused isomorphism start={start} len={len}"
+                );
+            }
+        }
+        let _ = has_hw_pmull();
     }
 
     #[test]

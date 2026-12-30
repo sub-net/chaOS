@@ -147,10 +147,22 @@ const POLL_MAX_SPINS: u32 = 200_000;
 const INIT_LINK_POLL_ITERS: u32 = 256;
 #[cfg(feature = "time")]
 const INIT_LINK_POLL_TIMEOUT_NS: u64 = 50_000_000; // 50 ms bounded boot wait
-#[cfg(feature = "time")]
-const LINK_POLL_INTERVAL_NS: u64 = 500_000_000; // 500 ms runtime resync cadence
 #[cfg(not(feature = "time"))]
 const LINK_POLL_STRIDE: u32 = 4096;
+
+/// Compute the 500 ms runtime PHY link poll interval in raw monotonic counter ticks.
+#[inline]
+pub const fn link_poll_interval_ticks(tsc_hz: u64) -> u64 {
+    let half = tsc_hz / 2;
+    if half == 0 { 1 } else { half }
+}
+
+/// Return `true` when monotonic tick counter `now` has reached `deadline`
+/// (wrap-safe for intervals `< 2^63` ticks).
+#[inline]
+pub const fn tick_deadline_reached(now: u64, deadline: u64) -> bool {
+    (now.wrapping_sub(deadline) as i64) >= 0
+}
 
 /// Synthesized AXI/AHB data bus width of the DWMAC 4.20a core.
 ///
@@ -526,11 +538,13 @@ fn dma_rmb() {
 /// Full system completion barrier (`dsb sy` on AArch64) ordered before MMIO doorbells.
 #[inline]
 fn dsb_sy() {
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     #[cfg(target_arch = "aarch64")]
     unsafe {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// 64-byte cache-line-isolated DWMAC 4.x normal DMA descriptor slot
@@ -586,21 +600,44 @@ impl DwmacDesc {
         )
     }
 
+    /// Read only the hardware status/ownership word (`des3`) with a single volatile
+    /// 32-bit load and no barrier. Callers must issue [`dma_rmb()`] after observing
+    /// `DESC_OWN == 0` before reading any other descriptor fields or DMA payload.
+    #[inline]
+    pub fn read_des3_volatile(&self) -> u32 {
+        unsafe { Self::read_des3_ptr(self as *const Self) }
+    }
+
+    /// Volatile 32-bit read of `des3` from a raw descriptor pointer (no barrier).
+    #[inline]
+    unsafe fn read_des3_ptr(src: *const Self) -> u32 {
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*src).des3)) }
+    }
+
+    /// Decode a completed RX write-back status word (`des3`).
+    ///
+    /// Returns `None` while still owned by DMA, `Some(Ok(len))` on a valid
+    /// single-descriptor frame, or `Some(Err(()))` on error/truncated frame.
+    #[inline]
+    pub const fn rx_decode_des3(des3: u32) -> Option<Result<usize, ()>> {
+        if (des3 & DESC_OWN) != 0 {
+            return None;
+        }
+        let ok_bounds = (des3 & RDES3_FD) != 0 && (des3 & RDES3_LD) != 0;
+        let has_err = (des3 & RDES3_ES) != 0;
+        if !ok_bounds || has_err {
+            return Some(Err(()));
+        }
+        Some(Ok((des3 & RDES3_PL_MASK) as usize))
+    }
+
     /// Decode a completed RX write-back descriptor.
     ///
     /// Returns `None` while still owned by DMA, `Some(Ok(len))` on a valid
     /// single-descriptor frame, or `Some(Err(()))` on error/truncated frame.
     #[inline]
     pub const fn rx_decode(&self) -> Option<Result<usize, ()>> {
-        if (self.des3 & DESC_OWN) != 0 {
-            return None;
-        }
-        let ok_bounds = (self.des3 & RDES3_FD) != 0 && (self.des3 & RDES3_LD) != 0;
-        let has_err = (self.des3 & RDES3_ES) != 0;
-        if !ok_bounds || has_err {
-            return Some(Err(()));
-        }
-        Some(Ok((self.des3 & RDES3_PL_MASK) as usize))
+        Self::rx_decode_des3(self.des3)
     }
 
     /// Write the 4 hardware descriptor words (`des0..des2`, `dmb oshst`, then `des3`)
@@ -614,20 +651,6 @@ impl DwmacDesc {
             words.add(2).write_volatile(desc.des2);
             dma_wmb();
             words.add(3).write_volatile(desc.des3);
-        }
-    }
-
-    /// Read the 4 hardware descriptor words (`des3` first, `dmb oshld`, then `des0..des2`).
-    #[inline]
-    unsafe fn read_hw(src: *const Self) -> Self {
-        let words = src as *const u32;
-        unsafe {
-            let des3 = words.add(3).read_volatile();
-            dma_rmb();
-            let des0 = words.add(0).read_volatile();
-            let des1 = words.add(1).read_volatile();
-            let des2 = words.add(2).read_volatile();
-            Self::from_raw(des0, des1, des2, des3)
         }
     }
 }
@@ -672,35 +695,53 @@ impl DwmacRxRing {
     }
 
     #[inline]
-    fn sync_desc_before_doorbell(&self, idx: usize) {
-        if self.descs_nc {
-            dsb_sy();
-        } else {
-            self.descs.clean_range(idx * DESC_STRIDE, DESC_STRIDE);
-        }
-    }
-
-    #[inline]
     fn invalidate_slot(&self, idx: usize, frame_len: usize) {
         let len = frame_len.min(SLOT_STRIDE);
         self.pool.invalidate_range(idx * SLOT_STRIDE, len);
     }
 
+    #[inline]
     fn has_ready(&self) -> bool {
-        let desc = unsafe { DwmacDesc::read_hw(self.desc_ptr(self.head)) };
-        (desc.des3 & DESC_OWN) == 0
+        let des3 = unsafe { DwmacDesc::read_des3_ptr(self.desc_ptr(self.head)) };
+        (des3 & DESC_OWN) == 0
     }
 
-    fn recycle(&mut self, idx: usize) {
+    /// Re-arm RX descriptor `idx` without ringing the RX tail doorbell yet.
+    /// Callers must issue [`Self::ring_doorbell`] once after a burst of recycles.
+    #[inline]
+    fn recycle_no_doorbell(&mut self, idx: usize) {
         let phys = self.slot_phys(idx);
         unsafe {
             DwmacDesc::write_hw(self.desc_ptr(idx), DwmacDesc::rx_arm(phys));
         }
-        self.sync_desc_before_doorbell(idx);
+        if !self.descs_nc {
+            self.descs.clean_range(idx * DESC_STRIDE, DESC_STRIDE);
+        }
+    }
+
+    /// Complete descriptor writes (`dsb sy`) and kick the RX DMA engine once by
+    /// rewriting the one-past-end sentinel to `DMA_CH0_RXDESC_TAIL_PTR`.
+    #[inline]
+    fn ring_doorbell(&self) {
+        // On AArch64, `clean_range` already ends with `dsb sy` when `!descs_nc`,
+        // while NC rings (required on AArch64) issue `dsb_sy()` once per burst here.
+        #[cfg(target_arch = "aarch64")]
+        if self.descs_nc {
+            dsb_sy();
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        dsb_sy();
         // Rewrite the one-past-end sentinel to wake DMA if it suspended on OWN=0
         // without retracting the exclusive tail pointer onto an in-ring slot.
         let tail_phys = rx_init_tail_ptr(self.descs.phys());
         mmio_write32(self.base, DMA_CH0_RXDESC_TAIL_PTR, tail_phys as u32);
+    }
+
+    #[cfg(feature = "ipv6")]
+    #[inline]
+    fn recycle(&mut self, idx: usize) {
+        self.recycle_no_doorbell(idx);
+        self.ring_doorbell();
     }
 }
 
@@ -739,9 +780,10 @@ impl DwmacTxRing {
         }
     }
 
+    #[inline]
     fn can_send(&self) -> bool {
-        let cur = unsafe { DwmacDesc::read_hw(self.desc_ptr(self.head)) };
-        (cur.des3 & DESC_OWN) == 0
+        let des3 = unsafe { DwmacDesc::read_des3_ptr(self.desc_ptr(self.head)) };
+        (des3 & DESC_OWN) == 0
     }
 
     fn send_with<F>(&mut self, write_frame: F) -> bool
@@ -783,7 +825,9 @@ pub struct DwmacDriver {
     link_mode: Option<PhyLinkMode>,
     speed_clk_hook: Option<SpeedClkHook>,
     #[cfg(feature = "time")]
-    last_link_poll_ns: u64,
+    next_link_poll_ticks: u64,
+    #[cfg(feature = "time")]
+    link_poll_interval_ticks: u64,
     #[cfg(not(feature = "time"))]
     link_poll_ticks: u32,
     rx: DwmacRxRing,
@@ -969,11 +1013,11 @@ impl DwmacDriver {
     pub fn poll_link(&mut self) {
         #[cfg(feature = "time")]
         {
-            let now = crate::time::now_ns();
-            if now.saturating_sub(self.last_link_poll_ns) < LINK_POLL_INTERVAL_NS {
+            let now = crate::arch::rdtsc();
+            if !tick_deadline_reached(now, self.next_link_poll_ticks) {
                 return;
             }
-            self.last_link_poll_ns = now;
+            self.next_link_poll_ticks = now.wrapping_add(self.link_poll_interval_ticks);
         }
         #[cfg(not(feature = "time"))]
         {
@@ -1105,6 +1149,11 @@ impl DwmacDriver {
         #[cfg(not(target_arch = "aarch64"))]
         let (tx_descs_nc, rx_descs_nc) = (false, false);
 
+        #[cfg(feature = "time")]
+        let link_poll_interval_ticks = link_poll_interval_ticks(crate::time::tsc_hz());
+        #[cfg(feature = "time")]
+        let next_link_poll_ticks = crate::arch::rdtsc().wrapping_add(link_poll_interval_ticks);
+
         let mut drv = Self {
             base,
             mac,
@@ -1114,7 +1163,9 @@ impl DwmacDriver {
             link_mode: None,
             speed_clk_hook: rk3588_default_speed_clk_hook(base as u64),
             #[cfg(feature = "time")]
-            last_link_poll_ns: crate::time::now_ns(),
+            next_link_poll_ticks,
+            #[cfg(feature = "time")]
+            link_poll_interval_ticks,
             #[cfg(not(feature = "time"))]
             link_poll_ticks: 0,
             rx: DwmacRxRing {
@@ -1264,10 +1315,15 @@ impl DwmacDriver {
     {
         self.poll_link();
         let mut count = 0usize;
+        let mut recycled = 0usize;
         for _ in 0..RING_SIZE {
             let idx = self.rx.head;
-            let desc = unsafe { DwmacDesc::read_hw(self.rx.desc_ptr(idx)) };
-            let Some(res) = desc.rx_decode() else {
+            let des3 = unsafe { DwmacDesc::read_des3_ptr(self.rx.desc_ptr(idx)) };
+            if (des3 & DESC_OWN) != 0 {
+                break;
+            }
+            dma_rmb();
+            let Some(res) = DwmacDesc::rx_decode_des3(des3) else {
                 break;
             };
             self.rx.head = (idx + 1) % RING_SIZE;
@@ -1277,7 +1333,11 @@ impl DwmacDriver {
                 on_frame(&self.rx.slot(idx)[..frame_len]);
                 count += 1;
             }
-            self.rx.recycle(idx);
+            self.rx.recycle_no_doorbell(idx);
+            recycled += 1;
+        }
+        if recycled > 0 {
+            self.rx.ring_doorbell();
         }
         count
     }
@@ -1384,8 +1444,12 @@ impl Device for DwmacDriver {
         }
         loop {
             let idx = self.rx.head;
-            let desc = unsafe { DwmacDesc::read_hw(self.rx.desc_ptr(idx)) };
-            let res = desc.rx_decode()?;
+            let des3 = unsafe { DwmacDesc::read_des3_ptr(self.rx.desc_ptr(idx)) };
+            if (des3 & DESC_OWN) != 0 {
+                return None;
+            }
+            dma_rmb();
+            let res = DwmacDesc::rx_decode_des3(des3)?;
             self.rx.head = (idx + 1) % RING_SIZE;
             match res {
                 Ok(len) => {
@@ -1805,5 +1869,145 @@ mod tests {
             rk3588_clk_con1_rgmii_speed(Rk3588GmacId::Gmac1, LinkSpeed::Mbps10),
             0x0180_0100
         );
+    }
+
+    #[test]
+    fn dwmac_des3_fast_poll_and_tick_deadline_helpers() {
+        let armed = DwmacDesc::rx_arm(0x4000_1000);
+        assert_eq!(armed.read_des3_volatile(), DESC_OWN | RDES3_BUF1V);
+        assert_eq!(DwmacDesc::rx_decode_des3(armed.read_des3_volatile()), None);
+
+        let done = DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | 128);
+        assert_eq!(
+            DwmacDesc::rx_decode_des3(done.read_des3_volatile()),
+            Some(Ok(128))
+        );
+
+        let err = DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | RDES3_ES | 64);
+        assert_eq!(
+            DwmacDesc::rx_decode_des3(err.read_des3_volatile()),
+            Some(Err(()))
+        );
+
+        // 500 ms interval in raw ticks (with >= 1 floor).
+        assert_eq!(link_poll_interval_ticks(24_000_000), 12_000_000);
+        assert_eq!(link_poll_interval_ticks(62_500_000), 31_250_000);
+        assert_eq!(link_poll_interval_ticks(0), 1);
+        assert_eq!(link_poll_interval_ticks(1), 1);
+
+        // Monotonic tick deadline check, including u64::MAX wraparound.
+        assert!(!tick_deadline_reached(999, 1_000));
+        assert!(tick_deadline_reached(1_000, 1_000));
+        assert!(tick_deadline_reached(1_500, 1_000));
+        let wrap_start = u64::MAX - 100;
+        let wrap_deadline = wrap_start.wrapping_add(500);
+        assert!(!tick_deadline_reached(wrap_start, wrap_deadline));
+        assert!(!tick_deadline_reached(wrap_deadline.wrapping_sub(1), wrap_deadline));
+        assert!(tick_deadline_reached(wrap_deadline, wrap_deadline));
+        assert!(tick_deadline_reached(wrap_deadline.wrapping_add(42), wrap_deadline));
+    }
+
+    #[test]
+    fn dwmac_poll_rx_batches_doorbell_and_skips_when_idle() {
+        extern crate alloc;
+        use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+
+        let mmio_layout = Layout::from_size_align(0x2000, PAGE_SIZE).unwrap();
+        let arena_bytes = 256 * 1024;
+        let arena_layout = Layout::from_size_align(arena_bytes, PAGE_SIZE).unwrap();
+        let mmio_raw = unsafe { alloc_zeroed(mmio_layout) };
+        let arena_raw = unsafe { alloc_zeroed(arena_layout) };
+
+        let mut dma = unsafe { DmaAllocator::new(arena_raw as u64, arena_bytes as u64) };
+        let ring_bytes = (RING_SIZE * DESC_STRIDE).next_multiple_of(PAGE_SIZE);
+        let rx_descs = dma.alloc_zeroed(ring_bytes, PAGE_SIZE).unwrap();
+        let tx_descs = dma.alloc_zeroed(ring_bytes, PAGE_SIZE).unwrap();
+        let rx_pool = dma.alloc_zeroed(RING_SIZE * SLOT_STRIDE, PAGE_SIZE).unwrap();
+        let tx_pool = dma.alloc_zeroed(RING_SIZE * SLOT_STRIDE, PAGE_SIZE).unwrap();
+
+        let mut drv = DwmacDriver {
+            base: mmio_raw as usize,
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            ip_mtu: DEFAULT_IP_MTU,
+            dma_addr_bits: 32,
+            phy_addr: Some(1),
+            link_mode: Some(PhyLinkMode {
+                speed: LinkSpeed::Mbps1000,
+                duplex: LinkDuplex::Full,
+            }),
+            speed_clk_hook: None,
+            #[cfg(feature = "time")]
+            next_link_poll_ticks: crate::arch::rdtsc().wrapping_add(1u64 << 40),
+            #[cfg(feature = "time")]
+            link_poll_interval_ticks: 1u64 << 40,
+            #[cfg(not(feature = "time"))]
+            link_poll_ticks: 0,
+            rx: DwmacRxRing {
+                base: mmio_raw as usize,
+                descs: rx_descs,
+                descs_nc: true,
+                pool: rx_pool,
+                head: 0,
+            },
+            tx: DwmacTxRing {
+                base: mmio_raw as usize,
+                descs: tx_descs,
+                descs_nc: true,
+                pool: tx_pool,
+                head: 0,
+            },
+        };
+
+        // Arm all RX descriptors, then mark slots 0 (valid 64 B), 1 (error), 2 (valid 96 B) complete.
+        for i in 0..RING_SIZE {
+            let phys = drv.rx.slot_phys(i);
+            unsafe {
+                DwmacDesc::write_hw(drv.rx.desc_ptr(i), DwmacDesc::rx_arm(phys));
+            }
+        }
+        unsafe {
+            core::ptr::write_bytes(drv.rx.pool.ptr(), 0xAA, 64);
+            core::ptr::write_bytes(drv.rx.pool.ptr().add(2 * SLOT_STRIDE), 0xBB, 96);
+            DwmacDesc::write_hw(
+                drv.rx.desc_ptr(0),
+                DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | 64),
+            );
+            DwmacDesc::write_hw(
+                drv.rx.desc_ptr(1),
+                DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | RDES3_ES | 64),
+            );
+            DwmacDesc::write_hw(
+                drv.rx.desc_ptr(2),
+                DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | 96),
+            );
+        }
+
+        let mut seen = [0usize; 4];
+        let mut seen_n = 0usize;
+        let rx_count = drv.poll_rx(|frame| {
+            seen[seen_n] = frame.len();
+            seen_n += 1;
+        });
+        assert_eq!(rx_count, 2);
+        assert_eq!(&seen[..2], &[64, 96]);
+        assert_eq!(drv.rx.head, 3);
+
+        // All 3 consumed descriptors (including error slot 1) were re-armed and doorbell rang once.
+        for i in 0..3 {
+            let des3 = unsafe { DwmacDesc::read_des3_ptr(drv.rx.desc_ptr(i)) };
+            assert_eq!(des3, DESC_OWN | RDES3_BUF1V);
+        }
+        let expected_tail = rx_init_tail_ptr(drv.rx.descs.phys()) as u32;
+        assert_eq!(mmio_read32(drv.base, DMA_CH0_RXDESC_TAIL_PTR), expected_tail);
+
+        // Idle poll must not ring the RX doorbell.
+        mmio_write32(drv.base, DMA_CH0_RXDESC_TAIL_PTR, 0);
+        assert_eq!(drv.poll_rx(|_| panic!("unexpected frame")), 0);
+        assert_eq!(mmio_read32(drv.base, DMA_CH0_RXDESC_TAIL_PTR), 0);
+
+        unsafe {
+            dealloc(arena_raw, arena_layout);
+            dealloc(mmio_raw, mmio_layout);
+        }
     }
 }

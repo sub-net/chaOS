@@ -175,8 +175,12 @@ pub const fn align_cache_range(start: usize, len: usize, line_size: usize) -> (u
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
-fn dcache_line_size() -> usize {
+static DCACHE_LINE_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+fn init_dcache_line_size() -> usize {
     let ctr: u64;
     unsafe {
         core::arch::asm!(
@@ -186,7 +190,20 @@ fn dcache_line_size() -> usize {
         );
     }
     let shift = ((ctr >> 16) & 0xF) as u32;
-    (4usize << shift).max(16)
+    let line = (4usize << shift).max(16);
+    DCACHE_LINE_SIZE.store(line, core::sync::atomic::Ordering::Relaxed);
+    line
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dcache_line_size() -> usize {
+    let cached = DCACHE_LINE_SIZE.load(core::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        cached
+    } else {
+        init_dcache_line_size()
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -199,22 +216,27 @@ unsafe fn dcache_clean_range(start: usize, len: usize) {
         return;
     }
     let line = dcache_line_size();
-    let (mut addr, end) = align_cache_range(start, len, line);
+    let (addr, end) = align_cache_range(start, len, line);
+    // Leading barrier ensures prior normal stores reach cache before `dc cvac`.
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
-    while addr < end {
+    // `addr` and `end` are multiples of `line` with `end <= usize::MAX & !(line - 1)`,
+    // so `addr + line` inside `addr < end` cannot wrap.
+    if addr < end {
         unsafe {
             core::arch::asm!(
+                "1:",
                 "dc cvac, {addr}",
-                addr = in(reg) addr,
-                options(nostack, preserves_flags),
+                "add {addr}, {addr}, {line}",
+                "cmp {addr}, {end}",
+                "b.lo 1b",
+                addr = inout(reg) addr => _,
+                end = in(reg) end,
+                line = in(reg) line,
+                options(nostack),
             );
         }
-        addr = match addr.checked_add(line) {
-            Some(next) => next,
-            None => break,
-        };
     }
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
@@ -231,22 +253,25 @@ unsafe fn dcache_clean_invalidate_range(start: usize, len: usize) {
         return;
     }
     let line = dcache_line_size();
-    let (mut addr, end) = align_cache_range(start, len, line);
+    let (addr, end) = align_cache_range(start, len, line);
+    // Leading barrier orders prior memory accesses before `dc civac`.
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
-    while addr < end {
+    if addr < end {
         unsafe {
             core::arch::asm!(
+                "1:",
                 "dc civac, {addr}",
-                addr = in(reg) addr,
-                options(nostack, preserves_flags),
+                "add {addr}, {addr}, {line}",
+                "cmp {addr}, {end}",
+                "b.lo 1b",
+                addr = inout(reg) addr => _,
+                end = in(reg) end,
+                line = in(reg) line,
+                options(nostack),
             );
         }
-        addr = match addr.checked_add(line) {
-            Some(next) => next,
-            None => break,
-        };
     }
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));

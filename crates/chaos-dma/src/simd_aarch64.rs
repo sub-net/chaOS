@@ -8,6 +8,8 @@ use core::arch::asm;
 
 use super::{ENTRIES_PER_PAGE, PAGE_SIZE};
 
+const _: () = assert!(PAGE_SIZE == 0x1000);
+
 /// Zero `len` bytes starting at `ptr` using 64 B/iter NEON `stp` (never `dc zva`).
 ///
 /// # Safety
@@ -42,7 +44,8 @@ pub(crate) unsafe fn fast_zero_bytes(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Copy `len` non-overlapping bytes from `src` to `dst` using 64 B/iter NEON `ldp`/`stp`.
+/// Copy `len` non-overlapping bytes from `src` to `dst` using a 1-branch
+/// bottom-tested 64 B/iter NEON `ldp`/`stp` loop with branchless overlapping tail.
 ///
 /// # Safety
 /// `src..src+len` and `dst..dst+len` must be valid, non-overlapping Normal memory.
@@ -61,14 +64,12 @@ pub(crate) unsafe fn fast_copy_bytes(dst: *mut u8, src: *const u8, len: usize) {
     unsafe {
         asm!(
             "1:",
-            "cmp {d}, {d_tail}",
-            "b.hs 2f",
             "ldp q0, q1, [{s}], #32",
             "ldp q2, q3, [{s}], #32",
             "stp q0, q1, [{d}], #32",
             "stp q2, q3, [{d}], #32",
-            "b 1b",
-            "2:",
+            "cmp {d}, {d_tail}",
+            "b.lo 1b",
             "ldp q0, q1, [{s_tail}]",
             "ldp q2, q3, [{s_tail}, #32]",
             "stp q0, q1, [{d_tail}]",
@@ -86,32 +87,32 @@ pub(crate) unsafe fn fast_copy_bytes(dst: *mut u8, src: *const u8, len: usize) {
     }
 }
 
-#[inline]
+#[inline(always)]
 unsafe fn fill_radix3_level_neon(
-    ptr: *mut u64,
-    base_phys: u64,
+    mut ptr: *mut u64,
+    mut addr: u64,
     fill_count: usize,
     total_entries: usize,
 ) {
-    let chunks8 = fill_count / 8;
+    let chunks8 = fill_count >> 3;
     if chunks8 > 0 {
-        let init: [u64; 8] = [
-            base_phys,
-            base_phys + PAGE_SIZE as u64,
-            base_phys + 2 * PAGE_SIZE as u64,
-            base_phys + 3 * PAGE_SIZE as u64,
-            base_phys + 4 * PAGE_SIZE as u64,
-            base_phys + 5 * PAGE_SIZE as u64,
-            base_phys + 6 * PAGE_SIZE as u64,
-            base_phys + 7 * PAGE_SIZE as u64,
-        ];
-        let step_val: u64 = (8 * PAGE_SIZE) as u64;
-
+        // Construct v0..v3 directly in NEON registers (zero stack spill, zero literal loads):
+        //   v0 = [addr,          addr + 0x1000]
+        //   v1 = [addr + 0x2000, addr + 0x3000]
+        //   v2 = [addr + 0x4000, addr + 0x5000]
+        //   v3 = [addr + 0x6000, addr + 0x7000]
+        //   v4 = [0x8000,        0x8000]
         unsafe {
             asm!(
-                "ldp q0, q1, [{init}]",
-                "ldp q2, q3, [{init}, #32]",
-                "dup v4.2d, {step}",
+                "fmov d0, {addr}",
+                "add {tmp}, {addr}, #0x1000",
+                "mov v0.d[1], {tmp}",
+                "mov {tmp}, #0x2000",
+                "dup v4.2d, {tmp}",
+                "add v1.2d, v0.2d, v4.2d",
+                "add v2.2d, v1.2d, v4.2d",
+                "add v3.2d, v2.2d, v4.2d",
+                "shl v4.2d, v4.2d, #2",
                 "1:",
                 "stp q0, q1, [{p}], #32",
                 "stp q2, q3, [{p}], #32",
@@ -121,10 +122,11 @@ unsafe fn fill_radix3_level_neon(
                 "add v3.2d, v3.2d, v4.2d",
                 "subs {n}, {n}, #1",
                 "b.ne 1b",
-                init = in(reg) init.as_ptr(),
-                step = in(reg) step_val,
-                p = inout(reg) ptr => _,
+                "fmov {addr}, d0",
+                addr = inout(reg) addr,
+                p = inout(reg) ptr,
                 n = inout(reg) chunks8 => _,
+                tmp = out(reg) _,
                 out("v0") _,
                 out("v1") _,
                 out("v2") _,
@@ -135,19 +137,53 @@ unsafe fn fill_radix3_level_neon(
         }
     }
 
-    let filled = chunks8 * 8;
-    let mut addr = base_phys + (filled * PAGE_SIZE) as u64;
-    for i in filled..fill_count {
+    let rem = fill_count & 7;
+    if rem > 0 {
         unsafe {
-            *ptr.add(i) = addr;
+            asm!(
+                "1:",
+                "str {addr}, [{p}], #8",
+                "add {addr}, {addr}, #0x1000",
+                "subs {rem}, {rem}, #1",
+                "b.ne 1b",
+                addr = inout(reg) addr => _,
+                p = inout(reg) ptr,
+                rem = inout(reg) rem => _,
+                options(nostack),
+            );
         }
-        addr += PAGE_SIZE as u64;
     }
 
     let tail = total_entries - fill_count;
-    if tail > 0 {
+    if tail >= 8 {
+        let loop_end = unsafe { (ptr as *mut u8).add((tail << 3) - 64) };
         unsafe {
-            fast_zero_bytes(ptr.add(fill_count) as *mut u8, tail * 8);
+            asm!(
+                "movi v0.16b, #0",
+                "1:",
+                "stp q0, q0, [{p}], #32",
+                "stp q0, q0, [{p}], #32",
+                "cmp {p}, {loop_end}",
+                "b.lo 1b",
+                "stp q0, q0, [{loop_end}]",
+                "stp q0, q0, [{loop_end}, #32]",
+                p = inout(reg) ptr => _,
+                loop_end = in(reg) loop_end,
+                out("v0") _,
+                options(nostack),
+            );
+        }
+    } else if tail > 0 {
+        unsafe {
+            asm!(
+                "1:",
+                "str xzr, [{p}], #8",
+                "subs {n}, {n}, #1",
+                "b.ne 1b",
+                p = inout(reg) ptr => _,
+                n = inout(reg) tail => _,
+                options(nostack),
+            );
         }
     }
 }

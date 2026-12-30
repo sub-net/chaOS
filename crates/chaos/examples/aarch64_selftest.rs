@@ -466,27 +466,31 @@ mod guest_app {
 
     fn verify_crc32_hw() {
         let hw = chaos::crc32::has_hw_crc32();
+        let pmull = chaos::crc32::has_hw_pmull();
         let ieee = chaos::crc32::crc32(b"123456789");
         let ieee_sw = chaos::crc32::crc32_slice8(0, b"123456789");
         if !hw || ieee != 0xCBF4_3926 || ieee != ieee_sw {
             kprintln!(
-                "[selftest] crc32_hw=FAIL hw={} ieee={:#010x} sw={:#010x}",
+                "[selftest] crc32_hw=FAIL hw={} pmull={} ieee={:#010x} sw={:#010x}",
                 hw,
+                pmull,
                 ieee,
                 ieee_sw,
             );
             return;
         }
 
-        let mut buf = [0u8; 96];
+        // Exercise IEEE 802.3 across lengths 0..=2048 B (both FEAT_CRC32 and FEAT_PMULL
+        // paths) and unaligned offsets 0..16 vs portable `crc32_slice8`.
+        let mut buf = vec![0u8; 2048 + 16];
         let mut x = 0x1234_5678_9ABC_DEF0u64;
         for b in &mut buf {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
             *b = (x >> 56) as u8;
         }
 
-        for off in 0..8usize {
-            for len in 0..=73usize {
+        for len in 0..=2048usize {
+            for off in [0usize, len & 15] {
                 let slice = &buf[off..off + len];
                 let got = chaos::crc32::crc32(slice);
                 let exp = chaos::crc32::crc32_slice8(0, slice);
@@ -503,8 +507,31 @@ mod guest_app {
             }
         }
 
-        for &split in &[1usize, 7, 15, 31, 32, 64] {
-            let full = &buf[3..76];
+        const EDGE_LENS: &[usize] = &[
+            0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 135, 143,
+            144, 145, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 1500, 2047,
+            2048,
+        ];
+        for off in 0..16usize {
+            for &len in EDGE_LENS {
+                let slice = &buf[off..off + len];
+                let got = chaos::crc32::crc32(slice);
+                let exp = chaos::crc32::crc32_slice8(0, slice);
+                if got != exp {
+                    kprintln!(
+                        "[selftest] crc32_hw=FAIL op=ieee_edge off={} len={} got={:#010x} exp={:#010x}",
+                        off,
+                        len,
+                        got,
+                        exp,
+                    );
+                    return;
+                }
+            }
+        }
+
+        for &split in &[1usize, 7, 15, 31, 32, 64, 127, 128, 129, 255, 512, 1024] {
+            let full = &buf[3..2051];
             let expected = chaos::crc32::crc32_slice8(0, full);
             let partial = chaos::crc32::crc32_update(0, &full[..split]);
             let combined = chaos::crc32::crc32_update(partial, &full[split..]);
@@ -543,9 +570,40 @@ mod guest_app {
             last_mpeg2 = got;
         }
 
+        // Exercise 64-bit fused `crc32_mpeg2_words` across lengths 0..=255 words at BOTH
+        // 8-byte-aligned and 4-byte-only-aligned subslice offsets.
+        let mut words_buf = vec![0u32; 258];
+        for w in &mut words_buf {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *w = (x >> 32) as u32;
+        }
+        let base_misaligned = ((words_buf.as_ptr() as usize) & 4) != 0;
+        let off_align8 = usize::from(base_misaligned);
+        let off_align4 = usize::from(!base_misaligned);
+        for (align, off) in [(8usize, off_align8), (4usize, off_align4)] {
+            let sub = &words_buf[off..];
+            debug_assert_eq!((sub.as_ptr() as usize) & 7, if align == 8 { 0 } else { 4 });
+            for len in 0..=255usize {
+                let slice = &sub[..len];
+                let got = chaos::crc32::crc32_mpeg2_words(slice);
+                let sw = chaos::crc32::crc32_mpeg2_words_portable(slice);
+                if got != sw {
+                    kprintln!(
+                        "[selftest] crc32_hw=FAIL op=mpeg2_sweep align={} len={} got={:#010x} sw={:#010x}",
+                        align,
+                        len,
+                        got,
+                        sw,
+                    );
+                    return;
+                }
+            }
+        }
+
         kprintln!(
-            "[selftest] crc32_hw=OK hw={} ieee={:#010x} mpeg2={:#010x}",
+            "[selftest] crc32_hw=OK hw={} pmull={} ieee={:#010x} mpeg2={:#010x}",
             hw,
+            pmull,
             ieee,
             last_mpeg2,
         );
