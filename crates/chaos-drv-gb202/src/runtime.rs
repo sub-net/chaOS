@@ -37,7 +37,7 @@ use crate::rm_client::{
 };
 use crate::telemetry::{
     ClkOffsetResult, RusdRegion, apply_clock_offsets, apply_gpc_clk_max, boost_p0_clocks,
-    query_telemetry, set_tgp_power_limit, set_tgp_power_limit_mw,
+    query_telemetry, set_p0_boost, set_tgp_power_limit, set_tgp_power_limit_mw,
 };
 use crate::vaspace::{
     CLIENT_VA_BASE, SHADER_LMEM_WINDOW_VA, SHADER_SMEM_WINDOW_VA, alloc_split_vas_root,
@@ -777,6 +777,26 @@ impl BlackwellRuntime {
             self.power_limit_mw,
             self.vram_used_mib(),
             self.rusd.as_ref(),
+        )
+    }
+
+    /// Request (`enable = true`) or clear (`enable = false`) P0 maximum compute clocks via GSP-RM.
+    /// Clearing the CUDA P0 boost lets GSP-RM step down to idle P-states (e.g. P8) when no work runs.
+    pub fn set_p0_boost(
+        &self,
+        bar0: &MmioRegion,
+        session: &mut GspSession,
+        enable: bool,
+        log_sink: &mut impl Write,
+    ) -> (u32, u32, u32) {
+        set_p0_boost(
+            bar0,
+            session,
+            HANDLES.client,
+            HANDLES.subdev,
+            enable,
+            2_000_000,
+            log_sink,
         )
     }
 

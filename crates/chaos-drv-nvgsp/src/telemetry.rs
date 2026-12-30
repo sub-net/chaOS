@@ -420,16 +420,26 @@ impl GpuTelemetry {
     }
 }
 
-/// Request P0 maximum compute clocks via `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X`
-/// (`0x2080_0A9A`) and log the transition.
-pub fn boost_p0_clocks(
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX (0x2) | CUDA_YES (0x10) | CUDA_PRIORITY_HIGH (0x40)`.
+const PERF_BOOST_FLAGS_BOOST_MAX_CUDA: u32 = 0x0000_0052;
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR (0x0) | CUDA_YES (0x10) | CUDA_PRIORITY_HIGH (0x40)`.
+const PERF_BOOST_FLAGS_CLEAR_CUDA: u32 = 0x0000_0050;
+/// `NV2080_CTRL_PERF_BOOST_DURATION_INFINITE`: holds boost until explicitly cleared.
+const PERF_BOOST_DURATION_INFINITE: u32 = 0xFFFF_FFFF;
+
+/// Request (`enable = true`) or clear (`enable = false`) P0 maximum compute clocks via
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (`0x2080_0A9A`) and log the transition.
+/// Returns `(pstate_before, rm_status_or_0xffff_ffff, pstate_after)`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_p0_boost(
     bar0: &MmioRegion,
     session: &mut GspSession,
     client: u32,
     subdev: u32,
+    enable: bool,
     max_polls: u32,
     log_sink: &mut impl Write,
-) {
+) -> (u32, u32, u32) {
     let mut pstate_before = [0u8; 4];
     let _ = session.rm_control_inout(
         bar0,
@@ -439,9 +449,14 @@ pub fn boost_p0_clocks(
         &mut pstate_before,
         max_polls,
     );
+    let (flags, duration) = if enable {
+        (PERF_BOOST_FLAGS_BOOST_MAX_CUDA, PERF_BOOST_DURATION_INFINITE)
+    } else {
+        (PERF_BOOST_FLAGS_CLEAR_CUDA, 0u32)
+    };
     let mut boost_p = [0u8; 8];
-    boost_p[0..4].copy_from_slice(&0x0000_0052u32.to_le_bytes());
-    boost_p[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    boost_p[0..4].copy_from_slice(&flags.to_le_bytes());
+    boost_p[4..8].copy_from_slice(&duration.to_le_bytes());
     let boost_st = session.rm_control_inout(
         bar0,
         client,
@@ -459,13 +474,34 @@ pub fn boost_p0_clocks(
         &mut pstate_after,
         max_polls,
     );
+    let before = u32::from_le_bytes(pstate_before);
+    let after = u32::from_le_bytes(pstate_after);
     let _ = writeln!(
         log_sink,
-        "[perf] P-state before={:#x} boost_st={:?} after={:#x}",
-        u32::from_le_bytes(pstate_before),
+        "[perf] P-state {} before={:#x} boost_st={:?} after={:#x}",
+        if enable { "boost" } else { "clear" },
+        before,
         boost_st,
-        u32::from_le_bytes(pstate_after),
+        after,
     );
+    let st_code = match boost_st {
+        Ok(st) => st,
+        Err(_) => 0xFFFF_FFFF,
+    };
+    (before, st_code, after)
+}
+
+/// Request P0 maximum compute clocks via `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X`
+/// (`0x2080_0A9A`) and log the transition.
+pub fn boost_p0_clocks(
+    bar0: &MmioRegion,
+    session: &mut GspSession,
+    client: u32,
+    subdev: u32,
+    max_polls: u32,
+    log_sink: &mut impl Write,
+) {
+    let _ = set_p0_boost(bar0, session, client, subdev, true, max_polls, log_sink);
 }
 
 /// VBIOS programmable VF offset bounds for one clock domain (`0x2080_9029`).
