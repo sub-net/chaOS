@@ -39,9 +39,13 @@ const GICD_CTLR_RWP: u32 = 1 << 31;
 
 // GICR (Redistributor) register offsets
 #[cfg(target_arch = "aarch64")]
+const GICR_IIDR: usize = 0x0004;
+#[cfg(target_arch = "aarch64")]
 const GICR_TYPER: usize = 0x0008;
 #[cfg(target_arch = "aarch64")]
 const GICR_WAKER: usize = 0x0014;
+#[cfg(target_arch = "aarch64")]
+const GICR_PWRR: usize = 0x0024;
 #[cfg(target_arch = "aarch64")]
 const GICR_SGI_OFFSET: usize = 0x1_0000;
 #[cfg(target_arch = "aarch64")]
@@ -52,6 +56,19 @@ const GICR_ISENABLER0: usize = 0x0100;
 const GICR_IPRIORITYR: usize = 0x0400;
 #[cfg(target_arch = "aarch64")]
 const GICR_IGRPMODR0: usize = 0x0D00;
+
+#[cfg(any(target_arch = "aarch64", test))]
+const GICR_IIDR_IMPLEMENTER_ARM: u32 = 0x43B;
+#[cfg(any(target_arch = "aarch64", test))]
+const GICR_IIDR_PRODUCT_GIC600: u32 = 0x02;
+#[cfg(any(target_arch = "aarch64", test))]
+const GICR_IIDR_PRODUCT_GIC600AE: u32 = 0x03;
+#[cfg(any(target_arch = "aarch64", test))]
+const GICR_IIDR_PRODUCT_GIC700: u32 = 0x04;
+#[cfg(target_arch = "aarch64")]
+const GICR_PWRR_RDPD: u32 = 1 << 0;
+#[cfg(target_arch = "aarch64")]
+const GICR_PWRR_RDGPO: u32 = 1 << 3;
 
 #[cfg(target_arch = "aarch64")]
 const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
@@ -66,8 +83,26 @@ const GICR_TYPER_LAST: u64 = 1 << 4;
 const GIC_WAIT_MAX_SPINS: u32 = 1_000_000;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static GICD_BASE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GICD_BASE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GICR_REGION_BASE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GICR_REGION_SIZE: AtomicU64 = AtomicU64::new(0);
 static GICR_CORE_BASE: AtomicU64 = AtomicU64::new(0);
+static SECONDARY_INIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_SECONDARY_GICR_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Return `true` when `GICR_IIDR` identifies an ARM GIC-600/600AE/700 redistributor
+/// that implements `GICR_PWRR` (`+0x0024`, `RDPD`/`RDAG` power control).
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline]
+const fn is_gic600_family_iidr(iidr: u32) -> bool {
+    let implementer = iidr & 0xFFF;
+    let product = (iidr >> 24) & 0xFF;
+    implementer == GICR_IIDR_IMPLEMENTER_ARM
+        && matches!(
+            product,
+            GICR_IIDR_PRODUCT_GIC600 | GICR_IIDR_PRODUCT_GIC600AE | GICR_IIDR_PRODUCT_GIC700
+        )
+}
 
 /// Summary of the initialized GICv3 controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +121,67 @@ pub const fn mpidr_to_gicr_affinity(mpidr: u64) -> u32 {
     (aff3 << 24) | aff2_0
 }
 
-/// Return `true` when GICv3 has been initialized on the current core.
+/// Return `true` when GICv3 has been initialized on the boot core.
 #[inline]
 pub fn is_initialized() -> bool {
     INITIALIZED.load(Ordering::Acquire)
+}
+
+/// Return `true` when GICv3 is initialized globally AND enabled on the calling CPU
+/// (`ICC_SRE_EL1.SRE == 1` and `ICC_IGRPEN1_EL1.Enable == 1`).
+///
+/// Must be checked before entering `WFI` on any core so a secondary core whose
+/// GICR / CPU interface failed to initialize can never deadlock in `WFI`.
+#[inline]
+pub fn is_ready_on_current_core() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !INITIALIZED.load(Ordering::Acquire) {
+            return false;
+        }
+        let sre: u64;
+        unsafe {
+            core::arch::asm!(
+                "mrs {sre}, S3_0_C12_C12_5",
+                sre = out(reg) sre,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if (sre & 1) == 0 {
+            return false;
+        }
+        let grp1: u64;
+        unsafe {
+            core::arch::asm!(
+                "mrs {grp1}, S3_0_C12_C12_7",
+                grp1 = out(reg) grp1,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        (grp1 & 1) != 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        INITIALIZED.load(Ordering::Acquire)
+    }
+}
+
+/// Return the boot core's Redistributor physical base address (`0` if uninitialized).
+#[inline]
+pub fn boot_gicr_base() -> u64 {
+    GICR_CORE_BASE.load(Ordering::Acquire)
+}
+
+/// Return the number of secondary cores whose GICR + `ICC_*_EL1` were initialized via [`init_secondary`].
+#[inline]
+pub fn secondary_init_count() -> u64 {
+    SECONDARY_INIT_COUNT.load(Ordering::Acquire)
+}
+
+/// Return the physical Redistributor base address of the most recently initialized secondary core.
+#[inline]
+pub fn last_secondary_gicr_base() -> u64 {
+    LAST_SECONDARY_GICR_BASE.load(Ordering::Acquire)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -123,46 +215,48 @@ unsafe fn mmio_write64(base: u64, off: usize, val: u64) {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn wait_gicd_rwp(gicd: u64) {
+fn wait_gicd_rwp(gicd: u64) -> bool {
     for _ in 0..GIC_WAIT_MAX_SPINS {
         if (unsafe { mmio_read32(gicd, GICD_CTLR) } & GICD_CTLR_RWP) == 0 {
-            return;
+            return true;
         }
         core::hint::spin_loop();
     }
+    false
 }
 
-/// Initialize the GICv3 Distributor, current-core Redistributor, Generic Timer
-/// PPIs (27 & 30), and EL1 `ICC_*_EL1` CPU system-register interface.
+/// ARM GIC-600/600AE/700 Redistributor power-on sequence (TRM §§3.6.1 & 4.4.5):
+/// clear `GICR_PWRR.RDPD` (bit 0) and poll `RDPD == 0 && RDGPO (bit 3) == 0`,
+/// re-issuing the write if ignored during an active group transition.
 ///
-/// # Safety
-/// Must be called at EL1 with `gicd_base` and `[gicr_base, gicr_base + gicr_size)`
-/// pointing to valid GICv3 MMIO apertures.
+/// Returns `true` when powered on (or when not a GIC-600 family / Secure-only RAZ),
+/// and `false` on timeout so callers fail closed instead of proceeding to `GICR_WAKER`.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn init(gicd_base: u64, gicr_base: u64, gicr_size: u64) -> Option<Gicv3Info> {
-    if gicd_base == 0 || gicr_base == 0 || gicr_size < 0x2_0000 {
-        return None;
+unsafe fn power_up_gic600_redistributor(rd_base: u64) -> bool {
+    let iidr = unsafe { mmio_read32(rd_base, GICR_IIDR) };
+    if !is_gic600_family_iidr(iidr) {
+        return true;
     }
-    if !unsafe { crate::paging::ensure_identity_mapped_mmio(gicd_base, 0x1_0000) } {
-        return None;
+    let pwrr = unsafe { mmio_read32(rd_base, GICR_PWRR) };
+    if (pwrr & (GICR_PWRR_RDPD | GICR_PWRR_RDGPO)) == 0 {
+        return true;
     }
-    if !unsafe { crate::paging::ensure_identity_mapped_mmio(gicr_base, gicr_size) } {
-        return None;
+    for _ in 0..GIC_WAIT_MAX_SPINS {
+        unsafe {
+            mmio_write32(rd_base, GICR_PWRR, 0);
+        }
+        let cur = unsafe { mmio_read32(rd_base, GICR_PWRR) };
+        if (cur & (GICR_PWRR_RDPD | GICR_PWRR_RDGPO)) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
     }
+    false
+}
 
-    // 1. Distributor: disable, wait RWP, enable ARE_NS | EnableGrp1NS, wait RWP.
-    unsafe {
-        mmio_write32(gicd_base, GICD_CTLR, 0);
-        wait_gicd_rwp(gicd_base);
-        mmio_write32(
-            gicd_base,
-            GICD_CTLR,
-            GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_GRP1_NS,
-        );
-        wait_gicd_rwp(gicd_base);
-    }
-
-    // 2. Locate this core's Redistributor frame by matching MPIDR affinity against GICR_TYPER.
+#[cfg(target_arch = "aarch64")]
+unsafe fn init_current_core_gicr(gicr_base: u64, gicr_size: u64) -> Option<(u64, u32)> {
+    // Locate this core's Redistributor frame by matching MPIDR affinity against GICR_TYPER.
     let target_aff = mpidr_to_gicr_affinity(crate::arch::mpidr_affinity());
     let gicr_end = gicr_base.checked_add(gicr_size)?;
     let mut rd = gicr_base;
@@ -188,19 +282,30 @@ pub unsafe fn init(gicd_base: u64, gicr_base: u64, gicr_size: u64) -> Option<Gic
 
     let rd_base = found_rd?;
 
-    // 3. Wake Redistributor (`ProcessorSleep = 0`, wait `ChildrenAsleep == 0`).
+    // ARM GIC-600/600AE/700: power on Redistributor (`RDPD == 0 && RDGPO == 0`)
+    // before touching `GICR_WAKER`; fail closed on timeout.
+    if !unsafe { power_up_gic600_redistributor(rd_base) } {
+        return None;
+    }
+
+    // Wake Redistributor (`ProcessorSleep = 0`, wait `ChildrenAsleep == 0`); fail closed on timeout.
+    let mut awake = false;
     unsafe {
         let waker = mmio_read32(rd_base, GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP;
         mmio_write32(rd_base, GICR_WAKER, waker);
         for _ in 0..GIC_WAIT_MAX_SPINS {
             if (mmio_read32(rd_base, GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP) == 0 {
+                awake = true;
                 break;
             }
             core::hint::spin_loop();
         }
     }
+    if !awake {
+        return None;
+    }
 
-    // 4. Configure SGI/PPI bank: Group 1 Non-Secure, priority 0x80, enable PPI 27 & 30.
+    // Configure SGI/PPI bank: Group 1 Non-Secure, priority 0x80, enable PPI 27 & 30.
     let sgi_base = rd_base + GICR_SGI_OFFSET as u64;
     unsafe {
         mmio_write32(sgi_base, GICR_IGROUPR0, 0xFFFF_FFFF);
@@ -214,7 +319,7 @@ pub unsafe fn init(gicd_base: u64, gicr_base: u64, gicr_size: u64) -> Option<Gic
         );
     }
 
-    // 5. Enable EL1 GICv3 CPU system-register interface (`ICC_*_EL1`).
+    // Enable EL1 GICv3 CPU system-register interface (`ICC_*_EL1`).
     unsafe {
         core::arch::asm!(
             "mrs x9, S3_0_C12_C12_5",       // ICC_SRE_EL1
@@ -233,10 +338,78 @@ pub unsafe fn init(gicd_base: u64, gicr_base: u64, gicr_size: u64) -> Option<Gic
         );
     }
 
+    Some((rd_base, target_aff))
+}
+
+/// Initialize the GICv3 Distributor, current-core Redistributor, Generic Timer
+/// PPIs (27 & 30), and EL1 `ICC_*_EL1` CPU system-register interface.
+///
+/// # Safety
+/// Must be called at EL1 with `gicd_base` and `[gicr_base, gicr_base + gicr_size)`
+/// pointing to valid GICv3 MMIO apertures.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn init(gicd_base: u64, gicr_base: u64, gicr_size: u64) -> Option<Gicv3Info> {
+    if gicd_base == 0 || gicr_base == 0 || gicr_size < 0x2_0000 {
+        return None;
+    }
+    if !unsafe { crate::paging::ensure_identity_mapped_mmio(gicd_base, 0x1_0000) } {
+        return None;
+    }
+    if !unsafe { crate::paging::ensure_identity_mapped_mmio(gicr_base, gicr_size) } {
+        return None;
+    }
+
+    // 1. Distributor: disable, wait RWP, enable ARE_NS | EnableGrp1NS, wait RWP.
+    unsafe {
+        mmio_write32(gicd_base, GICD_CTLR, 0);
+    }
+    if !wait_gicd_rwp(gicd_base) {
+        return None;
+    }
+    unsafe {
+        mmio_write32(
+            gicd_base,
+            GICD_CTLR,
+            GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_GRP1_NS,
+        );
+    }
+    if !wait_gicd_rwp(gicd_base) {
+        return None;
+    }
+
+    // 2. Wake boot core's Redistributor + PPIs + ICC_*_EL1 interface.
+    let (rd_base, target_aff) = unsafe { init_current_core_gicr(gicr_base, gicr_size) }?;
+
     GICD_BASE.store(gicd_base, Ordering::Release);
+    GICR_REGION_BASE.store(gicr_base, Ordering::Release);
+    GICR_REGION_SIZE.store(gicr_size, Ordering::Release);
     GICR_CORE_BASE.store(rd_base, Ordering::Release);
     INITIALIZED.store(true, Ordering::Release);
 
+    Some(Gicv3Info {
+        gicd_base,
+        gicr_base: rd_base,
+        mpidr_affinity: target_aff,
+    })
+}
+
+/// Wake the calling secondary CPU's own GICv3/GIC-600 Redistributor (matched via
+/// `MPIDR_EL1` against `GICR_TYPER`), enable timer PPIs 27 & 30, and initialize its
+/// EL1 `ICC_*_EL1` CPU system-register interface.
+///
+/// # Safety
+/// Must be called on a secondary AArch64 CPU at EL1 after [`init`] succeeded on the boot core.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn init_secondary() -> Option<Gicv3Info> {
+    if !is_initialized() {
+        return None;
+    }
+    let gicd_base = GICD_BASE.load(Ordering::Acquire);
+    let gicr_base = GICR_REGION_BASE.load(Ordering::Acquire);
+    let gicr_size = GICR_REGION_SIZE.load(Ordering::Acquire);
+    let (rd_base, target_aff) = unsafe { init_current_core_gicr(gicr_base, gicr_size) }?;
+    LAST_SECONDARY_GICR_BASE.store(rd_base, Ordering::Release);
+    SECONDARY_INIT_COUNT.fetch_add(1, Ordering::AcqRel);
     Some(Gicv3Info {
         gicd_base,
         gicr_base: rd_base,
@@ -304,7 +477,24 @@ pub fn eoi_irq(intid: u32) {
 #[cfg(not(target_arch = "aarch64"))]
 #[allow(dead_code)]
 pub unsafe fn init(_gicd_base: u64, _gicr_base: u64, _gicr_size: u64) -> Option<Gicv3Info> {
-    let _ = (&GICD_BASE, &GICR_CORE_BASE);
+    let _ = (
+        &GICD_BASE,
+        &GICR_REGION_BASE,
+        &GICR_REGION_SIZE,
+        &GICR_CORE_BASE,
+        &SECONDARY_INIT_COUNT,
+        &LAST_SECONDARY_GICR_BASE,
+    );
+    None
+}
+
+/// No-op on non-AArch64 targets.
+///
+/// # Safety
+/// Always safe on non-AArch64 targets; signature matches AArch64 [`init_secondary`].
+#[cfg(not(target_arch = "aarch64"))]
+#[allow(dead_code)]
+pub unsafe fn init_secondary() -> Option<Gicv3Info> {
     None
 }
 
@@ -318,5 +508,18 @@ mod tests {
         assert_eq!(mpidr_to_gicr_affinity(0x8000_0102), 0x0000_0102);
         // Aff3=0x12, Aff2=0x34, Aff1=0x56, Aff0=0x78
         assert_eq!(mpidr_to_gicr_affinity(0x0000_0012_8034_5678), 0x1234_5678);
+    }
+
+    #[test]
+    fn gic600_family_iidr_detection() {
+        // ARM GIC-600 (ProductID=0x02, Implementer=0x43B) -> true
+        assert!(is_gic600_family_iidr(0x0200_043B));
+        // ARM GIC-600AE (ProductID=0x03) and GIC-700 (ProductID=0x04) -> true
+        assert!(is_gic600_family_iidr(0x0300_043B));
+        assert!(is_gic600_family_iidr(0x0400_043B));
+        // QEMU GICv3 default (ProductID=0x00, Implementer=0x43B) -> false
+        assert!(!is_gic600_family_iidr(0x0000_043B));
+        // Non-ARM implementer -> false
+        assert!(!is_gic600_family_iidr(0x0200_0123));
     }
 }

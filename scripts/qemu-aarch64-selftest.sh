@@ -5,9 +5,11 @@ set -euo pipefail
 # Proves:
 #   Case 1 (nominal): EL2->EL1 drop, CPACR_EL1 FP/NEON, 4-level identity MMU,
 #                     PL011 UART, VBAR_EL1, FDT parsing, linked_list_allocator heap,
-#                     CNTVCT_EL0/CNTFRQ_EL0 monotonic clock, GPEX PCIe ECAM + BAR
-#                     assignment, virtio-rng-pci, virtio-net-pci + smoltcp IPv6/UDP
-#                     (CHAOS-AARCH64-PING <-> CHAOS-AARCH64-PONG), clean PSCI SYSTEM_OFF.
+#                     CNTVCT_EL0/CNTFRQ_EL0 monotonic clock, GICv3 timer WFI wakeup,
+#                     PSCI CPU_ON secondary core wakeup + CPU_OFF, chaos-dma NEON +
+#                     dc cvac/civac cache sync, chaos-crc32 ARMv8 FEAT_CRC32 IEEE +
+#                     MPEG-2, GPEX PCIe ECAM + BAR assignment, virtio-rng-pci,
+#                     virtio-net-pci + smoltcp IPv6/UDP (PING <-> PONG), PSCI SYSTEM_OFF.
 #   Case 2 (fault):   `-append "fault=da"` unmapped VA 0x40_4000_0000 -> VBAR_EL1
 #                     Data Abort (ESR_EL1 EC=0x25, FAR_EL1) + clean PSCI SYSTEM_OFF.
 
@@ -150,6 +152,10 @@ for pat in \
     "[selftest] time=OK" \
     "[selftest] gicv3_timer=OK" \
     "[selftest] smp=OK cores=2 enabled=2" \
+    "[selftest] psci_cpu_on=OK target=1 online=1 mpidr=0x1 vbar=0x0000000040200800 gicr=0x080c0000 affinity_info=OFF" \
+    "[selftest] mmu_nc_split=OK nc_attr=0x44 neighbor_attr=0xff guard=OK" \
+    "[selftest] dma_neon=OK" \
+    "[selftest] crc32_hw=OK hw=true ieee=0xcbf43926 mpeg2=0xfe172f9f" \
     "[selftest] rng=OK source=virtio-rng hw=true" \
     "[selftest] udp_ipv6=OK rx=18 tx=18" \
     "[selftest] PASS_SHUTDOWN"

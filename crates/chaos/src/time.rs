@@ -195,7 +195,7 @@ pub fn delay_us(us: u64) {
 /// when timer interrupts are unavailable.
 pub fn wait_until_ticks(target_ticks: u64) -> bool {
     #[cfg(all(target_arch = "aarch64", feature = "idt"))]
-    if crate::gicv3::is_initialized() {
+    if crate::gicv3::is_ready_on_current_core() {
         let mut slept = false;
         while rdtsc() < target_ticks {
             arch::arm_vtimer_cval(target_ticks);

@@ -22,6 +22,7 @@ mod guest_app {
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use chaos::ipv6::smoltcp::iface::SocketSet;
     use chaos::ipv6::smoltcp::socket::udp;
@@ -31,6 +32,524 @@ mod guest_app {
     const FAULT_UNMAPPED_VA: u64 = 0x0000_0040_4000_0000;
     const PING_PAYLOAD: &[u8] = b"CHAOS-AARCH64-PING";
     const PONG_PAYLOAD: &[u8] = b"CHAOS-AARCH64-PONG";
+    const PSCI_MAGIC_CTX: u64 = 0xC4A0_5101_2026_0001;
+
+    static SEC_ONLINE: AtomicU64 = AtomicU64::new(0);
+    static SEC_MPIDR: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SEC_CTX: AtomicU64 = AtomicU64::new(0);
+    static SEC_VBAR: AtomicU64 = AtomicU64::new(0);
+    static SEC_STATE_OK: AtomicU64 = AtomicU64::new(0);
+    static SEC_DONE: AtomicU64 = AtomicU64::new(0);
+
+    fn secondary_core_handshake(context_id: u64, mpidr: u64) {
+        let (cur_el, cpacr, sctlr, vbar, igrpen1, pmr): (u64, u64, u64, u64, u64, u64);
+        unsafe {
+            core::arch::asm!(
+                "mrs {el}, CurrentEL",
+                "mrs {cpacr}, cpacr_el1",
+                "mrs {sctlr}, sctlr_el1",
+                "mrs {vbar}, vbar_el1",
+                "mrs {igrpen1}, S3_0_C12_C12_7",
+                "mrs {pmr}, S3_0_C4_C6_0",
+                el = out(reg) cur_el,
+                cpacr = out(reg) cpacr,
+                sctlr = out(reg) sctlr,
+                vbar = out(reg) vbar,
+                igrpen1 = out(reg) igrpen1,
+                pmr = out(reg) pmr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        let el1_ok = ((cur_el >> 2) & 0x3) == 1;
+        let fpen_ok = ((cpacr >> 20) & 0x3) == 3;
+        let mmu_ok = (sctlr & 0x1005) == 0x1005;
+        let gic_ok = (igrpen1 & 1) == 1 && (pmr & 0xFF) != 0;
+        SEC_VBAR.store(vbar, Ordering::Relaxed);
+        SEC_STATE_OK.store(
+            u64::from(el1_ok && fpen_ok && mmu_ok && gic_ok),
+            Ordering::Relaxed,
+        );
+        SEC_ONLINE.fetch_add(1, Ordering::AcqRel);
+        SEC_MPIDR.store(mpidr, Ordering::Relaxed);
+        SEC_CTX.store(context_id, Ordering::Relaxed);
+        SEC_DONE.store(1, Ordering::Release);
+    }
+
+    fn verify_psci_cpu_on(ctx: &BootContext) {
+        #[cfg(feature = "smp")]
+        let target_mpidr = ctx
+            .smp
+            .as_ref()
+            .and_then(|t| t.cores().iter().find(|c| c.enabled && !c.is_bsp))
+            .map(|c| c.apic_id as u64)
+            .unwrap_or(1);
+        #[cfg(not(feature = "smp"))]
+        let target_mpidr = 1u64;
+
+        SEC_ONLINE.store(0, Ordering::Relaxed);
+        SEC_MPIDR.store(u64::MAX, Ordering::Relaxed);
+        SEC_CTX.store(0, Ordering::Relaxed);
+        SEC_VBAR.store(0, Ordering::Relaxed);
+        SEC_STATE_OK.store(0, Ordering::Relaxed);
+        SEC_DONE.store(0, Ordering::Release);
+
+        chaos::set_secondary_entry(secondary_core_handshake);
+        let rc = chaos::psci_cpu_on(target_mpidr, chaos::secondary_entry_paddr(), PSCI_MAGIC_CTX);
+
+        let deadline_ns = chaos::time::now_ns().saturating_add(50_000_000);
+        while SEC_DONE.load(Ordering::Acquire) == 0 && chaos::time::now_ns() < deadline_ns {
+            core::hint::spin_loop();
+        }
+
+        let done = SEC_DONE.load(Ordering::Acquire);
+        let online = SEC_ONLINE.load(Ordering::Acquire);
+        let got_mpidr = SEC_MPIDR.load(Ordering::Relaxed);
+        let got_ctx = SEC_CTX.load(Ordering::Relaxed);
+        let got_vbar = SEC_VBAR.load(Ordering::Relaxed);
+        let state_ok = SEC_STATE_OK.load(Ordering::Relaxed) == 1;
+        let sec_gic_cnt = chaos::gicv3::secondary_init_count();
+        let sec_gicr = chaos::gicv3::last_secondary_gicr_base();
+        let boot_gicr = chaos::gicv3::boot_gicr_base();
+        let gic_sec_ok = sec_gic_cnt >= 1
+            && sec_gicr != 0
+            && sec_gicr != boot_gicr
+            && !chaos::boot::secondary_gic_failed();
+
+        // Wait up to 50 ms for PSCI `AFFINITY_INFO` to confirm Core 1 completed `PSCI_CPU_OFF`
+        // (status == 1 = OFF) and safely release `SECONDARY_BUSY`.
+        let off_deadline_ns = chaos::time::now_ns().saturating_add(50_000_000);
+        let mut aff_state = chaos::boot::psci_affinity_info(target_mpidr, 0);
+        while aff_state != 1 && chaos::time::now_ns() < off_deadline_ns {
+            core::hint::spin_loop();
+            aff_state = chaos::boot::psci_affinity_info(target_mpidr, 0);
+        }
+        let aff_off_ok = aff_state == 1;
+
+        if rc == 0
+            && done == 1
+            && online == 1
+            && got_mpidr == target_mpidr
+            && got_ctx == PSCI_MAGIC_CTX
+            && state_ok
+            && gic_sec_ok
+            && aff_off_ok
+            && got_vbar == ctx.idt.idt_base
+        {
+            kprintln!(
+                "[selftest] psci_cpu_on=OK target={} online={} mpidr={:#x} vbar={:#018x} gicr={:#010x} affinity_info=OFF",
+                target_mpidr,
+                online,
+                got_mpidr,
+                got_vbar,
+                sec_gicr,
+            );
+        } else {
+            kprintln!(
+                "[selftest] psci_cpu_on=FAIL rc={} target={} done={} online={} mpidr={:#x} ctx={:#018x} state_ok={} gic_sec_ok={} aff_state={} gicr={:#010x} vbar={:#018x}",
+                rc,
+                target_mpidr,
+                done,
+                online,
+                got_mpidr,
+                got_ctx,
+                state_ok,
+                gic_sec_ok,
+                aff_state,
+                sec_gicr,
+                got_vbar,
+            );
+        }
+    }
+
+    fn at_s1e1r_par(va: u64) -> u64 {
+        let par: u64;
+        unsafe {
+            core::arch::asm!(
+                "at s1e1r, {va}",
+                "isb",
+                "mrs {par}, par_el1",
+                va = in(reg) va,
+                par = out(reg) par,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        par
+    }
+
+    fn verify_mmu_nc_split(ctx: &mut BootContext) {
+        const PAGE: usize = chaos::dma::PAGE_SIZE;
+        let Ok(mut buf) = ctx.dma.alloc_zeroed(3 * PAGE, PAGE) else {
+            kprintln!("[selftest] mmu_nc_split=FAIL reason=oom");
+            return;
+        };
+        let base = buf.phys();
+        let before_va = base;
+        let nc_va = base + PAGE as u64;
+        let after_va = base + (2 * PAGE) as u64;
+
+        // Seed all 3 pages while mapped WB-WA before splitting the middle page to Normal NC.
+        buf.as_mut_slice()[..PAGE].fill(0x11);
+        buf.as_mut_slice()[PAGE..2 * PAGE].fill(0x22);
+        buf.as_mut_slice()[2 * PAGE..3 * PAGE].fill(0x33);
+
+        let mapped = unsafe { chaos::paging::ensure_identity_mapped_nc(nc_va, PAGE as u64) };
+        if !mapped {
+            kprintln!("[selftest] mmu_nc_split=FAIL reason=remap_false");
+            return;
+        }
+
+        let par_before = at_s1e1r_par(before_va);
+        let par_nc = at_s1e1r_par(nc_va);
+        let par_after = at_s1e1r_par(after_va);
+
+        let fault_any = ((par_before | par_nc | par_after) & 1) != 0;
+        let attr_before = ((par_before >> 56) & 0xFF) as u8;
+        let attr_nc = ((par_nc >> 56) & 0xFF) as u8;
+        let attr_after = ((par_after >> 56) & 0xFF) as u8;
+        let pa_mask = 0x0000_FFFF_FFFF_F000u64;
+        let pa_ok = (par_before & pa_mask) == before_va
+            && (par_nc & pa_mask) == nc_va
+            && (par_after & pa_mask) == after_va;
+
+        // Confirm live data preservation and Normal NC write/readback on the split page.
+        let preserved = buf.as_slice()[0] == 0x11
+            && buf.as_slice()[PAGE] == 0x22
+            && buf.as_slice()[2 * PAGE] == 0x33;
+        unsafe {
+            core::ptr::write_volatile(nc_va as *mut u64, 0xCAFE_BABE_1234_5678);
+        }
+        let rd = unsafe { core::ptr::read_volatile(nc_va as *const u64) };
+        let rw_ok = preserved && rd == 0xCAFE_BABE_1234_5678;
+
+        // Confirm live split guard refuses remapping active kernel code/SP and that
+        // `ensure_identity_mapped_mmio` rejects an existing Normal WB RAM page.
+        let kernel_pc = verify_mmu_nc_split as *const () as usize as u64;
+        let refused_kernel_split =
+            !unsafe { chaos::paging::ensure_identity_mapped_nc(kernel_pc, PAGE as u64) };
+        let refused_mmio_on_ram =
+            !unsafe { chaos::paging::ensure_identity_mapped_mmio(before_va, PAGE as u64) };
+
+        if !fault_any
+            && pa_ok
+            && attr_nc == 0x44
+            && attr_before == 0xFF
+            && attr_after == 0xFF
+            && rw_ok
+            && refused_kernel_split
+            && refused_mmio_on_ram
+        {
+            kprintln!(
+                "[selftest] mmu_nc_split=OK nc_attr={:#04x} neighbor_attr={:#04x} guard=OK",
+                attr_nc,
+                attr_before,
+            );
+        } else {
+            kprintln!(
+                "[selftest] mmu_nc_split=FAIL fault={} pa_ok={} rw_ok={} guard_k={} guard_mmio={} before={:#04x} nc={:#04x} after={:#04x}",
+                fault_any,
+                pa_ok,
+                rw_ok,
+                refused_kernel_split,
+                refused_mmio_on_ram,
+                attr_before,
+                attr_nc,
+                attr_after,
+            );
+        }
+    }
+
+    fn verify_dma_neon(ctx: &mut BootContext) {
+        const POOL_BYTES: usize = 256 * 1024;
+        const PAGE: usize = chaos::dma::PAGE_SIZE;
+        const ENTRIES_PER_PAGE: usize = PAGE / 8;
+        const EDGE_LENS: [usize; 10] = [0, 1, 7, 15, 31, 63, 64, 65, 191, 4096];
+        const ALIGN_BUMPS: [usize; 5] = [0, 1, 3, 7, 15];
+        const RADIX3_PAGES: [usize; 6] = [1, 7, 8, 9, 19, 513];
+
+        let Ok(mut pool) = ctx.dma.alloc_zeroed(POOL_BYTES, PAGE) else {
+            kprintln!("[selftest] dma_neon=FAIL reason=pool_oom");
+            return;
+        };
+        let pool_start = pool.phys();
+        let pool_end = pool_start + pool.len() as u64;
+
+        let mut src_buf = vec![0u8; 4096 + 16];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ 0x5A) as u8;
+        }
+
+        // 1. fast_zero_bytes + fast_copy_bytes across edge lengths & unaligned offsets,
+        //    plus DmaBuf::clean_for_device() / invalidate_for_cpu() (`dc cvac`/`dc civac`).
+        pool.as_mut_slice().fill(0xA5);
+        {
+            let mut sub = unsafe { chaos::dma::DmaAllocator::new(pool_start, pool.len() as u64) };
+            for &bump in &ALIGN_BUMPS {
+                if bump > 0 && sub.alloc_zeroed(bump, 1).is_err() {
+                    kprintln!("[selftest] dma_neon=FAIL reason=bump_oom bump={}", bump);
+                    return;
+                }
+                for (idx, &len) in EDGE_LENS.iter().enumerate() {
+                    let Ok(z) = sub.alloc_zeroed(len, 1) else {
+                        kprintln!("[selftest] dma_neon=FAIL reason=zero_oom len={}", len);
+                        return;
+                    };
+                    if let Some((pos, &val)) = z.as_slice().iter().enumerate().find(|&(_, &b)| b != 0)
+                    {
+                        kprintln!(
+                            "[selftest] dma_neon=FAIL op=zero bump={} len={} pos={} got={:#x}",
+                            bump,
+                            len,
+                            pos,
+                            val,
+                        );
+                        return;
+                    }
+                    let z_tail = z.phys() + len as u64;
+                    if z_tail < pool_end {
+                        let sentinel = unsafe { core::ptr::read_volatile(z_tail as *const u8) };
+                        if sentinel != 0xA5 {
+                            kprintln!(
+                                "[selftest] dma_neon=FAIL op=zero_overrun bump={} len={} got={:#x}",
+                                bump,
+                                len,
+                                sentinel,
+                            );
+                            return;
+                        }
+                    }
+
+                    let src_off = (bump + idx) & 7;
+                    let src = &src_buf[src_off..src_off + len];
+                    let Ok(c) = sub.alloc_copy(src, 1) else {
+                        kprintln!("[selftest] dma_neon=FAIL reason=copy_oom len={}", len);
+                        return;
+                    };
+                    if c.as_slice() != src {
+                        kprintln!(
+                            "[selftest] dma_neon=FAIL op=copy bump={} src_off={} len={}",
+                            bump,
+                            src_off,
+                            len,
+                        );
+                        return;
+                    }
+                    let c_tail = c.phys() + len as u64;
+                    if c_tail < pool_end {
+                        let sentinel = unsafe { core::ptr::read_volatile(c_tail as *const u8) };
+                        if sentinel != 0xA5 {
+                            kprintln!(
+                                "[selftest] dma_neon=FAIL op=copy_overrun bump={} len={} got={:#x}",
+                                bump,
+                                len,
+                                sentinel,
+                            );
+                            return;
+                        }
+                    }
+
+                    if len == 0 || len == 65 || len == 4096 {
+                        c.clean_for_device();
+                        c.invalidate_for_cpu();
+                        if c.as_slice() != src {
+                            kprintln!(
+                                "[selftest] dma_neon=FAIL op=cache_sync bump={} len={}",
+                                bump,
+                                len,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. fast_fill_radix3 across scalar, NEON 8-wide, and multi-L2 page counts.
+        pool.as_mut_slice().fill(0xDE);
+        let mut last_l2_phys = 0u64;
+        {
+            let mut sub = unsafe { chaos::dma::DmaAllocator::new(pool_start, pool.len() as u64) };
+            let data_phys = 0x1_0000_0000u64;
+            for &pc in &RADIX3_PAGES {
+                let Ok(root_phys) = sub.build_radix3(data_phys, pc * PAGE) else {
+                    kprintln!("[selftest] dma_neon=FAIL op=radix3_oom pc={}", pc);
+                    return;
+                };
+                let l2_count = pc.div_ceil(ENTRIES_PER_PAGE);
+                let l1_count = l2_count.div_ceil(ENTRIES_PER_PAGE);
+                let l1_phys = root_phys + PAGE as u64;
+                let l2_phys = l1_phys + (l1_count * PAGE) as u64;
+                last_l2_phys = l2_phys;
+
+                let root =
+                    unsafe { core::slice::from_raw_parts(root_phys as *const u64, ENTRIES_PER_PAGE) };
+                for (i, &got) in root.iter().enumerate() {
+                    let want = if i < l1_count {
+                        l1_phys + (i * PAGE) as u64
+                    } else {
+                        0
+                    };
+                    if got != want {
+                        kprintln!(
+                            "[selftest] dma_neon=FAIL op=radix3_root pc={} i={} got={:#x} want={:#x}",
+                            pc,
+                            i,
+                            got,
+                            want,
+                        );
+                        return;
+                    }
+                }
+
+                let l1 = unsafe {
+                    core::slice::from_raw_parts(l1_phys as *const u64, l1_count * ENTRIES_PER_PAGE)
+                };
+                for (i, &got) in l1.iter().enumerate() {
+                    let want = if i < l2_count {
+                        l2_phys + (i * PAGE) as u64
+                    } else {
+                        0
+                    };
+                    if got != want {
+                        kprintln!(
+                            "[selftest] dma_neon=FAIL op=radix3_l1 pc={} i={} got={:#x} want={:#x}",
+                            pc,
+                            i,
+                            got,
+                            want,
+                        );
+                        return;
+                    }
+                }
+
+                let l2 = unsafe {
+                    core::slice::from_raw_parts(l2_phys as *const u64, l2_count * ENTRIES_PER_PAGE)
+                };
+                for (i, &got) in l2.iter().enumerate() {
+                    let want = if i < pc {
+                        data_phys + (i * PAGE) as u64
+                    } else {
+                        0
+                    };
+                    if got != want {
+                        kprintln!(
+                            "[selftest] dma_neon=FAIL op=radix3_l2 pc={} i={} got={:#x} want={:#x}",
+                            pc,
+                            i,
+                            got,
+                            want,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        pool.clean_for_device();
+        pool.invalidate_for_cpu();
+        let last_l2 = unsafe { core::slice::from_raw_parts(last_l2_phys as *const u64, 514) };
+        if last_l2[0] != 0x1_0000_0000
+            || last_l2[1] != 0x1_0000_1000
+            || last_l2[512] != 0x1_0020_0000
+            || last_l2[513] != 0
+        {
+            kprintln!("[selftest] dma_neon=FAIL op=radix3_post_sync");
+            return;
+        }
+
+        kprintln!(
+            "[selftest] dma_neon=OK lens={} offsets={} radix3_cases={} cache_sync=OK",
+            EDGE_LENS.len(),
+            ALIGN_BUMPS.len(),
+            RADIX3_PAGES.len(),
+        );
+    }
+
+    fn verify_crc32_hw() {
+        let hw = chaos::crc32::has_hw_crc32();
+        let ieee = chaos::crc32::crc32(b"123456789");
+        let ieee_sw = chaos::crc32::crc32_slice8(0, b"123456789");
+        if !hw || ieee != 0xCBF4_3926 || ieee != ieee_sw {
+            kprintln!(
+                "[selftest] crc32_hw=FAIL hw={} ieee={:#010x} sw={:#010x}",
+                hw,
+                ieee,
+                ieee_sw,
+            );
+            return;
+        }
+
+        let mut buf = [0u8; 96];
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut buf {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (x >> 56) as u8;
+        }
+
+        for off in 0..8usize {
+            for len in 0..=73usize {
+                let slice = &buf[off..off + len];
+                let got = chaos::crc32::crc32(slice);
+                let exp = chaos::crc32::crc32_slice8(0, slice);
+                if got != exp {
+                    kprintln!(
+                        "[selftest] crc32_hw=FAIL op=ieee off={} len={} got={:#010x} exp={:#010x}",
+                        off,
+                        len,
+                        got,
+                        exp,
+                    );
+                    return;
+                }
+            }
+        }
+
+        for &split in &[1usize, 7, 15, 31, 32, 64] {
+            let full = &buf[3..76];
+            let expected = chaos::crc32::crc32_slice8(0, full);
+            let partial = chaos::crc32::crc32_update(0, &full[..split]);
+            let combined = chaos::crc32::crc32_update(partial, &full[split..]);
+            if combined != expected {
+                kprintln!(
+                    "[selftest] crc32_hw=FAIL op=update split={} got={:#010x} exp={:#010x}",
+                    split,
+                    combined,
+                    expected,
+                );
+                return;
+            }
+        }
+
+        let zero250 = [0u32; 250];
+        let mpeg2_cases: &[(&[u32], u32)] = &[
+            (&[], 0xFFFF_FFFF),
+            (&[0], 0xC704_DD7B),
+            (&[0x1234_5678, 0xDEAD_BEEF], 0xD92B_271B),
+            (&zero250, 0xFE17_2F9F),
+        ];
+        let mut last_mpeg2 = 0u32;
+        for (idx, &(words, expected)) in mpeg2_cases.iter().enumerate() {
+            let got = chaos::crc32::crc32_mpeg2_words(words);
+            let sw = chaos::crc32::crc32_mpeg2_words_portable(words);
+            if got != expected || got != sw {
+                kprintln!(
+                    "[selftest] crc32_hw=FAIL op=mpeg2 case={} got={:#010x} sw={:#010x} exp={:#010x}",
+                    idx,
+                    got,
+                    sw,
+                    expected,
+                );
+                return;
+            }
+            last_mpeg2 = got;
+        }
+
+        kprintln!(
+            "[selftest] crc32_hw=OK hw={} ieee={:#010x} mpeg2={:#010x}",
+            hw,
+            ieee,
+            last_mpeg2,
+        );
+    }
 
     struct Aarch64SelftestModule;
 
@@ -118,6 +637,18 @@ mod guest_app {
             } else {
                 kprintln!("[selftest] smp=MISSING");
             }
+
+            // 2d. Prove live PSCI `CPU_ON` secondary core wakeup + GICv3 secondary init + MMU + `CPU_OFF`.
+            verify_psci_cpu_on(ctx);
+
+            // 2e. Prove `paging::ensure_identity_mapped_nc` live 1 GiB/2 MiB -> 4 KiB BBM split via `AT S1E1R`.
+            verify_mmu_nc_split(ctx);
+
+            // 2f. Prove `chaos-dma` AArch64 NEON fast_zero/fast_copy/fast_fill_radix3 + cache sync.
+            verify_dma_neon(ctx);
+
+            // 2g. Prove `chaos-crc32` ARMv8 `FEAT_CRC32` hardware IEEE 802.3 + MPEG-2 word CRC.
+            verify_crc32_hw();
 
             // 3. Prove `rng` (`virtio-rng-pci` hardware entropy).
             let r1 = chaos::rng::next_u64();

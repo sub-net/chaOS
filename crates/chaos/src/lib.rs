@@ -174,7 +174,7 @@ pub struct BootContext {
     #[cfg(feature = "ivshmem")]
     pub ivshmem: Option<&'static chaos_ipc::ShmLayout>,
     #[cfg(feature = "ipv6")]
-    pub net: Option<ipv6::NetStack>,
+    pub net: Option<ipv6::NetStack<ipv6::NetDevice>>,
     #[cfg(feature = "l2-fabric")]
     pub l2: Option<l2::L2Fabric>,
     #[cfg(feature = "virtio-pmem")]
@@ -229,12 +229,35 @@ pub fn shutdown() -> ! {
     }
 }
 
+/// Rust callback invoked on a secondary AArch64 CPU after EL1/MMU/stack/`VBAR_EL1` setup.
+#[cfg(target_arch = "aarch64")]
+pub use arch::SecondaryEntryFn;
+
+/// Register the Rust callback invoked when a secondary AArch64 core enters [`secondary_entry_paddr`].
+#[cfg(target_arch = "aarch64")]
+pub fn set_secondary_entry(cb: SecondaryEntryFn) {
+    arch::set_secondary_entry(cb);
+}
+
+/// Return the physical entry address of the AArch64 secondary-core boot trampoline
+/// for passing to [`psci_cpu_on`].
+#[cfg(target_arch = "aarch64")]
+pub fn secondary_entry_paddr() -> u64 {
+    arch::secondary_entry_paddr()
+}
+
 /// Power on a secondary AArch64 CPU core via PSCI `CPU_ON` (`0xC400_0003`).
 ///
 /// Returns `0` (`PSCI_SUCCESS`) on success or a negative PSCI error code.
 #[cfg(target_arch = "aarch64")]
 pub fn psci_cpu_on(target_mpidr: u64, entry_paddr: u64, context_id: u64) -> i64 {
     arch::psci_cpu_on(target_mpidr, entry_paddr, context_id)
+}
+
+/// Power off the calling AArch64 CPU core cleanly via PSCI `CPU_OFF` (`0x8400_0002`).
+#[cfg(target_arch = "aarch64")]
+pub fn psci_cpu_off() -> ! {
+    arch::psci_cpu_off()
 }
 
 /// Sleep the CPU in Ring-0 `hlt` for up to `us` microseconds via the Local APIC one-shot timer.

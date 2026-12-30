@@ -13,7 +13,7 @@ const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
 const MAX_MEM_RANGES: usize = 8;
-const MAX_RESERVED_RANGES: usize = 16;
+const MAX_RESERVED_RANGES: usize = 32;
 const MAX_CPUS: usize = 32;
 const MAX_DEPTH: usize = 8;
 
@@ -35,13 +35,16 @@ pub enum PsciMethod {
     Hvc,
 }
 
-/// PCIe ECAM window discovered from a `pci-host-ecam-generic` or `rockchip,rk3588-pcie` node.
+/// PCIe ECAM window discovered from a `pci-host-ecam-generic` node or an explicit
+/// `reg-names = "config"` entry on a DesignWare PCIe controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FdtPcieInfo {
     pub ecam_base: u64,
     pub ecam_size: u64,
     pub start_bus: u8,
     pub end_bus: u8,
+    /// `true` when discovered from `pci-host-ecam-generic` (e.g. QEMU `virt` GPEX).
+    pub is_generic_ecam: bool,
 }
 
 /// GICv3 Distributor and Redistributor apertures discovered from `arm,gic-v3`.
@@ -82,6 +85,9 @@ pub struct FdtInfo {
     pub dwmac: Option<PhysRange>,
     pub gic: Option<FdtGicInfo>,
     pub has_armv8_timer: bool,
+    /// Set when `mem_rsvmap` + `/reserved-memory` exceeded `MAX_RESERVED_RANGES`
+    /// or contained an overflowing/malformed span. Callers must fail closed.
+    pub rsv_overflow: bool,
     memory: [PhysRange; MAX_MEM_RANGES],
     memory_count: usize,
     reserved: [PhysRange; MAX_RESERVED_RANGES],
@@ -105,32 +111,68 @@ impl FdtInfo {
 
     /// Select the largest usable RAM span at or above `low_floor` that does not
     /// overlap the DTB blob itself, `mem_rsvmap`, `/reserved-memory`, or `extra_exclusions`.
+    ///
+    /// Returns `(0, 0)` (fail closed) if [`Self::rsv_overflow`] is set.
     pub fn select_largest_ram_window(
         &self,
         low_floor: u64,
         extra_exclusions: &[PhysRange],
     ) -> (u64, u64) {
-        let mut exclusions = [(0u64, 0u64); MAX_RESERVED_RANGES + 8];
+        self.select_largest_ram_window_below(low_floor, u64::MAX, extra_exclusions)
+    }
+
+    /// Select the largest usable RAM span inside `[low_floor, max_end)` (e.g.
+    /// `max_end = 0x1_0000_0000` for DMA32-safe `< 4 GiB` pools) excluding DTB,
+    /// `mem_rsvmap`, `/reserved-memory`, and `extra_exclusions`.
+    ///
+    /// Returns `(0, 0)` (fail closed) if [`Self::rsv_overflow`] is set or any
+    /// exclusion overflows internal table capacity.
+    pub fn select_largest_ram_window_below(
+        &self,
+        low_floor: u64,
+        max_end: u64,
+        extra_exclusions: &[PhysRange],
+    ) -> (u64, u64) {
+        if self.rsv_overflow {
+            return (0, 0);
+        }
+
+        const MAX_EXCL: usize = MAX_RESERVED_RANGES + 16;
+        const MAX_SEGS: usize = MAX_EXCL + 8;
+
+        let mut exclusions = [(0u64, 0u64); MAX_EXCL];
         let mut n_excl = 0usize;
-        let mut add_excl = |start: u64, len: u64| {
-            if len == 0 || n_excl >= exclusions.len() {
-                return;
+        let mut add_excl = |start: u64, len: u64| -> bool {
+            if len == 0 {
+                return true;
+            }
+            if n_excl >= exclusions.len() {
+                return false;
             }
             let s = start & !0xFFF;
-            if let Some(e_raw) = start.checked_add(len).and_then(|v| v.checked_add(0xFFF)) {
-                exclusions[n_excl] = (s, e_raw & !0xFFF);
-                n_excl += 1;
-            }
+            let Some(e_raw) = start.checked_add(len).and_then(|v| v.checked_add(0xFFF)) else {
+                return false;
+            };
+            exclusions[n_excl] = (s, e_raw & !0xFFF);
+            n_excl += 1;
+            true
         };
 
-        if self.dtb_paddr != 0 && self.total_size > 0 {
-            add_excl(self.dtb_paddr, self.total_size as u64);
+        if self.dtb_paddr != 0
+            && self.total_size > 0
+            && !add_excl(self.dtb_paddr, self.total_size as u64)
+        {
+            return (0, 0);
         }
         for r in self.reserved_ranges() {
-            add_excl(r.base, r.size);
+            if !add_excl(r.base, r.size) {
+                return (0, 0);
+            }
         }
         for r in extra_exclusions {
-            add_excl(r.base, r.size);
+            if !add_excl(r.base, r.size) {
+                return (0, 0);
+            }
         }
 
         let mut best_base = 0u64;
@@ -140,21 +182,24 @@ impl FdtInfo {
             if mem.size == 0 {
                 continue;
             }
+            let Some(mem_end) = mem.base.checked_add(mem.size) else {
+                continue;
+            };
             let Some(s0_raw) = mem.base.max(low_floor).checked_add(0xFFF) else {
                 continue;
             };
             let s0 = s0_raw & !0xFFF;
-            let e0 = mem.base.saturating_add(mem.size) & !0xFFF;
+            let e0 = mem_end.min(max_end) & !0xFFF;
             if e0 <= s0 {
                 continue;
             }
 
-            let mut segs = [(0u64, 0u64); 16];
+            let mut segs = [(0u64, 0u64); MAX_SEGS];
             segs[0] = (s0, e0);
             let mut n_segs = 1usize;
 
             for &(ex_s, ex_e) in &exclusions[..n_excl] {
-                let mut next = [(0u64, 0u64); 16];
+                let mut next = [(0u64, 0u64); MAX_SEGS];
                 let mut n_next = 0usize;
                 for &(s, end) in &segs[..n_segs] {
                     if ex_e <= s || ex_s >= end {
@@ -220,20 +265,26 @@ fn cstr_from_slice(bytes: &[u8]) -> Option<&str> {
 }
 
 fn string_list_contains(prop: &[u8], needle: &str) -> bool {
+    find_string_list_index(prop, needle).is_some()
+}
+
+fn find_string_list_index(prop: &[u8], needle: &str) -> Option<usize> {
     let mut rest = prop;
+    let mut idx = 0usize;
     while !rest.is_empty() {
         let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         if let Ok(s) = core::str::from_utf8(&rest[..nul])
             && s == needle
         {
-            return true;
+            return Some(idx);
         }
         if nul >= rest.len() {
             break;
         }
         rest = &rest[nul + 1..];
+        idx += 1;
     }
-    false
+    None
 }
 
 /// Parse an identity-mapped Flattened Device Tree at `dtb_paddr`.
@@ -286,6 +337,7 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
         dwmac: None,
         gic: None,
         has_armv8_timer: false,
+        rsv_overflow: false,
         memory: [PhysRange::EMPTY; MAX_MEM_RANGES],
         memory_count: 0,
         reserved: [PhysRange::EMPTY; MAX_RESERVED_RANGES],
@@ -297,15 +349,19 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
     // Parse mem_rsvmap entries (16-byte big-endian (address, size) pairs terminated by (0, 0)).
     if off_mem_rsvmap < total_size {
         let mut rsv_off = off_mem_rsvmap;
-        while rsv_off + 16 <= total_size && info.reserved_count < MAX_RESERVED_RANGES {
+        while rsv_off + 16 <= total_size {
             let addr = read_be64(blob, rsv_off)?;
             let size = read_be64(blob, rsv_off + 8)?;
             if addr == 0 && size == 0 {
                 break;
             }
             if size > 0 {
-                info.reserved[info.reserved_count] = PhysRange { base: addr, size };
-                info.reserved_count += 1;
+                if addr.checked_add(size).is_none() || info.reserved_count >= MAX_RESERVED_RANGES {
+                    info.rsv_overflow = true;
+                } else {
+                    info.reserved[info.reserved_count] = PhysRange { base: addr, size };
+                    info.reserved_count += 1;
+                }
             }
             rsv_off += 16;
         }
@@ -316,19 +372,22 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
         name: &'a str,
         addr_cells: u32,
         size_cells: u32,
+        status_disabled: bool,
         is_memory: bool,
         is_chosen: bool,
         is_aliases: bool,
         is_psci: bool,
         is_reserved_child: bool,
         is_cpu: bool,
-        is_pcie: bool,
+        is_pcie_ecam_generic: bool,
         is_dwmac: bool,
         is_gic: bool,
+        is_timer: bool,
         uart_kind: Option<FdtUartKind>,
         reg_shift: Option<u8>,
         reg_io_width: Option<u8>,
         reg_prop: Option<&'a [u8]>,
+        reg_names_prop: Option<&'a [u8]>,
         bus_range: Option<(u8, u8)>,
     }
 
@@ -337,25 +396,28 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
             name: "",
             addr_cells: 2,
             size_cells: 2,
+            status_disabled: false,
             is_memory: false,
             is_chosen: false,
             is_aliases: false,
             is_psci: false,
             is_reserved_child: false,
             is_cpu: false,
-            is_pcie: false,
+            is_pcie_ecam_generic: false,
             is_dwmac: false,
             is_gic: false,
+            is_timer: false,
             uart_kind: None,
             reg_shift: None,
             reg_io_width: None,
             reg_prop: None,
+            reg_names_prop: None,
             bus_range: None,
         };
     }
 
-    const MAX_UARTS: usize = 8;
-    const MAX_ALIASES: usize = 8;
+    const MAX_UARTS: usize = 16;
+    const MAX_ALIASES: usize = 48;
     let mut uarts: [(&str, FdtUartInfo); MAX_UARTS] = [(
         "",
         FdtUartInfo {
@@ -390,17 +452,23 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                 }
                 pos = (pos + 3) & !3;
 
-                let (parent_name, parent_is_rsv, parent_is_cpus) = if depth > 0 && depth <= MAX_DEPTH
-                {
-                    let p = stack[depth - 1];
-                    (p.name, p.name == "reserved-memory", p.name == "cpus")
-                } else {
-                    ("", false, false)
-                };
+                let (parent_name, parent_is_rsv, parent_is_cpus, parent_disabled) =
+                    if depth > 0 && depth <= MAX_DEPTH {
+                        let p = stack[depth - 1];
+                        (
+                            p.name,
+                            p.name == "reserved-memory",
+                            p.name == "cpus",
+                            p.status_disabled,
+                        )
+                    } else {
+                        ("", false, false, false)
+                    };
 
                 if depth < MAX_DEPTH {
                     let mut frame = NodeFrame::EMPTY;
                     frame.name = name;
+                    frame.status_disabled = parent_disabled;
                     if depth == 1 {
                         frame.is_memory = name == "memory" || name.starts_with("memory@");
                         frame.is_chosen = name == "chosen";
@@ -422,6 +490,12 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                 depth -= 1;
                 if depth < MAX_DEPTH {
                     let node = stack[depth];
+                    if node.status_disabled {
+                        continue;
+                    }
+                    if node.is_timer {
+                        info.has_armv8_timer = true;
+                    }
                     let (p_addr_cells, p_size_cells) = if depth > 0 {
                         (stack[depth - 1].addr_cells, stack[depth - 1].size_cells)
                     } else {
@@ -429,18 +503,19 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                     };
 
                     if let Some(reg) = node.reg_prop {
-                        let stride = ((p_addr_cells + p_size_cells) * 4) as usize;
+                        let addr_bytes = p_addr_cells.checked_mul(4).unwrap_or(0) as usize;
+                        let stride = p_addr_cells
+                            .checked_add(p_size_cells)
+                            .and_then(|c| c.checked_mul(4))
+                            .unwrap_or(0) as usize;
                         if node.is_memory && stride > 0 {
                             let mut off = 0usize;
                             while off + stride <= reg.len() && info.memory_count < MAX_MEM_RANGES {
                                 if let (Some(base), Some(size)) = (
                                     read_cells(reg, off, p_addr_cells),
-                                    read_cells(
-                                        reg,
-                                        off + (p_addr_cells * 4) as usize,
-                                        p_size_cells,
-                                    ),
+                                    read_cells(reg, off + addr_bytes, p_size_cells),
                                 ) && size > 0
+                                    && base.checked_add(size).is_some()
                                 {
                                     info.memory[info.memory_count] = PhysRange { base, size };
                                     info.memory_count += 1;
@@ -449,20 +524,21 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                             }
                         } else if node.is_reserved_child && stride > 0 {
                             let mut off = 0usize;
-                            while off + stride <= reg.len()
-                                && info.reserved_count < MAX_RESERVED_RANGES
-                            {
+                            while off + stride <= reg.len() {
                                 if let (Some(base), Some(size)) = (
                                     read_cells(reg, off, p_addr_cells),
-                                    read_cells(
-                                        reg,
-                                        off + (p_addr_cells * 4) as usize,
-                                        p_size_cells,
-                                    ),
+                                    read_cells(reg, off + addr_bytes, p_size_cells),
                                 ) && size > 0
                                 {
-                                    info.reserved[info.reserved_count] = PhysRange { base, size };
-                                    info.reserved_count += 1;
+                                    if base.checked_add(size).is_none()
+                                        || info.reserved_count >= MAX_RESERVED_RANGES
+                                    {
+                                        info.rsv_overflow = true;
+                                    } else {
+                                        info.reserved[info.reserved_count] =
+                                            PhysRange { base, size };
+                                        info.reserved_count += 1;
+                                    }
                                 }
                                 off += stride;
                             }
@@ -472,27 +548,42 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                         {
                             info.cpu_mpidrs[info.cpu_count] = mpidr;
                             info.cpu_count += 1;
-                        } else if node.is_pcie
+                        } else if node.is_pcie_ecam_generic
                             && info.pcie.is_none()
                             && stride > 0
-                            && reg.len() >= stride
-                            && let (Some(base), Some(size)) = (
-                                read_cells(reg, 0, p_addr_cells),
-                                read_cells(reg, (p_addr_cells * 4) as usize, p_size_cells),
-                            )
-                            && base != 0
-                            && size > 0
                         {
-                            let (start_bus, end_bus) = node.bus_range.unwrap_or_else(|| {
-                                let buses = (size >> 20).clamp(1, 256) as u32;
-                                (0, (buses - 1) as u8)
-                            });
-                            info.pcie = Some(FdtPcieInfo {
-                                ecam_base: base,
-                                ecam_size: size,
-                                start_bus,
-                                end_bus,
-                            });
+                            // Strictly accept only `pci-host-ecam-generic`. DesignWare PCIe
+                            // (`rockchip,rk3588-pcie`, `snps,dw-pcie`) uses iATU windows, not ECAM.
+                            let cfg_idx = node
+                                .reg_names_prop
+                                .and_then(|rn| find_string_list_index(rn, "config"))
+                                .unwrap_or(0);
+                            if let Some(off) = cfg_idx.checked_mul(stride)
+                                && off.checked_add(stride).is_some_and(|e| e <= reg.len())
+                                && let (Some(base), Some(size)) = (
+                                    read_cells(reg, off, p_addr_cells),
+                                    read_cells(reg, off + addr_bytes, p_size_cells),
+                                )
+                                && base != 0
+                                && size > 0
+                                && base.checked_add(size).is_some()
+                            {
+                                let max_buses = (size >> 20).clamp(1, 256) as u32;
+                                let (start_bus, end_bus) = match node.bus_range {
+                                    Some((lo, hi)) => {
+                                        let max_hi = lo.saturating_add((max_buses - 1) as u8);
+                                        (lo, hi.min(max_hi))
+                                    }
+                                    None => (0, (max_buses - 1) as u8),
+                                };
+                                info.pcie = Some(FdtPcieInfo {
+                                    ecam_base: base,
+                                    ecam_size: size,
+                                    start_bus,
+                                    end_bus,
+                                    is_generic_ecam: true,
+                                });
+                            }
                         } else if node.is_dwmac
                             && info.dwmac.is_none()
                             && stride > 0
@@ -577,11 +668,17 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                                 cur.is_memory = true;
                             }
                         }
-                        "compatible" => {
-                            if string_list_contains(prop_val, "pci-host-ecam-generic")
-                                || string_list_contains(prop_val, "rockchip,rk3588-pcie")
+                        "status" => {
+                            if let Some(s) = cstr_from_slice(prop_val)
+                                && s != "okay"
+                                && s != "ok"
                             {
-                                cur.is_pcie = true;
+                                cur.status_disabled = true;
+                            }
+                        }
+                        "compatible" => {
+                            if string_list_contains(prop_val, "pci-host-ecam-generic") {
+                                cur.is_pcie_ecam_generic = true;
                             }
                             if string_list_contains(prop_val, "rockchip,rk3588-gmac")
                                 || string_list_contains(prop_val, "snps,dwmac-4.20a")
@@ -597,7 +694,7 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                                 cur.is_gic = true;
                             }
                             if string_list_contains(prop_val, "arm,armv8-timer") {
-                                info.has_armv8_timer = true;
+                                cur.is_timer = true;
                             }
                         }
                         "reg-shift" => {
@@ -622,6 +719,9 @@ pub fn parse_slice(blob: &'static [u8], dtb_paddr: u64) -> Option<FdtInfo> {
                         }
                         "reg" => {
                             cur.reg_prop = Some(prop_val);
+                        }
+                        "reg-names" => {
+                            cur.reg_names_prop = Some(prop_val);
                         }
                         "bus-range" => {
                             if let (Some(lo), Some(hi)) =
@@ -852,10 +952,261 @@ mod tests {
                 ecam_size: 0x1000_0000,
                 start_bus: 0,
                 end_bus: 255,
+                is_generic_ecam: true,
             })
         );
         let (base, len) = info.select_largest_ram_window(0x4100_0000, &[]);
         assert_eq!(base, 0x4100_0000);
         assert_eq!(len, 0x5F00_0000 - 0x4100_0000);
+    }
+
+    fn build_fdt_blob(st: &[u8], strings: &[u8]) -> &'static [u8] {
+        let off_rsv = 40u32;
+        let mut rsv = Vec::new();
+        push_be64(&mut rsv, 0);
+        push_be64(&mut rsv, 0);
+
+        let off_struct = off_rsv as usize + rsv.len();
+        let off_strings = off_struct + st.len();
+        let total = off_strings + strings.len();
+
+        let mut blob = Vec::with_capacity(total);
+        push_be32(&mut blob, FDT_MAGIC);
+        push_be32(&mut blob, total as u32);
+        push_be32(&mut blob, off_struct as u32);
+        push_be32(&mut blob, off_strings as u32);
+        push_be32(&mut blob, off_rsv);
+        push_be32(&mut blob, 17);
+        push_be32(&mut blob, 16);
+        push_be32(&mut blob, 0);
+        push_be32(&mut blob, strings.len() as u32);
+        push_be32(&mut blob, st.len() as u32);
+        blob.extend_from_slice(&rsv);
+        blob.extend_from_slice(st);
+        blob.extend_from_slice(strings);
+        alloc::boxed::Box::leak(blob.into_boxed_slice())
+    }
+
+    #[test]
+    fn rk3588_many_aliases_uarts_disabled_status_and_dw_pcie_dbi_rejection() {
+        use alloc::format;
+
+        let mut st = Vec::new();
+        let mut strings = Vec::new();
+
+        begin_node(&mut st, "");
+        prop(&mut st, &mut strings, "#address-cells", &2u32.to_be_bytes());
+        prop(&mut st, &mut strings, "#size-cells", &2u32.to_be_bytes());
+
+        // 24 aliases where `serial2` sits past the old 8-alias cap.
+        begin_node(&mut st, "aliases");
+        for i in 0..20usize {
+            let k = format!("i2c{i}");
+            let v = format!("/i2c@{:x}\0", 0xfec0_0000u64 + (i as u64) * 0x1000);
+            prop(&mut st, &mut strings, &k, v.as_bytes());
+        }
+        prop(&mut st, &mut strings, "serial0", b"/serial@fd890000\0");
+        prop(&mut st, &mut strings, "serial1", b"/serial@feb40000\0");
+        prop(&mut st, &mut strings, "serial2", b"/serial@feb50000\0");
+        prop(&mut st, &mut strings, "ethernet0", b"/ethernet@fe1c0000\0");
+        end_node(&mut st);
+
+        begin_node(&mut st, "chosen");
+        prop(&mut st, &mut strings, "stdout-path", b"serial2:1500000n8\0");
+        end_node(&mut st);
+
+        // 12 UART nodes: first 10 enabled (past old 8-UART cap), 11th is serial2 (`0xfeb50000`),
+        // plus one disabled UART that must be skipped.
+        for i in 0..10usize {
+            let addr = 0xfea0_0000u64 + (i as u64) * 0x10000;
+            let name = format!("serial@{addr:x}");
+            begin_node(&mut st, &name);
+            prop(&mut st, &mut strings, "compatible", b"snps,dw-apb-uart\0");
+            prop(&mut st, &mut strings, "status", b"okay\0");
+            let mut reg = Vec::new();
+            push_be64(&mut reg, addr);
+            push_be64(&mut reg, 0x100);
+            prop(&mut st, &mut strings, "reg", &reg);
+            end_node(&mut st);
+        }
+        begin_node(&mut st, "serial@feb40000");
+        prop(&mut st, &mut strings, "compatible", b"snps,dw-apb-uart\0");
+        prop(&mut st, &mut strings, "status", b"disabled\0");
+        let mut reg_dis = Vec::new();
+        push_be64(&mut reg_dis, 0xFEB4_0000);
+        push_be64(&mut reg_dis, 0x100);
+        prop(&mut st, &mut strings, "reg", &reg_dis);
+        end_node(&mut st);
+
+        begin_node(&mut st, "serial@feb50000");
+        prop(&mut st, &mut strings, "compatible", b"snps,dw-apb-uart\0");
+        prop(&mut st, &mut strings, "status", b"ok\0");
+        let mut reg_s2 = Vec::new();
+        push_be64(&mut reg_s2, 0xFEB5_0000);
+        push_be64(&mut reg_s2, 0x100);
+        prop(&mut st, &mut strings, "reg", &reg_s2);
+        end_node(&mut st);
+
+        // Disabled GMAC0 (must be skipped) followed by enabled GMAC1.
+        begin_node(&mut st, "ethernet@fe1b0000");
+        prop(&mut st, &mut strings, "compatible", b"rockchip,rk3588-gmac\0");
+        prop(&mut st, &mut strings, "status", b"disabled\0");
+        let mut g0 = Vec::new();
+        push_be64(&mut g0, 0xFE1B_0000);
+        push_be64(&mut g0, 0x10000);
+        prop(&mut st, &mut strings, "reg", &g0);
+        end_node(&mut st);
+
+        begin_node(&mut st, "ethernet@fe1c0000");
+        prop(&mut st, &mut strings, "compatible", b"rockchip,rk3588-gmac\0");
+        prop(&mut st, &mut strings, "status", b"okay\0");
+        let mut g1 = Vec::new();
+        push_be64(&mut g1, 0xFE1C_0000);
+        push_be64(&mut g1, 0x10000);
+        prop(&mut st, &mut strings, "reg", &g1);
+        end_node(&mut st);
+
+        // RK3588 DesignWare PCIe with reg[0] = 0xfe150000 (DBI, NOT ECAM) and no "config" reg-name.
+        begin_node(&mut st, "pcie@fe150000");
+        prop(
+            &mut st,
+            &mut strings,
+            "compatible",
+            b"rockchip,rk3588-pcie\0snps,dw-pcie\0",
+        );
+        prop(&mut st, &mut strings, "status", b"okay\0");
+        prop(&mut st, &mut strings, "reg-names", b"pcie-dbi\0pcie-apb\0");
+        let mut dw_reg = Vec::new();
+        push_be64(&mut dw_reg, 0xFE15_0000);
+        push_be64(&mut dw_reg, 0x10000);
+        push_be64(&mut dw_reg, 0xFE16_0000);
+        push_be64(&mut dw_reg, 0x10000);
+        prop(&mut st, &mut strings, "reg", &dw_reg);
+        end_node(&mut st);
+
+        end_node(&mut st);
+        push_be32(&mut st, FDT_END);
+
+        let blob = build_fdt_blob(&st, &strings);
+        let info = parse_slice(blob, 0x1000_0000).expect("valid RK3588 FDT");
+        assert_eq!(
+            info.uart,
+            Some(FdtUartInfo {
+                kind: FdtUartKind::Dw8250,
+                base: 0xFEB5_0000,
+                reg_shift: 2,
+                reg_io_width: 4,
+            })
+        );
+        assert_eq!(
+            info.dwmac,
+            Some(PhysRange {
+                base: 0xFE1C_0000,
+                size: 0x10000,
+            })
+        );
+        assert_eq!(info.pcie, None);
+    }
+
+    #[test]
+    fn dw_pcie_is_rejected_even_with_config_reg_name() {
+        let mut st = Vec::new();
+        let mut strings = Vec::new();
+
+        begin_node(&mut st, "");
+        prop(&mut st, &mut strings, "#address-cells", &2u32.to_be_bytes());
+        prop(&mut st, &mut strings, "#size-cells", &2u32.to_be_bytes());
+
+        // RK3588 DesignWare PCIe has a 1 MiB iATU "config" window (NOT ECAM) -> must be rejected.
+        begin_node(&mut st, "pcie@fe150000");
+        prop(
+            &mut st,
+            &mut strings,
+            "compatible",
+            b"rockchip,rk3588-pcie\0snps,dw-pcie\0",
+        );
+        prop(&mut st, &mut strings, "reg-names", b"dbi\0apb\0config\0");
+        let mut reg = Vec::new();
+        push_be64(&mut reg, 0xFE15_0000);
+        push_be64(&mut reg, 0x10000);
+        push_be64(&mut reg, 0xFE16_0000);
+        push_be64(&mut reg, 0x10000);
+        push_be64(&mut reg, 0xF300_0000);
+        push_be64(&mut reg, 0x0010_0000);
+        prop(&mut st, &mut strings, "reg", &reg);
+        let mut br = Vec::new();
+        push_be32(&mut br, 0x30);
+        push_be32(&mut br, 0x3F);
+        prop(&mut st, &mut strings, "bus-range", &br);
+        end_node(&mut st);
+
+        end_node(&mut st);
+        push_be32(&mut st, FDT_END);
+
+        let blob = build_fdt_blob(&st, &strings);
+        let info = parse_slice(blob, 0x1000_0000).expect("valid FDT");
+        assert_eq!(info.pcie, None);
+    }
+
+    #[test]
+    fn rsv_overflow_fails_closed_and_dma32_window_prefers_below_4gib() {
+        use alloc::format;
+
+        // 1. Over 32 reservations => rsv_overflow = true => select_largest_ram_window returns (0, 0).
+        let mut st = Vec::new();
+        let mut strings = Vec::new();
+        begin_node(&mut st, "");
+        prop(&mut st, &mut strings, "#address-cells", &2u32.to_be_bytes());
+        prop(&mut st, &mut strings, "#size-cells", &2u32.to_be_bytes());
+        begin_node(&mut st, "memory@0");
+        let mut mem = Vec::new();
+        push_be64(&mut mem, 0x0000_0000);
+        push_be64(&mut mem, 0xF000_0000);
+        push_be64(&mut mem, 0x1_0000_0000);
+        push_be64(&mut mem, 0x3_0000_0000); // 12 GiB above 4 GiB
+        prop(&mut st, &mut strings, "reg", &mem);
+        end_node(&mut st);
+        begin_node(&mut st, "reserved-memory");
+        prop(&mut st, &mut strings, "#address-cells", &2u32.to_be_bytes());
+        prop(&mut st, &mut strings, "#size-cells", &2u32.to_be_bytes());
+        for i in 0..33usize {
+            let name = format!("rsv@{:x}", 0x0100_0000u64 + (i as u64) * 0x10000);
+            begin_node(&mut st, &name);
+            let mut r = Vec::new();
+            push_be64(&mut r, 0x0100_0000u64 + (i as u64) * 0x10000);
+            push_be64(&mut r, 0x10000);
+            prop(&mut st, &mut strings, "reg", &r);
+            end_node(&mut st);
+        }
+        end_node(&mut st);
+        end_node(&mut st);
+        push_be32(&mut st, FDT_END);
+
+        let info_ovf = parse_slice(build_fdt_blob(&st, &strings), 0x0020_0000).expect("valid FDT");
+        assert!(info_ovf.rsv_overflow);
+        assert_eq!(info_ovf.select_largest_ram_window(0x0100_0000, &[]), (0, 0));
+
+        // 2. Non-overflowing RK3588-style 16 GiB map: full window is >4 GiB, while
+        //    `select_largest_ram_window_below(..., 0x1_0000_0000, &[])` returns strictly <4 GiB.
+        let mut st2 = Vec::new();
+        let mut strings2 = Vec::new();
+        begin_node(&mut st2, "");
+        prop(&mut st2, &mut strings2, "#address-cells", &2u32.to_be_bytes());
+        prop(&mut st2, &mut strings2, "#size-cells", &2u32.to_be_bytes());
+        begin_node(&mut st2, "memory@0");
+        prop(&mut st2, &mut strings2, "reg", &mem);
+        end_node(&mut st2);
+        end_node(&mut st2);
+        push_be32(&mut st2, FDT_END);
+
+        let info_rk = parse_slice(build_fdt_blob(&st2, &strings2), 0x0020_0000).expect("valid FDT");
+        assert!(!info_rk.rsv_overflow);
+        let (full_base, _) = info_rk.select_largest_ram_window(0x0100_0000, &[]);
+        assert_eq!(full_base, 0x1_0000_0000);
+        let (dma32_base, dma32_len) =
+            info_rk.select_largest_ram_window_below(0x0100_0000, 0x1_0000_0000, &[]);
+        assert_eq!(dma32_base, 0x0100_0000);
+        assert_eq!(dma32_len, 0xF000_0000 - 0x0100_0000);
+        assert!(dma32_base + dma32_len <= 0x1_0000_0000);
     }
 }

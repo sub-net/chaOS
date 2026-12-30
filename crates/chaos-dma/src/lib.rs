@@ -93,16 +93,45 @@ impl DmaBuf {
         Some(unsafe { &mut *(self.ptr as *mut T) })
     }
 
+    /// Clean CPU data cache lines covering the subrange `[offset, offset + len)`
+    /// to the Point of Coherency (`dc cvac` + `dsb sy`), rounding down/up to
+    /// `CTR_EL0.DminLine`, before handing ownership to a DMA device.
+    ///
+    /// Out-of-bounds slices are safely clamped to `self.len`. No-op on
+    /// cache-coherent x86_64 platforms.
+    #[inline]
+    pub fn clean_range(&self, offset: usize, len: usize) {
+        let (_start, _clamped_len) = self.clamped_range(offset, len);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            dcache_clean_range(_start, _clamped_len);
+        }
+    }
+
+    /// Clean and invalidate CPU data cache lines covering the subrange
+    /// `[offset, offset + len)` (`dc civac` + `dsb sy`), rounding down/up to
+    /// `CTR_EL0.DminLine`, after a DMA device finishes writing to it and before
+    /// the CPU reads the updated bytes.
+    ///
+    /// Out-of-bounds slices are safely clamped to `self.len`. Uses `dc civac`
+    /// (rather than `dc ivac`) so unaligned boundaries never discard adjacent
+    /// dirty CPU data. No-op on cache-coherent x86_64 platforms.
+    #[inline]
+    pub fn invalidate_range(&self, offset: usize, len: usize) {
+        let (_start, _clamped_len) = self.clamped_range(offset, len);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            dcache_clean_invalidate_range(_start, _clamped_len);
+        }
+    }
+
     /// Clean CPU data cache lines covering this DMA buffer to the Point of
     /// Coherency (`dc cvac` + `dsb sy`) before handing ownership to a DMA device.
     ///
     /// No-op on cache-coherent x86_64 platforms.
     #[inline]
     pub fn clean_for_device(&self) {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            dcache_clean_range(self.ptr as usize, self.len);
-        }
+        self.clean_range(0, self.len);
     }
 
     /// Clean and invalidate CPU data cache lines covering this DMA buffer
@@ -113,11 +142,36 @@ impl DmaBuf {
     /// never discard adjacent dirty CPU data. No-op on cache-coherent x86_64.
     #[inline]
     pub fn invalidate_for_cpu(&self) {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            dcache_clean_invalidate_range(self.ptr as usize, self.len);
-        }
+        self.invalidate_range(0, self.len);
     }
+
+    #[inline]
+    fn clamped_range(&self, offset: usize, len: usize) -> (usize, usize) {
+        let start_off = offset.min(self.len);
+        let avail = self.len - start_off;
+        let clamped_len = len.min(avail);
+        ((self.ptr as usize).saturating_add(start_off), clamped_len)
+    }
+}
+
+/// Round byte span `[start, start + len)` outward (down/up) to `line_size`
+/// cache-line boundaries (`line_size` must be a non-zero power of two).
+///
+/// Returns `(aligned_start, aligned_end)` with `aligned_start == aligned_end`
+/// when `len == 0`.
+#[inline]
+pub const fn align_cache_range(start: usize, len: usize, line_size: usize) -> (usize, usize) {
+    let mask = line_size - 1;
+    let aligned_start = start & !mask;
+    if len == 0 {
+        return (aligned_start, aligned_start);
+    }
+    let end = start.saturating_add(len);
+    let aligned_end = match end.checked_add(mask) {
+        Some(v) => v & !mask,
+        None => usize::MAX & !mask,
+    };
+    (aligned_start, aligned_end)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -145,8 +199,10 @@ unsafe fn dcache_clean_range(start: usize, len: usize) {
         return;
     }
     let line = dcache_line_size();
-    let end = start.saturating_add(len);
-    let mut addr = start & !(line - 1);
+    let (mut addr, end) = align_cache_range(start, len, line);
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
     while addr < end {
         unsafe {
             core::arch::asm!(
@@ -175,8 +231,7 @@ unsafe fn dcache_clean_invalidate_range(start: usize, len: usize) {
         return;
     }
     let line = dcache_line_size();
-    let end = start.saturating_add(len);
-    let mut addr = start & !(line - 1);
+    let (mut addr, end) = align_cache_range(start, len, line);
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
@@ -445,6 +500,11 @@ mod tests {
         assert_eq!(data.phys % PAGE_SIZE as u64, 0);
         data.clean_for_device();
         data.invalidate_for_cpu();
+        data.clean_range(0, 64);
+        data.invalidate_range(17, 1514);
+        data.clean_range(data.len(), 128);
+        data.invalidate_range(data.len() + 64, 64);
+        data.clean_range(64, 0);
 
         let root_phys = dma.build_radix3(data.phys, data.len).unwrap();
         let root =
@@ -688,6 +748,31 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         verify_once(arena);
 
+        unsafe { dealloc(raw, layout) };
+    }
+
+    #[test]
+    fn cache_range_alignment_and_clamping() {
+        // Exact single 64-byte line.
+        assert_eq!(align_cache_range(0x1000, 64, 64), (0x1000, 0x1040));
+        // Unaligned start + length crossing into second 64-byte line.
+        assert_eq!(align_cache_range(0x1005, 60, 64), (0x1000, 0x1080));
+        // Single byte at end of line rounds down to start and up to next line.
+        assert_eq!(align_cache_range(0x103F, 1, 64), (0x1000, 0x1040));
+        // Zero-length span produces empty aligned range.
+        assert_eq!(align_cache_range(0x1027, 0, 64), (0x1000, 0x1000));
+        // 128-byte DminLine support.
+        assert_eq!(align_cache_range(0x1040, 64, 128), (0x1000, 0x1080));
+
+        // Clamping behavior on DmaBuf subranges.
+        let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let raw = unsafe { alloc_zeroed(layout) };
+        let mut dma = unsafe { DmaAllocator::new(raw as u64, PAGE_SIZE as u64) };
+        let buf = dma.alloc_zeroed(2048, 64).unwrap();
+        let base = buf.ptr() as usize;
+        assert_eq!(buf.clamped_range(512, 100), (base + 512, 100));
+        assert_eq!(buf.clamped_range(2000, 500), (base + 2000, 48));
+        assert_eq!(buf.clamped_range(4096, 64), (base + 2048, 0));
         unsafe { dealloc(raw, layout) };
     }
 }

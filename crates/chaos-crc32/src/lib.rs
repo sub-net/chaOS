@@ -164,6 +164,27 @@ pub fn crc32_mpeg2_words_portable(words: &[u32]) -> u32 {
     crc
 }
 
+/// Return `true` when hardware CRC32 acceleration is active on the current CPU.
+///
+/// - `aarch64`: runtime `ID_AA64ISAR0_EL1.CRC32 >= 1` (`FEAT_CRC32`) on bare-metal EL1,
+///   or compile-time `target_feature = "crc"` on OS targets.
+/// - `x86_64`: `CPUID` confirmed at least SSE4.1 + `PCLMULQDQ` (or AVX-512 `VPCLMULQDQ`/`GFNI`).
+#[inline]
+pub fn has_hw_crc32() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64_has_crc32()
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        simd_tier() >= 2
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
 /// Runtime detection of ARMv8 `FEAT_CRC32` (`crc32b`/`h`/`w`/`x`).
 ///
 /// On bare-metal EL1 (`target_os = "none"`), reads `ID_AA64ISAR0_EL1.CRC32`

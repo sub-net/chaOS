@@ -32,21 +32,32 @@ SECTIONS
         *(.data .data.*)
     } :data
 
-    /* 256 KiB boot stack sits BELOW boot page tables (stack grows down) so deep
-       debug frames can never corrupt TTBR0_EL1. Both sit outside .bss so .bss
-       zeroing never clears the live stack or page tables. */
+    /* 256 KiB primary boot stack + 8 per-CPU secondary stacks (64 KiB + 4 KiB guard each)
+       sit BELOW boot page tables (stacks grow down) so stack overflow can never corrupt
+       TTBR0_EL1. Both sit outside .bss so .bss zeroing never clears live stacks or page tables. */
     .aarch64_boot (NOLOAD) : ALIGN(4096) {
         __chaos_boot_stack_bottom = .;
         . += 262144;
         . = ALIGN(16);
         __chaos_boot_stack_top = .;
         . = ALIGN(4096);
+        __chaos_secondary_stacks_base = .;
+        . += 8 * 0x11000;
+        __chaos_secondary_stacks_end = .;
+        . = ALIGN(4096);
         __chaos_boot_l0 = .;
         . += 4096;
         __chaos_boot_l1_lo = .;
         . += 4096;
+        __chaos_boot_l2_ram0 = .;
+        . += 4096;
+        __chaos_boot_l2_ram1 = .;
+        . += 4096;
+        __chaos_boot_l2_ram2 = .;
+        . += 4096;
         __chaos_boot_l2_hi = .;
         . += 4096;
+        __chaos_boot_pt_end = .;
     } :data
 
     .bss (NOLOAD) : ALIGN(4096) {

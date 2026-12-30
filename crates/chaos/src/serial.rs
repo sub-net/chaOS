@@ -228,9 +228,9 @@ mod uart {
         },
     }
 
-    static PRESENT: AtomicBool = AtomicBool::new(true);
+    static PRESENT: AtomicBool = AtomicBool::new(false);
     static KIND: AtomicU8 = AtomicU8::new(KIND_PL011);
-    static BASE: AtomicUsize = AtomicUsize::new(QEMU_VIRT_PL011_BASE);
+    static BASE: AtomicUsize = AtomicUsize::new(0);
     static REG_SHIFT: AtomicU8 = AtomicU8::new(2);
 
     #[inline]
@@ -367,7 +367,7 @@ mod uart {
 }
 
 #[cfg(all(feature = "serial", target_arch = "aarch64"))]
-pub use uart::{Aarch64Uart, configure as configure_aarch64_uart};
+pub use uart::{Aarch64Uart, QEMU_VIRT_PL011_BASE, configure as configure_aarch64_uart};
 
 pub fn init() {
     #[cfg(all(feature = "serial", any(target_arch = "x86_64", target_arch = "aarch64")))]

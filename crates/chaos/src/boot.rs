@@ -274,22 +274,62 @@ pub fn start_pvh<M: Module>(start_info_paddr: u64) -> ! {
     })
 }
 
+/// Query the PSCI `AFFINITY_INFO` (`0xC400_0004`) power state of `target_mpidr`.
+///
+/// Returns `0` (`ON`), `1` (`OFF`), `2` (`ON_PENDING`), or a negative PSCI error code.
+/// Calling with `lowest_affinity_level == 0` releases `SECONDARY_BUSY` once `OFF` (`1`) is observed.
+#[cfg(target_arch = "aarch64")]
+pub fn psci_affinity_info(target_mpidr: u64, lowest_affinity_level: u64) -> i64 {
+    crate::arch::psci_affinity_info(target_mpidr, lowest_affinity_level)
+}
+
+/// Return `true` if the most recent AArch64 secondary core failed `gicv3::init_secondary()`.
+#[cfg(target_arch = "aarch64")]
+pub fn secondary_gic_failed() -> bool {
+    crate::arch::secondary_gic_failed()
+}
+
 /// Direct bare-metal AArch64 EL1 entry point invoked by `_aarch64_start` on `aarch64-unknown-none`.
 #[cfg(target_arch = "aarch64")]
 pub fn start_aarch64<M: Module>(dtb_paddr: u64, boot_el: u64) -> ! {
     // Default PSCI conduit from boot EL: EL2 drop (`virtualization=on` / BL31) => SMC; EL1 => HVC.
     crate::arch::set_psci_conduit(boot_el == 2);
+    let ram_base_cfg = crate::arch::ram_base_addr();
+    let is_qemu_virt = ram_base_cfg == 0x4000_0000;
 
     #[cfg(feature = "fdt")]
-    let fdt = unsafe { crate::fdt::parse_from_addr(dtb_paddr) };
+    let fdt = if dtb_paddr != 0
+        && unsafe { crate::paging::ensure_identity_mapped(dtb_paddr, 4096) }
+    {
+        // Map the first 4 KiB header page before dereferencing DTB, validate FDT magic
+        // and totalsize, then identity-map the full blob (e.g. U-Boot DTB placed outside
+        // the static early-boot identity map).
+        let hdr = unsafe { core::slice::from_raw_parts(dtb_paddr as *const u8, 8) };
+        let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let total_size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if magic == 0xD00D_FEED
+            && (40..=16 * 1024 * 1024).contains(&total_size)
+            && unsafe { crate::paging::ensure_identity_mapped(dtb_paddr, total_size) }
+        {
+            unsafe { crate::fdt::parse_from_addr(dtb_paddr) }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    #[cfg(feature = "serial")]
+    let mut uart_configured = false;
     #[cfg(feature = "fdt")]
     if let Some(ref f) = fdt {
         if let Some(method) = f.psci_method {
             crate::arch::set_psci_conduit(method == crate::fdt::PsciMethod::Smc);
         }
         #[cfg(feature = "serial")]
-        if let Some(u) = f.uart {
-            let _ = unsafe { crate::paging::ensure_identity_mapped_mmio(u.base, 4096) };
+        if let Some(u) = f.uart
+            && unsafe { crate::paging::ensure_identity_mapped_mmio(u.base, 4096) }
+        {
             let kind = match u.kind {
                 crate::fdt::FdtUartKind::Pl011 => crate::serial::Aarch64Uart::Pl011 {
                     base: u.base as usize,
@@ -301,15 +341,30 @@ pub fn start_aarch64<M: Module>(dtb_paddr: u64, boot_el: u64) -> ! {
                 },
             };
             crate::serial::configure_aarch64_uart(kind);
+            uart_configured = true;
         }
+    }
+    // Strictly gate QEMU `virt` PL011 fallback (0x0900_0000) off RK3588 where 0x0900_0000 is DRAM.
+    #[cfg(feature = "serial")]
+    if !uart_configured
+        && is_qemu_virt
+        && unsafe {
+            crate::paging::ensure_identity_mapped_mmio(
+                crate::serial::QEMU_VIRT_PL011_BASE as u64,
+                4096,
+            )
+        }
+    {
+        crate::serial::configure_aarch64_uart(crate::serial::Aarch64Uart::Pl011 {
+            base: crate::serial::QEMU_VIRT_PL011_BASE,
+        });
     }
 
     serial::init();
-    let ram_base_cfg = crate::arch::ram_base_addr();
-    let board_label = if ram_base_cfg == 0 {
-        "aarch64-rk3588"
-    } else {
+    let board_label = if is_qemu_virt {
         "aarch64-virt"
+    } else {
+        "aarch64-rk3588"
     };
     print_banner::<M>(board_label);
 
@@ -337,27 +392,43 @@ pub fn start_aarch64<M: Module>(dtb_paddr: u64, boot_el: u64) -> ! {
 
     #[cfg(feature = "fdt")]
     let (desc_count, ram_base, ram_len, cmdline) = if let Some(ref f) = fdt {
-        let (b, l) = f.select_largest_ram_window(low_floor, &[]);
         kprintln!(
-            "[fdt]  DTB parsed ({} B, mem_ranges={}, rsv={}, cpus={}, timer={})",
+            "[fdt]  DTB parsed ({} B, mem_ranges={}, rsv={}, rsv_ovf={}, cpus={}, timer={})",
             f.total_size,
             f.memory_ranges().len(),
             f.reserved_ranges().len(),
+            f.rsv_overflow,
             f.cpu_mpidrs().len(),
             f.has_armv8_timer,
         );
         if let Some(cmd) = f.cmdline {
             kprintln!("[fdt]  cmdline: {}", cmd);
         }
+        // Prefer a < 4 GiB (DMA32) usable RAM window so 32-bit DMA engines such as
+        // RK3588 GMAC0/GMAC1 always receive < 4 GiB rings and buffers.
+        let (b, l) = if f.rsv_overflow {
+            kprintln!("[fdt]  FAIL-CLOSED: reserved-memory table overflowed; refusing RAM harvest");
+            (0, 0)
+        } else {
+            let (b32, l32) = f.select_largest_ram_window_below(low_floor, 0x1_0000_0000, &[]);
+            if l32 > 0 {
+                (b32, l32)
+            } else {
+                f.select_largest_ram_window(low_floor, &[])
+            }
+        };
         let (b, l) = if l > 0 {
             (b, l)
-        } else {
+        } else if is_qemu_virt && !f.rsv_overflow {
             (low_floor, default_ram_end.saturating_sub(low_floor))
+        } else {
+            // On RK3588 (ram_base == 0), never invent a fallback RAM window on missing/empty FDT RAM.
+            (0, 0)
         };
         (f.memory_ranges().len(), b, l, f.cmdline)
-    } else {
+    } else if is_qemu_virt {
         kprintln!(
-            "[fdt]  no valid DTB at {:#018x}; using 512 MiB default window",
+            "[fdt]  no valid DTB at {:#018x}; using QEMU virt 512 MiB default window",
             dtb_paddr
         );
         (
@@ -366,9 +437,19 @@ pub fn start_aarch64<M: Module>(dtb_paddr: u64, boot_el: u64) -> ! {
             default_ram_end.saturating_sub(low_floor),
             None,
         )
+    } else {
+        kprintln!(
+            "[fdt]  FAIL-CLOSED: no valid DTB at {:#018x} on non-virt board; refusing fallback RAM",
+            dtb_paddr
+        );
+        (0, 0, 0, None)
     };
     #[cfg(not(feature = "fdt"))]
-    let (desc_count, ram_base, ram_len) = (1, low_floor, default_ram_end.saturating_sub(low_floor));
+    let (desc_count, ram_base, ram_len) = if is_qemu_virt {
+        (1, low_floor, default_ram_end.saturating_sub(low_floor))
+    } else {
+        (0, 0, 0)
+    };
 
     #[cfg(not(any(feature = "alloc", feature = "dma")))]
     let _ = (ram_base, ram_len);
@@ -411,31 +492,47 @@ fn init_idt(hw: &FirmwareHandoff) -> crate::idt::IdtInfo {
             info.vectors_installed,
             info.idt_base,
         );
+        let is_qemu_virt = crate::arch::ram_base_addr() == 0x4000_0000;
         #[cfg(feature = "fdt")]
-        let (gicd, gicr, gicr_size) = match hw.fdt.and_then(|f| f.gic) {
-            Some(g) => (g.gicd_base, g.gicr_base, g.gicr_size),
-            None => (
+        let gic_cfg = match hw.fdt.and_then(|f| f.gic) {
+            Some(g) => Some((g.gicd_base, g.gicr_base, g.gicr_size)),
+            None if is_qemu_virt => Some((
                 crate::gicv3::QEMU_VIRT_GICD_BASE,
                 crate::gicv3::QEMU_VIRT_GICR_BASE,
                 crate::gicv3::QEMU_VIRT_GICR_SIZE,
-            ),
+            )),
+            None => None,
         };
         #[cfg(not(feature = "fdt"))]
-        let (gicd, gicr, gicr_size) = {
+        let gic_cfg = {
             let _ = hw;
-            (
-                crate::gicv3::QEMU_VIRT_GICD_BASE,
-                crate::gicv3::QEMU_VIRT_GICR_BASE,
-                crate::gicv3::QEMU_VIRT_GICR_SIZE,
-            )
+            if is_qemu_virt {
+                Some((
+                    crate::gicv3::QEMU_VIRT_GICD_BASE,
+                    crate::gicv3::QEMU_VIRT_GICR_BASE,
+                    crate::gicv3::QEMU_VIRT_GICR_SIZE,
+                ))
+            } else {
+                None
+            }
         };
-        if let Some(g) = unsafe { crate::gicv3::init(gicd, gicr, gicr_size) } {
-            kprintln!(
-                "[gicv3] ready (gicd={:#010x}, gicr={:#010x}, aff={:#010x}, ppi=27,30)",
-                g.gicd_base,
-                g.gicr_base,
-                g.mpidr_affinity,
-            );
+        if let Some((gicd, gicr, gicr_size)) = gic_cfg {
+            if let Some(g) = unsafe { crate::gicv3::init(gicd, gicr, gicr_size) } {
+                kprintln!(
+                    "[gicv3] ready (gicd={:#010x}, gicr={:#010x}, aff={:#010x}, ppi=27,30)",
+                    g.gicd_base,
+                    g.gicr_base,
+                    g.mpidr_affinity,
+                );
+            } else {
+                kprintln!(
+                    "[gicv3] init failed (gicd={:#010x}, gicr={:#010x})",
+                    gicd,
+                    gicr,
+                );
+            }
+        } else {
+            kprintln!("[gicv3] skipped (no enabled FDT arm,gic-v3 node on non-virt board)");
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -462,7 +559,8 @@ fn init_idt(hw: &FirmwareHandoff) -> crate::idt::IdtInfo {
 #[cfg(feature = "pci")]
 fn init_ecam(hw: &FirmwareHandoff) -> Option<chaos_pci::Ecam> {
     #[cfg(target_arch = "aarch64")]
-    let (base, start_bus, end_bus) = {
+    let (base, start_bus, end_bus, map_len, allow_qemu_gpex_bars) = {
+        let is_qemu_virt = crate::arch::ram_base_addr() == 0x4000_0000;
         #[cfg(feature = "fdt")]
         let from_fdt = hw.fdt.and_then(|f| f.pcie);
         #[cfg(not(feature = "fdt"))]
@@ -471,29 +569,76 @@ fn init_ecam(hw: &FirmwareHandoff) -> Option<chaos_pci::Ecam> {
             None
         };
         #[cfg(feature = "fdt")]
+        let ram_overlaps_gpex = hw.fdt.is_some_and(|f| {
+            f.memory_ranges().iter().any(|r| {
+                let r_end = r.base.saturating_add(r.size);
+                r.base < 0x3EFF_0000 && r_end > 0x1000_0000
+            })
+        });
+        #[cfg(not(feature = "fdt"))]
+        let ram_overlaps_gpex = !is_qemu_virt;
+
+        #[cfg(feature = "fdt")]
         if let Some(pcie) = from_fdt {
+            if !pcie.is_generic_ecam || pcie.ecam_size < (1 << 20) {
+                return None;
+            }
+            // Clamp end_bus to what ecam_size actually maps, and verify bus-indexed
+            // `chaos_pci::Ecam` offsets stay strictly within `[ecam_base, ecam_base + ecam_size)`.
+            let max_buses = (pcie.ecam_size >> 20).min(256) as u32;
+            let req_buses = (pcie.end_bus as u32).saturating_sub(pcie.start_bus as u32) + 1;
+            let eff_buses = req_buses.min(max_buses);
+            let eff_end_bus = pcie.start_bus.saturating_add((eff_buses - 1) as u8);
+            let needed_span = ((eff_end_bus as u64) + 1) << 20;
+            if needed_span > pcie.ecam_size {
+                kprintln!(
+                    "[fdt]  PCIe ECAM base={:#018x} size={:#x} too small for buses={}..={}; skipping",
+                    pcie.ecam_base,
+                    pcie.ecam_size,
+                    pcie.start_bus,
+                    eff_end_bus,
+                );
+                return None;
+            }
             kprintln!(
-                "[fdt]  PCIe ECAM base={:#018x} buses={}..={}",
+                "[fdt]  PCIe ECAM base={:#018x} size={:#x} buses={}..={}",
+                pcie.ecam_base,
+                pcie.ecam_size,
+                pcie.start_bus,
+                eff_end_bus,
+            );
+            let is_qemu_virt_gpex = pcie.is_generic_ecam
+                && pcie.ecam_base == 0x0040_1000_0000
+                && is_qemu_virt
+                && !ram_overlaps_gpex;
+            (
                 pcie.ecam_base,
                 pcie.start_bus,
-                pcie.end_bus,
-            );
-            (pcie.ecam_base, pcie.start_bus, pcie.end_bus)
+                eff_end_bus,
+                pcie.ecam_size,
+                is_qemu_virt_gpex,
+            )
+        } else if !is_qemu_virt {
+            // RK3588 / non-ECAM SoCs have no generic ECAM node; never probe QEMU virt ECAM.
+            return None;
         } else {
             kprintln!("[fdt]  PCIe node not found; falling back to QEMU virt ECAM 0x4010000000");
-            (0x0040_1000_0000u64, 0u8, 255u8)
+            (0x0040_1000_0000u64, 0u8, 255u8, 256u64 << 20, !ram_overlaps_gpex)
         }
         #[cfg(not(feature = "fdt"))]
         {
             let _ = from_fdt;
-            (0x0040_1000_0000u64, 0u8, 255u8)
+            if !is_qemu_virt {
+                return None;
+            }
+            (0x0040_1000_0000u64, 0u8, 255u8, 256u64 << 20, !ram_overlaps_gpex)
         }
     };
 
     #[cfg(not(target_arch = "aarch64"))]
-    let (base, start_bus, end_bus) = {
+    let (base, start_bus, end_bus, map_len) = {
         #[cfg(feature = "acpi")]
-        match hw
+        let (b, sb, eb) = match hw
             .acpi_tables
             .as_ref()
             .and_then(|t| unsafe { t.find_table(*b"MCFG") })
@@ -512,27 +657,29 @@ fn init_ecam(hw: &FirmwareHandoff) -> Option<chaos_pci::Ecam> {
                 kprintln!("[acpi] MCFG not found; falling back to QEMU q35 ECAM 0xb0000000");
                 (0xB000_0000, 0, 255)
             }
-        }
+        };
         #[cfg(not(feature = "acpi"))]
-        {
+        let (b, sb, eb) = {
             let _ = hw;
             (0xB000_0000u64, 0u8, 255u8)
-        }
+        };
+        let len = ((eb as u64).saturating_sub(sb as u64) + 1) << 20;
+        (b, sb, eb, len)
     };
 
-    let len = ((end_bus as u64).saturating_sub(start_bus as u64) + 1) << 20;
-    if !unsafe { crate::paging::ensure_identity_mapped_mmio(base, len) } {
+    if !unsafe { crate::paging::ensure_identity_mapped_mmio(base, map_len) } {
         kprintln!(
             "[pci]  failed to identity-map ECAM base={:#018x} len={:#x}",
             base,
-            len
+            map_len
         );
         return None;
     }
     let ecam = unsafe { chaos_pci::Ecam::new(base, start_bus, end_bus) };
     #[cfg(target_arch = "aarch64")]
-    {
+    if allow_qemu_gpex_bars {
         // Direct `-kernel` boot on QEMU `virt` leaves GPEX PCIe BARs unassigned (0x0).
+        // Strictly gated off RK3588 where 0x1000_0000..0x3EFF_0000 overlaps DRAM.
         let assigned = ecam.assign_unmapped_bars(
             0x1000_0000..0x3EFF_0000,
             0x0080_0000_0000..0x0081_0000_0000,
@@ -964,6 +1111,18 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
         &mut rng,
     );
 
+    #[cfg(feature = "ipv6")]
+    #[allow(unused_mut)]
+    let mut net = pci_devs.net;
+
+    #[cfg(all(feature = "ipv6", feature = "dwmac", feature = "fdt"))]
+    if net.is_none()
+        && let Some(ref fdt) = hw.fdt
+        && fdt.dwmac.is_some()
+    {
+        net = crate::ipv6::init_dwmac_net(fdt, &mut dma);
+    }
+
     let mut ctx = BootContext {
         mmap_entries: hw.desc_count,
         #[cfg(any(feature = "pvh", feature = "fdt"))]
@@ -993,7 +1152,7 @@ fn finish_ring0_boot<M: Module>(hw: FirmwareHandoff) -> ! {
         #[cfg(feature = "ivshmem")]
         ivshmem: pci_devs.ivshmem,
         #[cfg(feature = "ipv6")]
-        net: pci_devs.net,
+        net,
         #[cfg(feature = "l2-fabric")]
         l2: pci_devs.l2,
         #[cfg(feature = "virtio-pmem")]

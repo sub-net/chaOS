@@ -215,6 +215,9 @@ pub trait PollNetDevice: Device {
 
     /// Flush any deferred RX/TX doorbells queued during a `smoltcp` poll burst.
     fn flush_doorbells(&mut self) {}
+
+    /// Rate-limited link-state resynchronization (e.g. Clause-22 MDIO PHY poll).
+    fn poll_link(&mut self) {}
 }
 
 impl PollNetDevice for VirtioNetDriver {
@@ -249,9 +252,161 @@ impl PollNetDevice for VirtioNetDriver {
     }
 }
 
+/// Concrete bare-metal Ethernet device backing [`NetStack`].
+///
+/// Unifies PCIe `virtio-net` and MMIO Synopsys DWMAC (`feature = "dwmac"`) under
+/// a single static enum so [`crate::BootContext::net`] supports both transparently.
+pub enum NetDevice {
+    Virtio(VirtioNetDriver),
+    #[cfg(feature = "dwmac")]
+    Dwmac(crate::dwmac::DwmacDriver),
+}
+
+pub enum NetRxToken<'a> {
+    Virtio(VirtioRxToken<'a>),
+    #[cfg(feature = "dwmac")]
+    Dwmac(crate::dwmac::DwmacRxToken<'a>),
+}
+
+impl RxToken for NetRxToken<'_> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        match self {
+            Self::Virtio(tok) => tok.consume(f),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(tok) => tok.consume(f),
+        }
+    }
+}
+
+pub enum NetTxToken<'a> {
+    Virtio(VirtioTxToken<'a>),
+    #[cfg(feature = "dwmac")]
+    Dwmac(crate::dwmac::DwmacTxToken<'a>),
+}
+
+impl TxToken for NetTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        match self {
+            Self::Virtio(tok) => tok.consume(len, f),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(tok) => tok.consume(len, f),
+        }
+    }
+}
+
+impl Device for NetDevice {
+    type RxToken<'a>
+        = NetRxToken<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = NetTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        match self {
+            Self::Virtio(drv) => drv
+                .receive(timestamp)
+                .map(|(rx, tx)| (NetRxToken::Virtio(rx), NetTxToken::Virtio(tx))),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv
+                .receive(timestamp)
+                .map(|(rx, tx)| (NetRxToken::Dwmac(rx), NetTxToken::Dwmac(tx))),
+        }
+    }
+
+    fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        match self {
+            Self::Virtio(drv) => drv.transmit(timestamp).map(NetTxToken::Virtio),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.transmit(timestamp).map(NetTxToken::Dwmac),
+        }
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        match self {
+            Self::Virtio(drv) => drv.capabilities(),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.capabilities(),
+        }
+    }
+}
+
+impl PollNetDevice for NetDevice {
+    #[inline]
+    fn has_rx_ready(&self) -> bool {
+        match self {
+            Self::Virtio(drv) => drv.has_rx_ready(),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.has_rx_ready(),
+        }
+    }
+
+    #[inline]
+    fn rx_irq_capable(&self) -> bool {
+        match self {
+            Self::Virtio(drv) => drv.rx_irq_capable(),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.rx_irq_capable(),
+        }
+    }
+
+    #[inline]
+    fn set_rx_irq(&mut self, enable: bool) {
+        match self {
+            Self::Virtio(drv) => drv.set_rx_irq(enable),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.set_rx_irq(enable),
+        }
+    }
+
+    #[inline]
+    fn reclaim_tx(&mut self) {
+        match self {
+            Self::Virtio(drv) => drv.reclaim_tx(),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.reclaim_tx(),
+        }
+    }
+
+    #[inline]
+    fn set_deferred_notify(&mut self, defer: bool) {
+        match self {
+            Self::Virtio(drv) => drv.set_deferred_notify(defer),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.set_deferred_notify(defer),
+        }
+    }
+
+    #[inline]
+    fn flush_doorbells(&mut self) {
+        match self {
+            Self::Virtio(drv) => drv.flush_doorbells(),
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.flush_doorbells(),
+        }
+    }
+
+    #[inline]
+    fn poll_link(&mut self) {
+        match self {
+            Self::Virtio(_) => {}
+            #[cfg(feature = "dwmac")]
+            Self::Dwmac(drv) => drv.poll_link(),
+        }
+    }
+}
+
 /// Complete IPv6-first `smoltcp` network stack bound to any [`PollNetDevice`]
-/// (defaults to `VirtioNetDriver`; also supports `dwmac::DwmacDriver`).
-pub struct NetStack<D: Device = VirtioNetDriver> {
+/// (defaults to [`NetDevice`], supporting both `VirtioNetDriver` and `dwmac::DwmacDriver`).
+pub struct NetStack<D: Device = NetDevice> {
     driver: D,
     iface: Interface,
     mac: [u8; 6],
@@ -358,12 +513,23 @@ impl<D: PollNetDevice> NetStack<D> {
     ///
     /// Batches doorbells across the entire `smoltcp` poll burst when supported.
     pub fn poll(&mut self, sockets: &mut SocketSet<'_>) -> PollResult {
+        self.driver.poll_link();
         self.driver.reclaim_tx();
         self.driver.set_deferred_notify(true);
         let res = self.iface.poll(Self::now(), &mut self.driver, sockets);
         self.driver.flush_doorbells();
         self.driver.set_deferred_notify(false);
         res
+    }
+}
+
+#[cfg(feature = "dwmac")]
+impl NetStack<NetDevice> {
+    /// Wrap an initialized [`crate::dwmac::DwmacDriver`] into a `smoltcp` [`NetStack`].
+    pub fn from_dwmac(driver: crate::dwmac::DwmacDriver) -> Self {
+        let mac = driver.mac();
+        let ip_mtu = driver.ip_mtu();
+        Self::from_device(NetDevice::Dwmac(driver), mac, ip_mtu)
     }
 }
 
@@ -394,7 +560,7 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         tx: rings.tx,
     };
 
-    let stack = NetStack::from_device(driver, mac, ip_mtu);
+    let stack = NetStack::from_device(NetDevice::Virtio(driver), mac, ip_mtu);
     let link_local = stack.link_local_ipv6();
 
     crate::kprintln!(
@@ -414,6 +580,53 @@ pub fn init_virtio_net(ecam: &Ecam, pci: PciDevice, dma: &mut DmaAllocator) -> O
         rx_slots,
         tx_slots,
         if rx_irq { "on" } else { "off" },
+    );
+
+    Some(stack)
+}
+
+/// Probe and initialize a Devicetree Synopsys DWMAC / RK3588 GMAC controller
+/// with a `smoltcp` IPv6 [`NetStack`] using a locally-administered unicast MAC.
+#[cfg(all(feature = "dwmac", feature = "fdt"))]
+pub fn init_dwmac_net(fdt: &crate::fdt::FdtInfo, dma: &mut DmaAllocator) -> Option<NetStack> {
+    const DEFAULT_DWMAC_MAC: [u8; 6] = [0x02, 0xCA, 0x05, 0x35, 0x88, 0x00];
+    init_dwmac_net_with_mac(fdt, DEFAULT_DWMAC_MAC, dma)
+}
+
+/// Probe and initialize a Devicetree Synopsys DWMAC / RK3588 GMAC controller
+/// with an explicit Ethernet MAC address and a `smoltcp` IPv6 [`NetStack`].
+#[cfg(all(feature = "dwmac", feature = "fdt"))]
+pub fn init_dwmac_net_with_mac(
+    fdt: &crate::fdt::FdtInfo,
+    mac: [u8; 6],
+    dma: &mut DmaAllocator,
+) -> Option<NetStack> {
+    let driver = crate::dwmac::DwmacDriver::init_from_fdt(fdt, mac, dma)?;
+    let hw_ver = driver.hw_version();
+    let mac = driver.mac();
+    let ip_mtu = driver.ip_mtu();
+    let dma_bits = driver.dma_addr_bits();
+    let link = driver.link_mode();
+    let phy = driver.phy_addr();
+    let nc = driver.descriptors_non_cacheable();
+    let stack = NetStack::from_dwmac(driver);
+    let link_local = stack.link_local_ipv6();
+
+    crate::kprintln!(
+        "[ipv6] dwmac hw={:#06x} dma={}b mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} mtu={} link={:?} phy={:?} desc_nc={} ll={} (smoltcp ready)",
+        hw_ver & 0xFFFF,
+        dma_bits,
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        ip_mtu,
+        link,
+        phy,
+        nc,
+        link_local,
     );
 
     Some(stack)

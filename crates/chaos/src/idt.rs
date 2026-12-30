@@ -71,6 +71,7 @@ static LAPIC_ID: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAPIC_TICKS_PER_US: AtomicU64 = AtomicU64::new(0);
 static LAPIC_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 static IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+static LAST_MASKED_IRQ: AtomicU32 = AtomicU32::new(u32::MAX);
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(16))]
@@ -239,6 +240,11 @@ pub struct LapicTimerInfo {
 
 pub fn is_installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
+}
+
+/// Return the most recent non-timer AArch64 GICv3 INTID masked before EOI (`u32::MAX` if none).
+pub fn last_masked_irq() -> u32 {
+    LAST_MASKED_IRQ.load(Ordering::Acquire)
 }
 
 /// Enable or disable clean PSCI `SYSTEM_OFF` after printing a fatal AArch64 fault dump
@@ -626,7 +632,10 @@ pub fn idle_wait_us(us: u64) -> bool {
 pub fn idle_wait_us(us: u64) -> bool {
     #[cfg(feature = "time")]
     {
-        if us == 0 || !INSTALLED.load(Ordering::Acquire) || !crate::gicv3::is_initialized() {
+        if us == 0
+            || !INSTALLED.load(Ordering::Acquire)
+            || !crate::gicv3::is_ready_on_current_core()
+        {
             core::hint::spin_loop();
             return false;
         }
@@ -1081,29 +1090,116 @@ __chaos_aarch64_vectors:
 
 .section .text, "ax"
 __chaos_aarch64_irq_el1h:
-    sub     sp, sp, #32
+    sub     sp, sp, #64
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
 
-    /* Acknowledge highest-priority pending Group 1 IRQ via ICC_IAR1_EL1. */
+    /* Acknowledge highest-priority pending Group 1 IRQ via ICC_IAR1_EL1.
+       Architectural spurious INTIDs are strictly 1020..=1023. */
     mrs     x0, S3_0_C12_C12_0
     and     x1, x0, #0xffffff
-    cmp     x1, #1020
-    b.hs    .Lirq_spurious
+    sub     x2, x1, #1020
+    cmp     x2, #4
+    b.lo    .Lirq_spurious
 
     cmp     x1, #27                 /* PPI 27: EL1 Virtual Timer */
     b.eq    .Lirq_vtimer
     cmp     x1, #30                 /* PPI 30: EL1 NS Physical Timer */
     b.eq    .Lirq_ptimer
 
-    /* Other device SPI/PPI: increment IRQ_WAKEUPS. */
+    /* Non-timer SPI/PPI: mask in GICD_ICENABLER (SPI 32..1020) or this core's
+       GICR_ICENABLER0 (SGI/PPI < 32), then poll GICD_CTLR.RWP / GICR_CTLR.RWP
+       to 0 BEFORE writing ICC_EOIR1_EL1 so a level-triggered IRQ cannot wedge. */
+    cmp     x1, #32
+    b.lo    .Lmask_local_ppi
+    cmp     x1, #1020
+    b.hs    .Lirq_unmaskable
+
+    /* SPI (32..1020): GICD_BASE + 0x0180 + (intid / 32) * 4 */
+    adrp    x4, {gicd_base}
+    ldr     x4, [x4, :lo12:{gicd_base}]
+    cbz     x4, .Lirq_unmaskable
+    lsr     x2, x1, #5
+    add     x6, x4, #0x0180         /* GICD_ICENABLER0 */
+    and     w3, w1, #31
+    mov     w5, #1
+    lsl     w5, w5, w3
+    str     w5, [x6, x2, lsl #2]
+    dsb     sy
+    /* Poll GICD_CTLR.RWP (bit 31) == 0 before EOI (bounded spin). */
+    mov     w5, #0x100000
+.Lwait_gicd_rwp:
+    ldr     w2, [x4, #0x0000]       /* GICD_CTLR */
+    tbz     w2, #31, .Lirq_record_masked
+    subs    w5, w5, #1
+    b.ne    .Lwait_gicd_rwp
+    b       .Lirq_unmaskable
+
+.Lmask_local_ppi:
+    /* SGI/PPI (< 32): locate this core's GICR via MPIDR_EL1 vs GICR_TYPER. */
+    mrs     x2, mpidr_el1
+    and     x3, x2, #0x00ffffff
+    ubfx    x4, x2, #32, #8
+    orr     x3, x3, x4, lsl #24
+    adrp    x4, {gicr_base}
+    ldr     x4, [x4, :lo12:{gicr_base}]
+    cbz     x4, .Lirq_unmaskable
+    adrp    x5, {gicr_size}
+    ldr     x5, [x5, :lo12:{gicr_size}]
+    add     x5, x4, x5
+.Lfind_gicr:
+    add     x2, x4, #0x20000
+    cmp     x2, x5
+    b.hi    .Lirq_unmaskable
+    ldr     x2, [x4, #0x0008]       /* GICR_TYPER */
+    lsr     x6, x2, #32
+    cmp     w6, w3
+    b.eq    .Lfound_gicr
+    tst     x2, #(1 << 4)           /* GICR_TYPER.Last */
+    b.ne    .Lirq_unmaskable
+    tst     x2, #(1 << 1)           /* GICR_TYPER.VLPIS */
+    mov     x6, #0x20000
+    mov     x7, #0x40000
+    csel    x6, x7, x6, ne
+    add     x4, x4, x6
+    b       .Lfind_gicr
+.Lfound_gicr:
+    mov     w2, #1
+    lsl     w2, w2, w1
+    add     x6, x4, #0x10000        /* GICR_SGI_BASE */
+    str     w2, [x6, #0x0180]       /* GICR_ICENABLER0 */
+    dsb     sy
+    /* Poll GICR_CTLR.RWP (bit 3, at RD_base + 0x0000) == 0 before EOI. */
+    mov     w5, #0x100000
+.Lwait_gicr_rwp:
+    ldr     w2, [x4, #0x0000]       /* GICR_CTLR */
+    tbz     w2, #3, .Lirq_record_masked
+    subs    w5, w5, #1
+    b.ne    .Lwait_gicr_rwp
+
+.Lirq_unmaskable:
+    /* Failed to mask source (lookup failed, out-of-range INTID, or RWP timeout):
+       mask IRQ in saved SPSR_EL1 (I = bit 7) and skip EOI to prevent an IRQ storm. */
+    mrs     x2, spsr_el1
+    orr     x2, x2, #(1 << 7)
+    msr     spsr_el1, x2
+    isb
+    b       .Lirq_spurious
+
+.Lirq_record_masked:
+    adrp    x2, {last_masked}
+    add     x2, x2, :lo12:{last_masked}
+    stlr    w1, [x2]
+
     adrp    x2, {irq_wakeups}
     add     x2, x2, :lo12:{irq_wakeups}
 .Linc_dev:
     ldxr    x3, [x2]
     add     x3, x3, #1
-    stlxr   w1, x3, [x2]
-    cbnz    w1, .Linc_dev
+    stlxr   w4, x3, [x2]
+    cbnz    w4, .Linc_dev
     b       .Lirq_eoi
 
 .Lirq_vtimer:
@@ -1122,8 +1218,8 @@ __chaos_aarch64_irq_el1h:
 .Linc_tmr_loop:
     ldxr    x3, [x2]
     add     x3, x3, #1
-    stlxr   w1, x3, [x2]
-    cbnz    w1, .Linc_tmr_loop
+    stlxr   w4, x3, [x2]
+    cbnz    w4, .Linc_tmr_loop
 
 .Lirq_eoi:
     /* Signal EOI via ICC_EOIR1_EL1 (EOImode = 0 drops priority and deactivates). */
@@ -1131,9 +1227,11 @@ __chaos_aarch64_irq_el1h:
     isb
 
 .Lirq_spurious:
+    ldp     x6, x7, [sp, #48]
+    ldp     x4, x5, [sp, #32]
     ldp     x2, x3, [sp, #16]
     ldp     x0, x1, [sp, #0]
-    add     sp, sp, #32
+    add     sp, sp, #64
     eret
 
 __chaos_aarch64_exc_common:
@@ -1170,6 +1268,10 @@ __chaos_aarch64_exc_common:
     dispatch = sym chaos_aarch64_exception_dispatch,
     timer_wakeups = sym LAPIC_WAKEUPS,
     irq_wakeups = sym IRQ_WAKEUPS,
+    last_masked = sym LAST_MASKED_IRQ,
+    gicd_base = sym crate::gicv3::GICD_BASE,
+    gicr_base = sym crate::gicv3::GICR_REGION_BASE,
+    gicr_size = sym crate::gicv3::GICR_REGION_SIZE,
 );
 
 #[cfg(test)]
