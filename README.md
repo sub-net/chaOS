@@ -2,6 +2,8 @@
 
 Modular bare-metal Ring-0 / EL1 Rust unikernel OS with compile-time feature selection.
 
+Community portal: [https://chaos.exil.es](https://chaos.exil.es) (chaOS modules, Unitree AS2 movesets, AI / `Sub*` algorithms).
+
 Each application is a separate Rust module repository. Pick the `chaOS` Cargo features your appliance needs and implement `chaos::Module`. Compile for `x86_64` (UEFI `BOOTX64.EFI` or direct-boot PVH `-kernel chaos.elf`) or `aarch64` (bare-metal EL1 `-kernel Image`).
 
 ## Public chaOS Projects
