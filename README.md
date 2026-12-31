@@ -19,6 +19,10 @@ Each application is a separate Rust module repository. Pick the `chaOS` Cargo fe
 - [chaos-llm-bench](https://git.exil.es/chaos/chaos-llm-bench) — Zero-dependency OpenAI-compatible LLM benchmark, `tok/s/W` power telemetry, and parity kit.
 - [chaOS-ansible-snippets](https://git.exil.es/chaos/chaOS-ansible-snippets) — MITNC-1.1 Ansible snippets for IPv6 UEFI HTTP/PXE boot, Proxmox VFIO, NVDIMM, and `ivshmem-plain`.
 
+### Robotics & RL
+
+- [chaOS-as2-movesets](https://git.exil.es/chaos/chaOS-as2-movesets) — Open Apache-2.0 library of 16 verified Unitree AS2 locomotion, recovery, climb, posture, and acrobatic RL movesets (`ONNX` + FP16 `.mlp.bin`), with an interactive MuJoCo WASM browser playground at [otb6.at/lab](https://otb6.at/lab/).
+
 ## Feature Flags
 
 | Feature | Default | Subsystem |
