@@ -5,7 +5,7 @@
 //! - 64-byte cache-line-isolated normal descriptor slots (16-byte hardware
 //!   descriptor + 48-byte skip programmed via `DMA_CH0_CONTROL.DSL`)
 //! - Strict Non-Cacheable descriptor rings on AArch64 (`paging::ensure_identity_mapped_nc`,
-//!   failing closed if NC remap fails) and outer-shareable DMA barriers (`dmb oshst`/`dmb oshld`)
+//!   failing closed if NC remap fails) and outer-shareable DMA barriers (`dmb osh`/`dmb oshst`/`dmb oshld`)
 //! - Per-slot buffer cache maintenance (`DmaBuf::{clean_range, invalidate_range}`)
 //! - Hardware `MAC_HW_FEATURE1` (`0x0120`) `ADDR64` capability check with conditional
 //!   `DMA_SYSBUS_MODE.EAME` and 4 GiB boundary validation on all rings/buffers
@@ -512,7 +512,7 @@ fn mmio_write32(base: usize, off: usize, val: u32) {
 }
 
 /// Outer-Shareable store barrier (`dmb oshst` on AArch64) ordered before writing
-/// `DESC_OWN = 1` so DMA engines never observe ownership before address/length fields.
+/// TX `DESC_OWN = 1` so DMA engines never observe ownership before address/length fields.
 #[inline]
 fn dma_wmb() {
     #[cfg(target_arch = "aarch64")]
@@ -521,6 +521,19 @@ fn dma_wmb() {
     }
     #[cfg(not(target_arch = "aarch64"))]
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+}
+
+/// Outer-Shareable full memory barrier (`dmb osh` on AArch64) ordered before writing
+/// RX `DESC_OWN = 1` so all prior CPU payload loads AND `des0..des2` stores complete
+/// before DMA can overwrite the recycled RX buffer slot.
+#[inline]
+fn dma_mb() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Outer-Shareable load barrier (`dmb oshld` on AArch64) ordered after observing
@@ -617,7 +630,8 @@ impl DwmacDesc {
     /// Decode a completed RX write-back status word (`des3`).
     ///
     /// Returns `None` while still owned by DMA, `Some(Ok(len))` on a valid
-    /// single-descriptor frame, or `Some(Err(()))` on error/truncated frame.
+    /// single-descriptor frame (`1..=SLOT_SIZE`), or `Some(Err(()))` on error,
+    /// multi-descriptor/truncated, zero-length, or oversized (`> SLOT_SIZE`) frame.
     #[inline]
     pub const fn rx_decode_des3(des3: u32) -> Option<Result<usize, ()>> {
         if (des3 & DESC_OWN) != 0 {
@@ -625,31 +639,48 @@ impl DwmacDesc {
         }
         let ok_bounds = (des3 & RDES3_FD) != 0 && (des3 & RDES3_LD) != 0;
         let has_err = (des3 & RDES3_ES) != 0;
-        if !ok_bounds || has_err {
+        let len = (des3 & RDES3_PL_MASK) as usize;
+        if !ok_bounds || has_err || len == 0 || len > SLOT_SIZE {
             return Some(Err(()));
         }
-        Some(Ok((des3 & RDES3_PL_MASK) as usize))
+        Some(Ok(len))
     }
 
     /// Decode a completed RX write-back descriptor.
     ///
     /// Returns `None` while still owned by DMA, `Some(Ok(len))` on a valid
-    /// single-descriptor frame, or `Some(Err(()))` on error/truncated frame.
+    /// single-descriptor frame (`1..=SLOT_SIZE`), or `Some(Err(()))` on error,
+    /// multi-descriptor/truncated, zero-length, or oversized (`> SLOT_SIZE`) frame.
     #[inline]
     pub const fn rx_decode(&self) -> Option<Result<usize, ()>> {
         Self::rx_decode_des3(self.des3)
     }
 
-    /// Write the 4 hardware descriptor words (`des0..des2`, `dmb oshst`, then `des3`)
-    /// so an active DMA engine never sees `DESC_OWN = 1` before address/length fields land.
+    /// Write the 4 TX hardware descriptor words (`des0..des2`, `dmb oshst`, then `des3`)
+    /// so an active DMA engine never sees TX `DESC_OWN = 1` before address/length fields land.
     #[inline]
-    unsafe fn write_hw(dst: *mut Self, desc: Self) {
+    unsafe fn write_tx_hw(dst: *mut Self, desc: Self) {
         let words = dst as *mut u32;
         unsafe {
             words.add(0).write_volatile(desc.des0);
             words.add(1).write_volatile(desc.des1);
             words.add(2).write_volatile(desc.des2);
             dma_wmb();
+            words.add(3).write_volatile(desc.des3);
+        }
+    }
+
+    /// Write the 4 RX hardware descriptor words (`des0..des2`, `dmb osh`, then `des3`)
+    /// so all prior CPU payload loads from the slot AND `des0..des2` stores complete
+    /// before an active DMA engine observes RX `DESC_OWN = 1`.
+    #[inline]
+    unsafe fn write_rx_hw(dst: *mut Self, desc: Self) {
+        let words = dst as *mut u32;
+        unsafe {
+            words.add(0).write_volatile(desc.des0);
+            words.add(1).write_volatile(desc.des1);
+            words.add(2).write_volatile(desc.des2);
+            dma_mb();
             words.add(3).write_volatile(desc.des3);
         }
     }
@@ -712,7 +743,7 @@ impl DwmacRxRing {
     fn recycle_no_doorbell(&mut self, idx: usize) {
         let phys = self.slot_phys(idx);
         unsafe {
-            DwmacDesc::write_hw(self.desc_ptr(idx), DwmacDesc::rx_arm(phys));
+            DwmacDesc::write_rx_hw(self.desc_ptr(idx), DwmacDesc::rx_arm(phys));
         }
         if !self.descs_nc {
             self.descs.clean_range(idx * DESC_STRIDE, DESC_STRIDE);
@@ -804,7 +835,7 @@ impl DwmacTxRing {
         self.pool.clean_range(idx * SLOT_STRIDE, len);
         let phys = self.slot_phys(idx);
         unsafe {
-            DwmacDesc::write_hw(self.desc_ptr(idx), DwmacDesc::tx_encode(phys, len));
+            DwmacDesc::write_tx_hw(self.desc_ptr(idx), DwmacDesc::tx_encode(phys, len));
         }
         self.sync_desc_before_doorbell(idx);
 
@@ -1230,7 +1261,7 @@ impl DwmacDriver {
         for i in 0..RING_SIZE {
             let buf_phys = drv.rx.slot_phys(i);
             unsafe {
-                DwmacDesc::write_hw(drv.rx.desc_ptr(i), DwmacDesc::rx_arm(buf_phys));
+                DwmacDesc::write_rx_hw(drv.rx.desc_ptr(i), DwmacDesc::rx_arm(buf_phys));
             }
         }
         if !drv.rx.descs_nc {
@@ -1328,9 +1359,9 @@ impl DwmacDriver {
             };
             self.rx.head = (idx + 1) % RING_SIZE;
             if let Ok(len) = res {
-                let frame_len = len.min(SLOT_SIZE);
-                self.rx.invalidate_slot(idx, frame_len);
-                on_frame(&self.rx.slot(idx)[..frame_len]);
+                debug_assert!((1..=SLOT_SIZE).contains(&len));
+                self.rx.invalidate_slot(idx, len);
+                on_frame(&self.rx.slot(idx)[..len]);
                 count += 1;
             }
             self.rx.recycle_no_doorbell(idx);
@@ -1398,7 +1429,8 @@ impl RxToken for DwmacRxToken<'_> {
         F: FnOnce(&[u8]) -> R,
     {
         self.consumed = true;
-        let len = self.frame_len.min(SLOT_SIZE);
+        debug_assert!((1..=SLOT_SIZE).contains(&self.frame_len));
+        let len = self.frame_len;
         self.rx.invalidate_slot(self.idx, len);
         let res = f(&self.rx.slot(self.idx)[..len]);
         self.rx.recycle(self.idx);
@@ -1889,6 +1921,35 @@ mod tests {
             Some(Err(()))
         );
 
+        // Zero-length (PL == 0) and oversized (PL > SLOT_SIZE) frames MUST be rejected as errors.
+        let min_ok = DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | 1);
+        assert_eq!(min_ok.rx_decode(), Some(Ok(1)));
+        let max_ok = DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | (SLOT_SIZE as u32));
+        assert_eq!(max_ok.rx_decode(), Some(Ok(SLOT_SIZE)));
+
+        let zero_len = DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD);
+        assert_eq!(
+            DwmacDesc::rx_decode_des3(zero_len.read_des3_volatile()),
+            Some(Err(()))
+        );
+        assert_eq!(zero_len.rx_decode(), Some(Err(())));
+
+        let oversized = DwmacDesc::from_raw(
+            0,
+            0,
+            0,
+            RDES3_FD | RDES3_LD | ((SLOT_SIZE + 1) as u32),
+        );
+        assert_eq!(SLOT_SIZE + 1, 2049);
+        assert_eq!(
+            DwmacDesc::rx_decode_des3(oversized.read_des3_volatile()),
+            Some(Err(()))
+        );
+        assert_eq!(oversized.rx_decode(), Some(Err(())));
+
+        let max_pl = DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | RDES3_PL_MASK);
+        assert_eq!(max_pl.rx_decode(), Some(Err(())));
+
         // 500 ms interval in raw ticks (with >= 1 floor).
         assert_eq!(link_poll_interval_ticks(24_000_000), 12_000_000);
         assert_eq!(link_poll_interval_ticks(62_500_000), 31_250_000);
@@ -1958,26 +2019,35 @@ mod tests {
             },
         };
 
-        // Arm all RX descriptors, then mark slots 0 (valid 64 B), 1 (error), 2 (valid 96 B) complete.
+        // Arm all RX descriptors, then mark slots:
+        // 0: valid 64 B, 1: RDES3_ES error, 2: PL == 0 (invalid), 3: PL == 2049 (oversized), 4: valid 96 B.
         for i in 0..RING_SIZE {
             let phys = drv.rx.slot_phys(i);
             unsafe {
-                DwmacDesc::write_hw(drv.rx.desc_ptr(i), DwmacDesc::rx_arm(phys));
+                DwmacDesc::write_rx_hw(drv.rx.desc_ptr(i), DwmacDesc::rx_arm(phys));
             }
         }
         unsafe {
             core::ptr::write_bytes(drv.rx.pool.ptr(), 0xAA, 64);
-            core::ptr::write_bytes(drv.rx.pool.ptr().add(2 * SLOT_STRIDE), 0xBB, 96);
-            DwmacDesc::write_hw(
+            core::ptr::write_bytes(drv.rx.pool.ptr().add(4 * SLOT_STRIDE), 0xBB, 96);
+            DwmacDesc::write_rx_hw(
                 drv.rx.desc_ptr(0),
                 DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | 64),
             );
-            DwmacDesc::write_hw(
+            DwmacDesc::write_rx_hw(
                 drv.rx.desc_ptr(1),
                 DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | RDES3_ES | 64),
             );
-            DwmacDesc::write_hw(
+            DwmacDesc::write_rx_hw(
                 drv.rx.desc_ptr(2),
+                DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD),
+            );
+            DwmacDesc::write_rx_hw(
+                drv.rx.desc_ptr(3),
+                DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | ((SLOT_SIZE + 1) as u32)),
+            );
+            DwmacDesc::write_rx_hw(
+                drv.rx.desc_ptr(4),
                 DwmacDesc::from_raw(0, 0, 0, RDES3_FD | RDES3_LD | 96),
             );
         }
@@ -1990,10 +2060,10 @@ mod tests {
         });
         assert_eq!(rx_count, 2);
         assert_eq!(&seen[..2], &[64, 96]);
-        assert_eq!(drv.rx.head, 3);
+        assert_eq!(drv.rx.head, 5);
 
-        // All 3 consumed descriptors (including error slot 1) were re-armed and doorbell rang once.
-        for i in 0..3 {
+        // All 5 consumed descriptors (including ES, PL==0, and PL==2049) were re-armed and doorbell rang once.
+        for i in 0..5 {
             let des3 = unsafe { DwmacDesc::read_des3_ptr(drv.rx.desc_ptr(i)) };
             assert_eq!(des3, DESC_OWN | RDES3_BUF1V);
         }
