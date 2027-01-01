@@ -41,6 +41,7 @@ slug: "overview"
 - **GPU inference engines:** [chaOS-sn-mc-blackwell](/chaos/blackwell), [chaOS-sn-mc-ampere](/chaos/ampere), and [chaOS-sn-mc-battlemage](/chaos/battlemage).
 - **Network appliances:** [chaOS-kv](/chaos/kv) (IPv6 RESP2 + NVDIMM WAL + raw L2 replication) and [chaOS-anubis](/chaos/anubis) (HAProxy SPOE v2.0 PoW gate).
 - **Benchmarks and deployment:** [chaos-llm-bench](/chaos/llm-bench) and [chaOS-ansible-snippets](/infra/ansible-snippets).
+- **Deep dives:** [Boot](/chaos/boot-and-memory), [Features](/chaos/modules-and-features), [IPC](/chaos/ipc-and-dataplanes), [L2 & NFSv3](/chaos/l2-fabric-and-nfsv3), [GPU Stack](/chaos/gpu-driver-stack).
 - **Robotics:** [chaOS-as2-movesets](/robotics/as2-movesets) (Unitree AS2 RL movesets and MuJoCo WASM proving ground).
 
 ## Minimal Module Example
