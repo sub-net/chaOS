@@ -1,6 +1,6 @@
 #![no_std]
 
-//! Clean-room MIT bare-metal shared NVIDIA GSP-RM transport, RPC codec,
+//! Clean-room MITNC-1.1 bare-metal shared NVIDIA GSP-RM transport, RPC codec,
 //! CPU sequencer, Copy Engine / Host channel helpers, BAR0 VRAM accessor,
 //! RM client lifecycle, GR context setup, and telemetry core for `chaOS`.
 //!

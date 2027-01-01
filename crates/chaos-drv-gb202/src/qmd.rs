@@ -1,5 +1,5 @@
 //! Blackwell (`GB202`, `BLACKWELL_COMPUTE_B` `0xCEC0`) Queue Meta Data v5.0
-//! (`NVCEC0_QMDV05_00`) clean-room MIT encoder.
+//! (`NVCEC0_QMDV05_00`) clean-room MITNC-1.1 encoder.
 //!
 //! Bit positions match NVIDIA's published MIT-licensed `clcec0qmd.h` / Mesa
 //! `nak/qmd.rs` (`Qmd5_0`, 384 bytes = 96 `u32` words, 256-byte aligned).

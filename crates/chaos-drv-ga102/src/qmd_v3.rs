@@ -1,5 +1,5 @@
 //! Ampere (`GA102`, `AMPERE_COMPUTE_B` `0xC7C0`) Queue Meta Data v3.0
-//! (`NVC7C0_QMDV03_00`) clean-room MIT encoder.
+//! (`NVC7C0_QMDV03_00`) clean-room MITNC-1.1 encoder.
 //!
 //! Bit positions match NVIDIA's published MIT-licensed `clc7c0qmd.h`
 //! (`NVC7C0_QMDV03_00`, 256 bytes = 64 `u32` words, 256-byte aligned).

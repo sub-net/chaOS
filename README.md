@@ -49,9 +49,9 @@ Each application is a separate Rust module repository. Pick the `chaOS` Cargo fe
 | `nfsv3` | no | Pure-Rust IPv6 TCP NFSv3 client (`chaos-nfsv3`: RPCBIND v3 `tcp6`, MOUNT v3, privileged ports `< 1024`, symlink-aware `lookup_path`, `READDIRPLUS`, and pipelined `stream_file` for multi-GiB LLM weight loading) |
 | `l2-fabric` | no | Zero-IP raw Layer-2 Ethernet fabric over VirtIO-net 1.0 (EtherType `0x88B5`, CRC32, MTU 1500..=9000, up to 8,980 B/frame) for dedicated switch-ASIC L2 VLAN replication/RPC |
 | `virtio-pmem` | no | `virtio-pmem` zero-copy mapped `&'static [u8]` host aperture driver |
-| `gpu-gb202` | no | Clean-room MIT NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, async Copy Engine `0xCAB5`, Compute `0xCEC0`, 8,192-slot GDDR7 SKED-chained QMD v5.0 graphs) |
-| `gpu-ga102` | no | Clean-room MIT NVIDIA Ampere GA102 driver (`chaos-drv-ga102`: BAR0 PRAMIN, 5-level MMU V2, SM Speed-Select probe, `0xC7C0` QMD v3.0 descriptors) |
-| `gpu-bmg` | no | Clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (`chaos-drv-bmg`: `GMD_ID`, Forcewake, GuC WOPCM/DMA, CTB) |
+| `gpu-gb202` | no | Clean-room MITNC-1.1 NVIDIA Blackwell GB202 driver (`chaos-drv-gb202`: FSP COT, GSP-RM MSGQ, async Copy Engine `0xCAB5`, Compute `0xCEC0`, 8,192-slot GDDR7 SKED-chained QMD v5.0 graphs) |
+| `gpu-ga102` | no | Clean-room MITNC-1.1 NVIDIA Ampere GA102 driver (`chaos-drv-ga102`: BAR0 PRAMIN, 5-level MMU V2, SM Speed-Select probe, `0xC7C0` QMD v3.0 descriptors) |
+| `gpu-bmg` | no | Clean-room MITNC-1.1 Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (`chaos-drv-bmg`: `GMD_ID`, Forcewake, GuC WOPCM/DMA, CTB) |
 
 ## Write a Module
 
@@ -127,10 +127,10 @@ llvm-objcopy -O binary target/aarch64-unknown-none/release/examples/aarch64_self
 - `crates/chaos-ipc` — `no_std` lock-free SPSC shared-memory protocol shared with host tools.
 - `crates/chaos-pci` — `no_std` recursive PCIe ECAM bridge scanner, 64-bit BAR prober, firmware-less BAR assignment (`assign_unmapped_bars`), and volatile MMIO wrapper.
 - `crates/chaos-dma` — `no_std` physical DMA allocator, Radix-3 page-table builder (`simd_x86_64.rs`, NEON `simd_aarch64.rs`), and AArch64 cache maintenance.
-- `crates/chaos-drv-nvgsp` — shared clean-room MIT NVIDIA GSP-RM core (`msgq`, `gsp_session`, `sequencer`, `rm_client`, `telemetry`, `vram`, `gpu`) used by both `chaos-drv-gb202` and `chaos-drv-ga102`.
-- `crates/chaos-drv-gb202` — clean-room MIT NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
-- `crates/chaos-drv-ga102` — clean-room MIT NVIDIA Ampere GA102 driver (no proprietary firmware committed).
-- `crates/chaos-drv-bmg` — clean-room MIT Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (no proprietary firmware committed).
+- `crates/chaos-drv-nvgsp` — shared clean-room MITNC-1.1 NVIDIA GSP-RM core (`msgq`, `gsp_session`, `sequencer`, `rm_client`, `telemetry`, `vram`, `gpu`) used by both `chaos-drv-gb202` and `chaos-drv-ga102`.
+- `crates/chaos-drv-gb202` — clean-room MITNC-1.1 NVIDIA Blackwell GB202 driver (no proprietary firmware committed).
+- `crates/chaos-drv-ga102` — clean-room MITNC-1.1 NVIDIA Ampere GA102 driver (no proprietary firmware committed).
+- `crates/chaos-drv-bmg` — clean-room MITNC-1.1 Intel Arc Battlemage Xe2-HPG / BMG-G31 driver (no proprietary firmware committed).
 - `crates/chaos-nfsv3` — pure `no_std` + `alloc` ONC-RPC v2, RPCBIND v3/v4, MOUNT v3, and pipelined NFSv3 client (`nfs/{mod,types,pipeline,readdir}.rs`).
 
 ## Test Feature Combinations & Live QEMU Proofs

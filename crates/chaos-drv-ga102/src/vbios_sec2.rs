@@ -2,7 +2,7 @@
 //! WPR2 framebuffer carveout planner, and SEC2 BROM Heavy-Secure (`booter_load` /
 //! `booter_unload`) execution engine.
 //!
-//! Clean-room MIT implementation derived from NVIDIA `open-gpu-kernel-modules`
+//! Clean-room MITNC-1.1 implementation derived from NVIDIA `open-gpu-kernel-modules`
 //! (`kernel_gsp_fwsec.c`, `kernel_gsp_booter.c`, `gsp_fw_wpr_meta.h`) and
 //! MIT-licensed `nvdriver` (`ga10x_gsp.rs`).
 

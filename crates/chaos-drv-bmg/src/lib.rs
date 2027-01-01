@@ -1,6 +1,6 @@
 #![no_std]
 
-//! Clean-room MIT bare-metal Intel Arc Battlemage (Xe2-HPG / BMG-G31 / BMG-G21) driver for `chaOS`.
+//! Clean-room MITNC-1.1 bare-metal Intel Arc Battlemage (Xe2-HPG / BMG-G31 / BMG-G21) driver for `chaOS`.
 //!
 //! Enabled via `chaos` feature `gpu-bmg`. Provides PCI BAR0 (GTTMMADR) / BAR2 (LMEMBAR)
 //! probing, `GMD_ID` (`0x0D8C`) silicon identification, GT/Render Forcewake handshakes,

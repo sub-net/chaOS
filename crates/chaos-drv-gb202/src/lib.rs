@@ -1,6 +1,6 @@
 #![no_std]
 
-//! Clean-room MIT bare-metal NVIDIA Blackwell (GB202) driver for `chaOS`.
+//! Clean-room MITNC-1.1 bare-metal NVIDIA Blackwell (GB202) driver for `chaOS`.
 //!
 //! Enabled via `chaos` feature `gpu-gb202`. Provides `NV_PMC_BOOT_0` /
 //! `NV_PMC_BOOT_42` silicon identification, ELF64 firmware parsing, FSP
